@@ -1,0 +1,776 @@
+package watcher
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+
+	"insync-alt/internal/ignore"
+	"insync-alt/internal/pathutil"
+)
+
+// DefaultDebounce is the default event coalescing window applied by Watcher.
+const DefaultDebounce = 500 * time.Millisecond
+
+const defaultStabilityWindow = 50 * time.Millisecond
+
+// EventKind identifies the coalesced filesystem change kind.
+type EventKind string
+
+const (
+	EventCreate EventKind = "create"
+	EventModify EventKind = "modify"
+	EventDelete EventKind = "delete"
+	EventRename EventKind = "rename"
+)
+
+// Event represents a debounced and settled local filesystem change event.
+type Event struct {
+	RelPath    string
+	OldRelPath string
+	Kind       EventKind
+	IsDir      bool
+	FileID     string
+}
+
+type pendingPhase uint8
+
+const (
+	phaseDebounce pendingPhase = iota
+	phaseStabilizing
+)
+
+type pendingItem struct {
+	relPath         string
+	oldRelPath      string
+	kind            EventKind
+	isDir           bool
+	createdInWindow bool
+	deletedFileID   string
+	phase           pendingPhase
+	stableSize      int64
+	stableModTime   time.Time
+	readyAt         time.Time
+}
+
+// Watcher monitors a local directory tree recursively via fsnotify, coalescing rapid bursts
+// and verifying file size/mtime stability before emitting events.
+type Watcher struct {
+	absRoot   string
+	matcher   *ignore.Matcher
+	debounce  time.Duration
+	stability time.Duration
+
+	fsw        *fsnotify.Watcher
+	eventsCh   chan Event
+	warningsCh chan ScanWarning
+
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	closeFswOnce sync.Once
+
+	mu          sync.Mutex
+	started     bool
+	closed      bool
+	closeErr    error
+	wg          sync.WaitGroup
+	watchedDirs map[string]struct{}
+	knownFileID map[string]string
+	pending     map[string]*pendingItem
+}
+
+// New constructs a Watcher rooted at localRoot with the given ignore matcher and debounce window.
+// When debounce <= 0, DefaultDebounce (500 ms) is used.
+func New(localRoot string, matcher *ignore.Matcher, debounce time.Duration) (*Watcher, error) {
+	if strings.TrimSpace(localRoot) == "" {
+		return nil, errors.New("watcher: empty localRoot")
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(localRoot))
+	if err != nil {
+		return nil, fmt.Errorf("watcher: resolve root %q: %w", localRoot, err)
+	}
+	info, err := os.Stat(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("watcher: stat root %q: %w", absRoot, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("watcher: localRoot %q is not a directory", absRoot)
+	}
+
+	if debounce <= 0 {
+		debounce = DefaultDebounce
+	}
+	stability := defaultStabilityWindow
+	if debounce < 100*time.Millisecond {
+		stability = max(debounce/2, 5*time.Millisecond)
+	}
+
+	fsw, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, fmt.Errorf("watcher: create fsnotify watcher: %w", err)
+	}
+
+	return &Watcher{
+		absRoot:     absRoot,
+		matcher:     matcher,
+		debounce:    debounce,
+		stability:   stability,
+		fsw:         fsw,
+		eventsCh:    make(chan Event, 256),
+		warningsCh:  make(chan ScanWarning, 128),
+		stopCh:      make(chan struct{}),
+		watchedDirs: make(map[string]struct{}),
+		knownFileID: make(map[string]string),
+		pending:     make(map[string]*pendingItem),
+	}, nil
+}
+
+// Start attaches recursive directory watches under localRoot and launches the event coalescer.
+func (w *Watcher) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return errors.New("watcher: closed")
+	}
+	if w.started {
+		w.mu.Unlock()
+		return errors.New("watcher: already started")
+	}
+
+	if err := w.walkAndWatch(ctx, w.absRoot, "", false, time.Time{}); err != nil {
+		w.mu.Unlock()
+		return err
+	}
+
+	w.started = true
+	w.wg.Add(1)
+	w.mu.Unlock()
+
+	go w.run(ctx)
+	return nil
+}
+
+// Events returns the channel receiving settled filesystem change events.
+func (w *Watcher) Events() <-chan Event {
+	return w.eventsCh
+}
+
+// Warnings returns the channel receiving non-fatal watch and permission warnings.
+func (w *Watcher) Warnings() <-chan ScanWarning {
+	return w.warningsCh
+}
+
+// Close stops watching, drains background goroutines, and closes Events and Warnings channels.
+func (w *Watcher) Close() error {
+	w.stopOnce.Do(func() {
+		close(w.stopCh)
+	})
+
+	w.mu.Lock()
+	if w.closed {
+		err := w.closeErr
+		w.mu.Unlock()
+		w.wg.Wait()
+		return err
+	}
+	w.closed = true
+	started := w.started
+	err := w.closeFSW()
+	w.closeErr = err
+	w.mu.Unlock()
+
+	if started {
+		w.wg.Wait()
+	} else {
+		close(w.eventsCh)
+		close(w.warningsCh)
+	}
+	return err
+}
+
+func (w *Watcher) closeFSW() error {
+	var err error
+	w.closeFswOnce.Do(func() {
+		if w.fsw != nil {
+			err = w.fsw.Close()
+		}
+	})
+	return err
+}
+
+func (w *Watcher) emitWarning(warn ScanWarning) {
+	select {
+	case w.warningsCh <- warn:
+	default:
+	}
+}
+
+func (w *Watcher) sendEvent(ctx context.Context, ev Event) bool {
+	select {
+	case w.eventsCh <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-w.stopCh:
+		return false
+	}
+}
+
+func (w *Watcher) run(ctx context.Context) {
+	defer func() {
+		_ = w.closeFSW()
+		close(w.eventsCh)
+		close(w.warningsCh)
+		w.wg.Done()
+	}()
+
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	timerActive := false
+	armTimer := func(now time.Time) {
+		if timerActive && !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		next, ok := w.nextDeadline()
+		if !ok {
+			timerActive = false
+			return
+		}
+		delay := next.Sub(now)
+		if delay < 0 {
+			delay = 0
+		}
+		timer.Reset(delay)
+		timerActive = true
+	}
+
+	fsEvents := w.fsw.Events
+	fsErrors := w.fsw.Errors
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.stopCh:
+			return
+		case ev, ok := <-fsEvents:
+			if !ok {
+				fsEvents = nil
+				if fsErrors == nil {
+					return
+				}
+				continue
+			}
+			w.handleFSEvent(ctx, ev, time.Now())
+			armTimer(time.Now())
+		case err, ok := <-fsErrors:
+			if !ok {
+				fsErrors = nil
+				if fsEvents == nil {
+					return
+				}
+				continue
+			}
+			w.emitWarning(ScanWarning{
+				Reason: "watcher error",
+				Err:    err,
+			})
+		case <-timer.C:
+			timerActive = false
+			if !w.flushReady(ctx, time.Now()) {
+				return
+			}
+			armTimer(time.Now())
+		}
+	}
+}
+
+func (w *Watcher) nextDeadline() (time.Time, bool) {
+	var earliest time.Time
+	has := false
+	for _, p := range w.pending {
+		if !has || p.readyAt.Before(earliest) {
+			earliest = p.readyAt
+			has = true
+		}
+	}
+	return earliest, has
+}
+
+func (w *Watcher) handleFSEvent(ctx context.Context, ev fsnotify.Event, now time.Time) {
+	if !ev.Has(fsnotify.Create) && !ev.Has(fsnotify.Write) && !ev.Has(fsnotify.Remove) && !ev.Has(fsnotify.Rename) {
+		return
+	}
+
+	absPath := filepath.Clean(ev.Name)
+	relOS, err := filepath.Rel(w.absRoot, absPath)
+	if err != nil || relOS == ".." || strings.HasPrefix(relOS, ".."+string(filepath.Separator)) {
+		return
+	}
+	if relOS == "." {
+		if ev.Has(fsnotify.Remove) {
+			w.emitWarning(ScanWarning{Reason: "local root removed"})
+		}
+		return
+	}
+
+	relPath, normErr := pathutil.NormalizeRelPath(relOS)
+	if normErr != nil {
+		w.emitWarning(ScanWarning{
+			RelPath: filepath.ToSlash(relOS),
+			Reason:  "invalid relative path",
+			Err:     normErr,
+		})
+		return
+	}
+
+	info, statErr := os.Lstat(absPath)
+	isRemoveOrGoneRename := ev.Has(fsnotify.Remove) || (ev.Has(fsnotify.Rename) && errors.Is(statErr, os.ErrNotExist))
+	if isRemoveOrGoneRename {
+		_, wasDir := w.watchedDirs[relPath]
+		if isIgnoredRelPath(w.matcher, relPath, wasDir) {
+			return
+		}
+		if wasDir {
+			w.removeWatchedTree(relPath)
+		}
+		w.recordDelete(relPath, wasDir, now)
+		return
+	}
+
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			// Path vanished before stat; a paired Remove/Rename event will settle it if non-ignored.
+			return
+		}
+		if !isIgnoredRelPath(w.matcher, relPath, false) {
+			w.emitWarning(ScanWarning{
+				RelPath: relPath,
+				Reason:  warningReason(statErr),
+				Err:     statErr,
+			})
+		}
+		return
+	}
+
+	isDir := info.IsDir()
+	if skip, reason := isReparseOrSpecial(info.Mode()); skip {
+		if !isIgnoredRelPath(w.matcher, relPath, isDir) {
+			w.emitWarning(ScanWarning{
+				RelPath: relPath,
+				Reason:  reason,
+			})
+		}
+		return
+	}
+
+	if isIgnoredRelPath(w.matcher, relPath, isDir) {
+		return
+	}
+
+	if isDir {
+		if ev.Has(fsnotify.Create) || ev.Has(fsnotify.Rename) {
+			if _, watched := w.watchedDirs[relPath]; !watched {
+				_ = w.walkAndWatch(ctx, absPath, relPath, true, now)
+				return
+			}
+			if ev.Has(fsnotify.Create) {
+				w.recordCreate(relPath, true, now)
+			}
+		}
+		// Ignore Write/Chmod on directories (Windows ReadDirectoryChangesW emits dir Write on child edits).
+		return
+	}
+
+	if ev.Has(fsnotify.Create) {
+		w.recordCreate(relPath, false, now)
+		return
+	}
+	if ev.Has(fsnotify.Write) || ev.Has(fsnotify.Rename) {
+		w.recordModify(relPath, now)
+	}
+}
+
+func (w *Watcher) walkAndWatch(ctx context.Context, startAbs, startRel string, emitCreate bool, now time.Time) error {
+	return filepath.WalkDir(startAbs, func(curAbs string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-w.stopCh:
+			return errors.New("watcher: stopped")
+		default:
+		}
+
+		var relPath string
+		if curAbs == w.absRoot {
+			relPath = ""
+		} else {
+			relOS, err := filepath.Rel(w.absRoot, curAbs)
+			if err != nil {
+				return nil
+			}
+			normRel, normErr := pathutil.NormalizeRelPath(relOS)
+			if normErr != nil {
+				w.emitWarning(ScanWarning{
+					RelPath: filepath.ToSlash(relOS),
+					Reason:  "invalid relative path",
+					Err:     normErr,
+				})
+				return skipEntry(d)
+			}
+			relPath = normRel
+		}
+
+		if walkErr != nil {
+			if curAbs == startAbs && startRel == "" {
+				return walkErr
+			}
+			w.emitWarning(ScanWarning{
+				RelPath: relPath,
+				Reason:  warningReason(walkErr),
+				Err:     walkErr,
+			})
+			return nil
+		}
+
+		if relPath != "" {
+			if skip, reason := isReparseOrSpecial(d.Type()); skip {
+				w.emitWarning(ScanWarning{
+					RelPath: relPath,
+					Reason:  reason,
+				})
+				return skipEntry(d)
+			}
+			if isIgnoredRelPath(w.matcher, relPath, d.IsDir()) {
+				return skipEntry(d)
+			}
+		}
+
+		if d.IsDir() {
+			if err := w.fsw.Add(curAbs); err != nil {
+				if relPath == "" {
+					return fmt.Errorf("watcher: watch root %q: %w", curAbs, err)
+				}
+				w.emitWarning(ScanWarning{
+					RelPath: relPath,
+					Reason:  warningReason(err),
+					Err:     err,
+				})
+				return fs.SkipDir
+			}
+			if relPath != "" {
+				w.watchedDirs[relPath] = struct{}{}
+				if emitCreate {
+					w.recordCreate(relPath, true, now)
+				}
+			}
+			return nil
+		}
+
+		if emitCreate && relPath != "" {
+			w.recordCreate(relPath, false, now)
+		}
+		return nil
+	})
+}
+
+func (w *Watcher) removeWatchedTree(dirRel string) {
+	prefix := dirRel + "/"
+	for d := range w.watchedDirs {
+		if d == dirRel || strings.HasPrefix(d, prefix) {
+			delete(w.watchedDirs, d)
+			_ = w.fsw.Remove(w.absForRel(d))
+		}
+	}
+	for k := range w.knownFileID {
+		if k == dirRel || strings.HasPrefix(k, prefix) {
+			delete(w.knownFileID, k)
+		}
+	}
+}
+
+func (w *Watcher) absForRel(relPath string) string {
+	return filepath.Join(w.absRoot, filepath.FromSlash(relPath))
+}
+
+func (w *Watcher) recordCreate(relPath string, isDir bool, now time.Time) {
+	fid, err := FileID(w.absForRel(relPath))
+	if err == nil && fid != "" {
+		if match := w.consumeMatchingPendingDelete(relPath, isDir, fid); match != nil {
+			w.knownFileID[relPath] = fid
+			if match.createdInWindow {
+				w.pending[relPath] = &pendingItem{
+					relPath:         relPath,
+					kind:            EventCreate,
+					isDir:           isDir,
+					createdInWindow: true,
+					phase:           phaseDebounce,
+					readyAt:         now.Add(w.debounce),
+				}
+			} else {
+				oldOrigin := match.oldRelPath
+				if oldOrigin == "" {
+					oldOrigin = match.relPath
+				}
+				w.pending[relPath] = &pendingItem{
+					relPath:    relPath,
+					oldRelPath: oldOrigin,
+					kind:       EventRename,
+					isDir:      isDir,
+					phase:      phaseDebounce,
+					readyAt:    now.Add(w.debounce),
+				}
+			}
+			return
+		}
+		w.knownFileID[relPath] = fid
+	}
+
+	if p, ok := w.pending[relPath]; ok {
+		if p.kind == EventDelete {
+			p.kind = EventModify
+			p.oldRelPath = ""
+			p.deletedFileID = ""
+			p.createdInWindow = false
+		}
+		p.isDir = isDir
+		p.phase = phaseDebounce
+		p.readyAt = now.Add(w.debounce)
+		return
+	}
+
+	w.pending[relPath] = &pendingItem{
+		relPath:         relPath,
+		kind:            EventCreate,
+		isDir:           isDir,
+		createdInWindow: true,
+		phase:           phaseDebounce,
+		readyAt:         now.Add(w.debounce),
+	}
+}
+
+func (w *Watcher) consumeMatchingPendingDelete(newRel string, isDir bool, fid string) *pendingItem {
+	for path, p := range w.pending {
+		if path == newRel || p.kind != EventDelete || p.isDir != isDir || p.deletedFileID != fid {
+			continue
+		}
+		if _, err := os.Lstat(w.absForRel(path)); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		delete(w.pending, path)
+		return p
+	}
+	return nil
+}
+
+func (w *Watcher) recordModify(relPath string, now time.Time) {
+	if fid, err := FileID(w.absForRel(relPath)); err == nil && fid != "" {
+		w.knownFileID[relPath] = fid
+	}
+	if p, ok := w.pending[relPath]; ok {
+		if p.kind == EventDelete {
+			p.kind = EventModify
+			p.oldRelPath = ""
+			p.deletedFileID = ""
+			p.createdInWindow = false
+		}
+		p.isDir = false
+		p.phase = phaseDebounce
+		p.readyAt = now.Add(w.debounce)
+		return
+	}
+
+	w.pending[relPath] = &pendingItem{
+		relPath: relPath,
+		kind:    EventModify,
+		isDir:   false,
+		phase:   phaseDebounce,
+		readyAt: now.Add(w.debounce),
+	}
+}
+
+func (w *Watcher) recordDelete(relPath string, isDir bool, now time.Time) {
+	fid := w.knownFileID[relPath]
+	delete(w.knownFileID, relPath)
+
+	if p, ok := w.pending[relPath]; ok {
+		if p.kind == EventRename && p.oldRelPath != "" {
+			oldPath := p.oldRelPath
+			if _, existsInPending := w.pending[oldPath]; !existsInPending {
+				if _, err := os.Lstat(w.absForRel(oldPath)); errors.Is(err, os.ErrNotExist) {
+					delete(w.pending, relPath)
+					w.pending[oldPath] = &pendingItem{
+						relPath:       oldPath,
+						kind:          EventDelete,
+						isDir:         p.isDir || isDir,
+						deletedFileID: fid,
+						phase:         phaseDebounce,
+						readyAt:       now.Add(w.debounce),
+					}
+					return
+				}
+			}
+			p.oldRelPath = ""
+		}
+		p.kind = EventDelete
+		p.isDir = p.isDir || isDir
+		p.deletedFileID = fid
+		p.phase = phaseDebounce
+		p.readyAt = now.Add(w.debounce)
+		return
+	}
+
+	w.pending[relPath] = &pendingItem{
+		relPath:       relPath,
+		kind:          EventDelete,
+		isDir:         isDir,
+		deletedFileID: fid,
+		phase:         phaseDebounce,
+		readyAt:       now.Add(w.debounce),
+	}
+}
+
+func (w *Watcher) flushReady(ctx context.Context, now time.Time) bool {
+	var readyKeys []string
+	for k, p := range w.pending {
+		if !p.readyAt.After(now) {
+			readyKeys = append(readyKeys, k)
+		}
+	}
+	slices.Sort(readyKeys)
+
+	for _, k := range readyKeys {
+		p, ok := w.pending[k]
+		if !ok || p.readyAt.After(now) {
+			continue
+		}
+		if !w.settleItem(ctx, p, now) {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *Watcher) scheduleStability(p *pendingItem, info fs.FileInfo, now time.Time) {
+	p.phase = phaseStabilizing
+	p.stableSize = info.Size()
+	p.stableModTime = info.ModTime()
+	p.readyAt = now.Add(w.stability)
+}
+
+func (w *Watcher) emitWithFileID(ctx context.Context, p *pendingItem, absPath string, isDir bool) bool {
+	fid, err := FileID(absPath)
+	delete(w.pending, p.relPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return w.sendEvent(ctx, Event{
+				RelPath: p.relPath,
+				Kind:    EventDelete,
+				IsDir:   isDir,
+			})
+		}
+		w.emitWarning(ScanWarning{
+			RelPath: p.relPath,
+			Reason:  warningReason(err),
+			Err:     err,
+		})
+		return true
+	}
+	w.knownFileID[p.relPath] = fid
+	return w.sendEvent(ctx, Event{
+		RelPath:    p.relPath,
+		OldRelPath: p.oldRelPath,
+		Kind:       p.kind,
+		IsDir:      isDir,
+		FileID:     fid,
+	})
+}
+
+func (w *Watcher) settleItem(ctx context.Context, p *pendingItem, now time.Time) bool {
+	absPath := w.absForRel(p.relPath)
+	info, statErr := os.Lstat(absPath)
+
+	if p.kind == EventDelete {
+		if statErr == nil {
+			if info.IsDir() {
+				delete(w.pending, p.relPath)
+				return true
+			}
+			// Recreated after delete; re-verify stability before emitting Modify.
+			p.kind = EventModify
+			p.oldRelPath = ""
+			p.deletedFileID = ""
+			p.createdInWindow = false
+			p.isDir = false
+			w.scheduleStability(p, info, now)
+			return true
+		}
+		delete(w.pending, p.relPath)
+		return w.sendEvent(ctx, Event{
+			RelPath: p.relPath,
+			Kind:    EventDelete,
+			IsDir:   p.isDir,
+		})
+	}
+
+	if statErr != nil {
+		delete(w.pending, p.relPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return w.sendEvent(ctx, Event{
+				RelPath: p.relPath,
+				Kind:    EventDelete,
+				IsDir:   p.isDir,
+			})
+		}
+		w.emitWarning(ScanWarning{
+			RelPath: p.relPath,
+			Reason:  warningReason(statErr),
+			Err:     statErr,
+		})
+		return true
+	}
+
+	if skip, reason := isReparseOrSpecial(info.Mode()); skip {
+		delete(w.pending, p.relPath)
+		w.emitWarning(ScanWarning{
+			RelPath: p.relPath,
+			Reason:  reason,
+		})
+		return true
+	}
+
+	if p.isDir || info.IsDir() {
+		return w.emitWithFileID(ctx, p, absPath, true)
+	}
+
+	if p.phase == phaseDebounce || info.Size() != p.stableSize || !info.ModTime().Equal(p.stableModTime) {
+		w.scheduleStability(p, info, now)
+		return true
+	}
+
+	return w.emitWithFileID(ctx, p, absPath, false)
+}
