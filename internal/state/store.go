@@ -46,6 +46,21 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+func isInMemoryDSN(dbPath string) bool {
+	lower := strings.ToLower(strings.TrimSpace(dbPath))
+	if lower == ":memory:" || strings.HasPrefix(lower, "file::memory:") {
+		return true
+	}
+	if strings.HasPrefix(lower, "file:") {
+		if _, rawQuery, ok := strings.Cut(lower, "?"); ok {
+			if q, err := url.ParseQuery(rawQuery); err == nil && q.Get("mode") == "memory" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Open initializes the SQLite WAL store at dbPath, verifying integrity and recovering
 // corrupt databases by moving them to <dbPath>.corrupt.<timestamp> before rebuilding.
 func Open(ctx context.Context, dbPath string) (*OpenResult, error) {
@@ -55,18 +70,18 @@ func Open(ctx context.Context, dbPath string) (*OpenResult, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, fmt.Errorf("%w: dbPath cannot be empty", ErrInvalidArgument)
 	}
+	if isInMemoryDSN(dbPath) {
+		return nil, fmt.Errorf("%w: in-memory SQLite databases are not supported", ErrInvalidArgument)
+	}
 
-	isMemory := dbPath == ":memory:" || strings.HasPrefix(dbPath, "file::memory:")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create state dir: %w", err)
+	}
 	existed := false
-	if !isMemory {
-		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-			return nil, fmt.Errorf("create state dir: %w", err)
-		}
-		if _, err := os.Stat(dbPath); err == nil {
-			existed = true
-		} else if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("stat dbPath: %w", err)
-		}
+	if _, err := os.Stat(dbPath); err == nil {
+		existed = true
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("stat dbPath: %w", err)
 	}
 
 	openAndInit := func() (*Store, error) {
@@ -104,7 +119,7 @@ func Open(ctx context.Context, dbPath string) (*OpenResult, error) {
 		return &OpenResult{Store: store}, nil
 	}
 
-	if !existed || isMemory || !isCorruptionErr(err) {
+	if !existed || !isCorruptionErr(err) {
 		return nil, err
 	}
 
@@ -147,7 +162,7 @@ func buildDSN(dbPath string, readOnly bool) (string, error) {
 		}
 		return dbPath + sep + encoded, nil
 	}
-	if dbPath != ":memory:" && strings.ContainsRune(dbPath, '?') {
+	if strings.ContainsRune(dbPath, '?') {
 		return "", fmt.Errorf("%w: dbPath cannot contain '?'", ErrInvalidArgument)
 	}
 	return dbPath + "?" + encoded, nil
@@ -679,9 +694,16 @@ func (s *Store) SetIgnoreRules(ctx context.Context, scope string, rules []Ignore
 		}
 		defer stmt.Close()
 
+		allZeroOrder := true
+		for _, r := range rules {
+			if r.SortOrder != 0 {
+				allZeroOrder = false
+				break
+			}
+		}
 		for i, r := range rules {
 			order := r.SortOrder
-			if order == 0 {
+			if allZeroOrder {
 				order = i
 			}
 			if _, err := stmt.ExecContext(ctx, scope, r.Pattern, order); err != nil {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -600,5 +601,117 @@ func TestStore_CRUDCoverage(t *testing.T) {
 	}
 	if _, err := s.GetMapping(ctx, m.ID); !errors.Is(err, state.ErrNotFound) {
 		t.Fatalf("expected mapping cascade delete, got err=%v", err)
+	}
+}
+
+func TestOpen_RejectsInMemoryDSNs(t *testing.T) {
+	ctx := context.Background()
+	cases := []string{
+		":memory:",
+		" :MEMORY: ",
+		"file::memory:",
+		"file::memory:?cache=shared",
+		"file:memtest?mode=memory&cache=shared",
+	}
+	for _, dsn := range cases {
+		res, err := state.Open(ctx, dsn)
+		if !errors.Is(err, state.ErrInvalidArgument) {
+			if res != nil && res.Store != nil {
+				_ = res.Store.Close()
+			}
+			t.Fatalf("Open(%q) err = %v, want ErrInvalidArgument", dsn, err)
+		}
+	}
+}
+
+func TestBatchWriter_ConsecutiveFailuresClearStickyErr(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	_, m := seedAccountAndMapping(t, s, `D:\Sync\StickyErr`)
+
+	bw := state.NewBatchWriter(s, 2, time.Hour)
+	defer bw.Close()
+
+	// Batch 1 (2 items == maxBatch) triggers an auto-flush that fails FK check and sets stickyErr.
+	if err := bw.EnqueueUpsert(ctx, state.Entry{
+		MappingID: "missing-mapping-1",
+		RelPath:   "bad1-a.txt",
+		Kind:      state.EntryKindFile,
+	}); err != nil {
+		t.Fatalf("EnqueueUpsert bad1-a: %v", err)
+	}
+	if err := bw.EnqueueUpsert(ctx, state.Entry{
+		MappingID: "missing-mapping-1",
+		RelPath:   "bad1-b.txt",
+		Kind:      state.EntryKindFile,
+	}); err != nil {
+		t.Fatalf("EnqueueUpsert bad1-b: %v", err)
+	}
+
+	// Batch 2 also fails FK check when flushed; Flush must return BOTH failures and clear stickyErr.
+	if err := bw.EnqueueUpsert(ctx, state.Entry{
+		MappingID: "missing-mapping-2",
+		RelPath:   "bad2.txt",
+		Kind:      state.EntryKindFile,
+	}); err != nil {
+		t.Fatalf("EnqueueUpsert bad2: %v", err)
+	}
+
+	err := bw.Flush(ctx)
+	if err == nil {
+		t.Fatalf("expected Flush after consecutive failures to return error")
+	}
+	if !strings.Contains(err.Error(), "bad1-a.txt") || !strings.Contains(err.Error(), "bad2.txt") {
+		t.Fatalf("expected joined error containing both bad1-a.txt and bad2.txt, got: %v", err)
+	}
+
+	// Subsequent valid batch must succeed without leaking the earlier stickyErr.
+	if err := bw.EnqueueUpsert(ctx, state.Entry{
+		MappingID: m.ID,
+		RelPath:   "good.txt",
+		Kind:      state.EntryKindFile,
+		SyncState: "synced",
+	}); err != nil {
+		t.Fatalf("EnqueueUpsert good: %v", err)
+	}
+	if err := bw.Flush(ctx); err != nil {
+		t.Fatalf("expected subsequent valid Flush to succeed without stale stickyErr, got: %v", err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatalf("expected Close to return nil after stickyErr cleared, got: %v", err)
+	}
+	if _, err := s.GetEntry(ctx, m.ID, "good.txt"); err != nil {
+		t.Fatalf("GetEntry good.txt: %v", err)
+	}
+}
+
+func TestIgnoreRules_PreservesExplicitSortOrderZero(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	err := s.SetIgnoreRules(ctx, state.ScopeGlobal, []state.IgnoreRule{
+		{Pattern: "ten.tmp", SortOrder: 10},
+		{Pattern: "one.tmp", SortOrder: 1},
+		{Pattern: "zero.tmp", SortOrder: 0},
+	})
+	if err != nil {
+		t.Fatalf("SetIgnoreRules: %v", err)
+	}
+
+	got, err := s.ListIgnoreRules(ctx, state.ScopeGlobal)
+	if err != nil {
+		t.Fatalf("ListIgnoreRules: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len(ListIgnoreRules) = %d, want 3", len(got))
+	}
+
+	wantPatterns := []string{"zero.tmp", "one.tmp", "ten.tmp"}
+	wantOrders := []int{0, 1, 10}
+	for i := range wantPatterns {
+		if got[i].Pattern != wantPatterns[i] || got[i].SortOrder != wantOrders[i] {
+			t.Fatalf("rule[%d] = (%q, %d), want (%q, %d); full=%+v",
+				i, got[i].Pattern, got[i].SortOrder, wantPatterns[i], wantOrders[i], got)
+		}
 	}
 }

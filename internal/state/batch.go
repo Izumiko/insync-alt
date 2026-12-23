@@ -196,7 +196,9 @@ func (b *BatchWriter) run() {
 		clear(pending)
 		pending = pending[:0]
 		if err != nil {
-			return err
+			joined := errors.Join(stickyErr, err)
+			stickyErr = nil
+			return joined
 		}
 		err = stickyErr
 		stickyErr = nil
@@ -224,7 +226,7 @@ func (b *BatchWriter) run() {
 				}
 				if len(pending) >= b.maxBatch {
 					if err := flushPending(); err != nil {
-						stickyErr = errors.Join(stickyErr, err)
+						stickyErr = err
 					}
 				}
 			}
@@ -232,7 +234,7 @@ func (b *BatchWriter) run() {
 		case <-timerCh:
 			timerCh = nil
 			if err := flushPending(); err != nil {
-				stickyErr = errors.Join(stickyErr, err)
+				stickyErr = err
 			}
 		}
 	}
