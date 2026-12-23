@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -873,6 +874,220 @@ func TestWatcher_PendingRenameVanishAndSubdirDelete(t *testing.T) {
 		}
 		if len(w.pending) != 0 {
 			t.Fatalf("expected empty pending map after flush, got: %+v", w.pending)
+		}
+	})
+
+	t.Run("deterministic_vanished_renamed_dir", func(t *testing.T) {
+		root := t.TempDir()
+		matcher, err := ignore.NewMatcher([]string{"ignored_sub/"})
+		if err != nil {
+			t.Fatalf("NewMatcher: %v", err)
+		}
+		debounce := 100 * time.Millisecond
+		w, err := New(root, matcher, debounce)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = w.Close() })
+
+		ctx := context.Background()
+		drainEvents := func() []Event {
+			var out []Event
+			for {
+				select {
+				case ev := <-w.eventsCh:
+					out = append(out, ev)
+				default:
+					return out
+				}
+			}
+		}
+
+		dirA := filepath.Join(root, "dirA")
+		if err := os.MkdirAll(filepath.Join(dirA, "ignored_sub"), 0o755); err != nil {
+			t.Fatalf("MkdirAll(dirA/ignored_sub): %v", err)
+		}
+		moveIn := filepath.Join(root, "moveIn.txt")
+		if err := os.WriteFile(moveIn, []byte("move in"), 0o644); err != nil {
+			t.Fatalf("WriteFile(moveIn): %v", err)
+		}
+
+		if err := w.walkAndWatch(ctx, w.absRoot, "", false, time.Time{}); err != nil {
+			t.Fatalf("walkAndWatch: %v", err)
+		}
+		fidDirA, err := FileID(dirA)
+		if err != nil {
+			t.Fatalf("FileID(dirA): %v", err)
+		}
+		w.knownFileID["dirA"] = fidDirA
+		fidMoveIn, err := FileID(moveIn)
+		if err != nil {
+			t.Fatalf("FileID(moveIn): %v", err)
+		}
+		w.knownFileID["moveIn.txt"] = fidMoveIn
+
+		dirB := filepath.Join(root, "dirB")
+		t0 := time.Now()
+		if err := os.Rename(dirA, dirB); err != nil {
+			t.Fatalf("Rename(dirA -> dirB): %v", err)
+		}
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirA, Op: fsnotify.Rename}, t0)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirB, Op: fsnotify.Create}, t0.Add(time.Millisecond))
+		// Track a nested watched subdir + knownFileID under dirB to verify subtree cleanup too.
+		w.watchedDirs["dirB/nested"] = struct{}{}
+		w.knownFileID["dirB/nested"] = "nested-fid"
+
+		movedInside := filepath.Join(dirB, "moved.txt")
+		if err := os.Rename(moveIn, movedInside); err != nil {
+			t.Fatalf("Rename(moveIn -> dirB/moved.txt): %v", err)
+		}
+		w.handleFSEvent(ctx, fsnotify.Event{Name: moveIn, Op: fsnotify.Rename}, t0.Add(2*time.Millisecond))
+		w.handleFSEvent(ctx, fsnotify.Event{Name: movedInside, Op: fsnotify.Create}, t0.Add(3*time.Millisecond))
+
+		if p := w.pending["dirB"]; p == nil || p.kind != EventRename || p.oldRelPath != "dirA" || !p.isDir {
+			t.Fatalf("expected pending EventRename dirA -> dirB, got %+v", p)
+		}
+
+		// Delete dirB on disk BEFORE Remove("dirB") event arrives.
+		if err := os.RemoveAll(dirB); err != nil {
+			t.Fatalf("RemoveAll(dirB): %v", err)
+		}
+		t1 := t0.Add(debounce + time.Millisecond)
+		if !w.flushReady(ctx, t1) {
+			t.Fatal("flushReady returned false")
+		}
+		// Delayed OS Remove events arrive after vanish detection.
+		w.handleFSEvent(ctx, fsnotify.Event{Name: movedInside, Op: fsnotify.Remove}, t1.Add(time.Millisecond))
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirB, Op: fsnotify.Remove}, t1.Add(2*time.Millisecond))
+
+		if !w.flushReady(ctx, t1.Add(debounce+5*time.Millisecond)) {
+			t.Fatal("flushReady returned false after vanish debounce")
+		}
+
+		evs := drainEvents()
+		var sawDirADel, sawMoveInDel bool
+		for _, e := range evs {
+			if e.RelPath == "dirB" || strings.HasPrefix(e.RelPath, "dirB/") {
+				t.Fatalf("unexpected event for vanished renamed dirB: %+v (all=%+v)", e, evs)
+			}
+			if e.RelPath == "dirA" && e.Kind == EventDelete && e.IsDir {
+				sawDirADel = true
+			}
+			if e.RelPath == "moveIn.txt" && e.Kind == EventDelete {
+				sawMoveInDel = true
+			}
+		}
+		if !sawDirADel || !sawMoveInDel {
+			t.Fatalf("expected EventDelete for dirA and moveIn.txt, got: %+v", evs)
+		}
+
+		for _, leaked := range []string{"dirB", "dirB/nested"} {
+			if _, ok := w.watchedDirs[leaked]; ok {
+				t.Fatalf("dir %q leaked in watchedDirs", leaked)
+			}
+		}
+		if _, ok := w.ignoredDirs["dirB/ignored_sub"]; ok {
+			t.Fatal("dirB/ignored_sub leaked in ignoredDirs")
+		}
+		for k := range w.knownFileID {
+			if k == "dirB" || strings.HasPrefix(k, "dirB/") {
+				t.Fatalf("key %q leaked in knownFileID", k)
+			}
+		}
+		if len(w.pending) != 0 {
+			t.Fatalf("expected empty pending map, got: %+v", w.pending)
+		}
+
+		// Recreating dirB and dirB/new.txt must re-watch dirB and emit events.
+		if err := os.MkdirAll(dirB, 0o755); err != nil {
+			t.Fatalf("MkdirAll(recreated dirB): %v", err)
+		}
+		newFile := filepath.Join(dirB, "new.txt")
+		if err := os.WriteFile(newFile, []byte("recreated"), 0o644); err != nil {
+			t.Fatalf("WriteFile(dirB/new.txt): %v", err)
+		}
+		t2 := t1.Add(time.Second)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirB, Op: fsnotify.Create}, t2)
+		if _, watched := w.watchedDirs["dirB"]; !watched {
+			t.Fatal("expected recreated dirB to be re-added to watchedDirs")
+		}
+		if !w.flushReady(ctx, t2.Add(debounce+time.Millisecond)) {
+			t.Fatal("flushReady returned false for recreated dirB")
+		}
+		if !w.flushReady(ctx, t2.Add(debounce+w.stability+2*time.Millisecond)) {
+			t.Fatal("flushReady returned false for recreated dirB/new.txt stability")
+		}
+		evs2 := drainEvents()
+		var sawRecreatedDir, sawRecreatedFile bool
+		for _, e := range evs2 {
+			if e.RelPath == "dirB" && e.Kind == EventCreate && e.IsDir {
+				sawRecreatedDir = true
+			}
+			if e.RelPath == "dirB/new.txt" && e.Kind == EventCreate && !e.IsDir {
+				sawRecreatedFile = true
+			}
+		}
+		if !sawRecreatedDir || !sawRecreatedFile {
+			t.Fatalf("expected EventCreate for recreated dirB and dirB/new.txt, got: %+v", evs2)
+		}
+	})
+
+	t.Run("real_vanished_renamed_dir_and_recreate", func(t *testing.T) {
+		root := t.TempDir()
+		w, err := New(root, nil, 250*time.Millisecond)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := w.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = w.Close() })
+
+		dirA := filepath.Join(root, "dirA")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatalf("MkdirAll(dirA): %v", err)
+		}
+		waitForMatchingEvent(t, w.Events(), 2*time.Second, func(e Event) bool {
+			return e.RelPath == "dirA" && e.Kind == EventCreate && e.IsDir
+		})
+
+		dirB := filepath.Join(root, "dirB")
+		if err := os.Rename(dirA, dirB); err != nil {
+			t.Fatalf("Rename(dirA -> dirB): %v", err)
+		}
+		time.Sleep(30 * time.Millisecond)
+		if err := os.RemoveAll(dirB); err != nil {
+			t.Fatalf("RemoveAll(dirB): %v", err)
+		}
+
+		evs := collectEventsFor(w.Events(), 900*time.Millisecond)
+		var sawDeleteDirA bool
+		for _, e := range evs {
+			if e.RelPath == "dirB" {
+				t.Fatalf("unexpected event for vanished renamed dirB: %+v (all=%+v)", e, evs)
+			}
+			if e.RelPath == "dirA" && e.Kind == EventDelete && e.IsDir {
+				sawDeleteDirA = true
+			}
+		}
+		if !sawDeleteDirA {
+			t.Fatalf("expected EventDelete(dirA), got: %+v", evs)
+		}
+
+		// Recreate dirB and write dirB/new.txt to confirm live watching resumes cleanly.
+		if err := os.MkdirAll(dirB, 0o755); err != nil {
+			t.Fatalf("MkdirAll(recreated dirB): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dirB, "new.txt"), []byte("hello"), 0o644); err != nil {
+			t.Fatalf("WriteFile(dirB/new.txt): %v", err)
+		}
+		ev, _ := waitForMatchingEvent(t, w.Events(), 2*time.Second, func(e Event) bool {
+			return e.RelPath == "dirB/new.txt"
+		})
+		if ev.Kind != EventCreate && ev.Kind != EventModify {
+			t.Fatalf("unexpected event kind for recreated dirB/new.txt: %+v", ev)
 		}
 	})
 }

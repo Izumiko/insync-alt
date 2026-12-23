@@ -354,25 +354,26 @@ func (w *Watcher) handleFSEvent(ctx context.Context, ev fsnotify.Event, now time
 	info, statErr := os.Lstat(absPath)
 	isRemoveOrGoneRename := ev.Has(fsnotify.Remove) || (ev.Has(fsnotify.Rename) && errors.Is(statErr, os.ErrNotExist))
 	if isRemoveOrGoneRename {
-		if exp, suppressed := w.suppressedDeletes[relPath]; suppressed {
-			delete(w.suppressedDeletes, relPath)
-			if !now.After(exp) {
-				return
-			}
-		}
+		fid := w.knownFileID[relPath]
 		_, wasWatchedDir := w.watchedDirs[relPath]
 		_, wasIgnoredDir := w.ignoredDirs[relPath]
 		wasDir := wasWatchedDir || wasIgnoredDir
 		if wasIgnoredDir {
 			w.removeIgnoredTree(relPath)
 		}
-		if isIgnoredRelPath(w.matcher, relPath, wasDir) {
-			return
-		}
 		if wasWatchedDir {
 			w.removeWatchedTree(relPath, now)
 		}
-		w.recordDelete(relPath, wasDir, now)
+		if exp, suppressed := w.suppressedDeletes[relPath]; suppressed {
+			delete(w.suppressedDeletes, relPath)
+			if !now.After(exp) {
+				return
+			}
+		}
+		if isIgnoredRelPath(w.matcher, relPath, wasDir) {
+			return
+		}
+		w.recordDelete(relPath, wasDir, fid, now)
 		return
 	}
 
@@ -548,7 +549,7 @@ func (w *Watcher) removeWatchedTree(dirRel string, now time.Time) {
 		fid := w.knownFileID[k]
 		delete(w.knownFileID, k)
 		if p.kind == EventRename && p.oldRelPath != "" && p.oldRelPath != dirRel && !strings.HasPrefix(p.oldRelPath, prefix) {
-			if w.rewriteRenameToOldDelete(p, fid, p.isDir, now, true) {
+			if w.rewriteRenameToOldDelete(p, fid, p.isDir, now) {
 				continue
 			}
 		}
@@ -661,7 +662,7 @@ func (w *Watcher) recordModify(relPath string, now time.Time) {
 	}
 }
 
-func (w *Watcher) rewriteRenameToOldDelete(p *pendingItem, fid string, isDir bool, now time.Time, suppressDupRemove bool) bool {
+func (w *Watcher) rewriteRenameToOldDelete(p *pendingItem, fid string, isDir bool, now time.Time) bool {
 	if p.kind != EventRename || p.oldRelPath == "" {
 		return false
 	}
@@ -674,9 +675,7 @@ func (w *Watcher) rewriteRenameToOldDelete(p *pendingItem, fid string, isDir boo
 	}
 	delete(w.pending, p.relPath)
 	delete(w.knownFileID, p.relPath)
-	if suppressDupRemove {
-		w.suppressedDeletes[p.relPath] = now.Add(2 * w.debounce)
-	}
+	w.suppressedDeletes[p.relPath] = now.Add(2 * w.debounce)
 	w.pending[oldPath] = &pendingItem{
 		relPath:       oldPath,
 		kind:          EventDelete,
@@ -690,24 +689,30 @@ func (w *Watcher) rewriteRenameToOldDelete(p *pendingItem, fid string, isDir boo
 
 func (w *Watcher) transitionVanishedToDelete(p *pendingItem, isDir bool, now time.Time) {
 	fid := w.knownFileID[p.relPath]
+	_, wasWatchedDir := w.watchedDirs[p.relPath]
+	_, wasIgnoredDir := w.ignoredDirs[p.relPath]
+	if wasWatchedDir {
+		w.removeWatchedTree(p.relPath, now)
+	} else if wasIgnoredDir || isDir || p.isDir {
+		w.removeIgnoredTree(p.relPath)
+	}
 	delete(w.knownFileID, p.relPath)
-	if w.rewriteRenameToOldDelete(p, fid, isDir, now, true) {
+	if w.rewriteRenameToOldDelete(p, fid, isDir || wasWatchedDir, now) {
 		return
 	}
 	p.kind = EventDelete
 	p.oldRelPath = ""
-	p.isDir = p.isDir || isDir
+	p.isDir = p.isDir || isDir || wasWatchedDir
 	p.deletedFileID = fid
 	p.phase = phaseDebounce
 	p.readyAt = now.Add(w.debounce)
 }
 
-func (w *Watcher) recordDelete(relPath string, isDir bool, now time.Time) {
-	fid := w.knownFileID[relPath]
+func (w *Watcher) recordDelete(relPath string, isDir bool, fid string, now time.Time) {
 	delete(w.knownFileID, relPath)
 
 	if p, ok := w.pending[relPath]; ok {
-		if w.rewriteRenameToOldDelete(p, fid, isDir, now, false) {
+		if w.rewriteRenameToOldDelete(p, fid, isDir, now) {
 			return
 		}
 		p.oldRelPath = ""
