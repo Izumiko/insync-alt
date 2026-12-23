@@ -1,6 +1,6 @@
 # insync-alt 架构设计文档
 
-> **状态**：待审阅确认（M0）  
+> **状态**：已确认（M0，含选项 1 团队盘字段预留）  
 > **参考证据**：[insync-3.9.11-behavior.md](../rea-evidence/insync-3.9.11-behavior.md)  
 > **目标平台**：Windows（x86_64/arm64）、Linux（x86_64/arm64）
 
@@ -32,7 +32,7 @@
 ### 2.2 非目标（Non-Goals）
 1. **按需加载虚拟盘 / 占位符（Files On-Demand）**：涉及 Windows Cloud Filter API 与 Linux FUSE 内核/权限体系，v1 明确不做，专注真实本地文件同步。
 2. **Google Docs/Sheets/Slides 在线文档同步与格式转换**：不处理 `.gdoc` ↔ `.docx` 转换或虚拟导出（实例化 Google Drive 后端时强制启用 `skip_gdocs = true` 跳过云端原生在线文档）。
-3. **Google Shared Drives / SharePoint 多文档库**：**[设计决策]** v1 聚焦各网盘个人/账号主驱动器根目录与子目录（Google My Drive、OneDrive 主盘、Dropbox 个人空间、WebDAV 指定路径），暂不引入 Shared Drives 与 SharePoint 站点文档库枚举。
+3. **Google Shared Drives / SharePoint 多文档库**：**[设计决策（选项 1）]** v1 聚焦各网盘个人/账号主驱动器根目录与子目录（Google My Drive、OneDrive 主盘、Dropbox 个人空间、WebDAV 指定路径），暂不上线团队盘与 SharePoint 文档库发现 UI/RPC；但已在数据库 `mappings` 表预留可选字段 `remote_drive_id` / `remote_drive_type`（空字符串表示主盘），并在 `rcloneadapter` 中按 `(account_id, remote_drive_id)` 缓存后端 `Fs` 实例，后续增量接入团队盘时**无需改表也无需重构同步引擎**。
 4. **系统文件管理器角标扩展**：v1 不开发 Windows Explorer Shell Overlay 或 Linux Nautilus/Dolphin 插件。
 5. **macOS 首发打包支持**：保持路径与平台抽象整洁以便未来移植，但 v1 交付、测试与打包门禁聚焦 Windows 与 Linux。
 
@@ -132,7 +132,7 @@ insync-alt/
    - **纯内存高频数据（不落库）**：正在传输的字节进度、实时网速、ETA、防抖队列状态全部驻留内存，通过 `event.transfer_progress`（节流至 ~10 Hz）直接走 IPC 推送给 UI。
    - **SQLite 持久化数据（8 张核心表）**：
      - `accounts`：账号 ID、网盘类型（`onedrive`/`gdrive`/`dropbox`/`webdav`）、展示名、凭据索引键（**绝不存明文 Token**）、状态。
-     - `mappings`：映射 ID、`account_id`、`local_root`、`remote_root`、`mode`（`two_way`/`backup`）、`backup_delete_remote`、`conflict_policy`（`inherit`/`queue`/`auto_rename`）、`poll_interval_sec`、`paused`、`status`。
+     - `mappings`：映射 ID、`account_id`、`remote_drive_id`（可选，空表示主盘）、`remote_drive_type`（可选）、`local_root`、`remote_root`、`mode`（`two_way`/`backup`）、`backup_delete_remote`、`conflict_policy`（`inherit`/`queue`/`auto_rename`）、`poll_interval_sec`、`paused`、`status`。
      - `selective_rules`：`mapping_id`、`rel_path`、`rule`（`include`/`exclude`）、`auto_sync_new_children`。
      - `ignore_rules`：`scope`（`global` 或 `mapping_id`）、规则行文本。
      - `entries`（三方基线快照）：`(mapping_id, rel_path)` 主键、`norm_key`（小写 NFC）、`kind`（`file`/`dir`）、`local_file_id`、`remote_id`、`size`、`local_mtime_ns`、`remote_mtime_ns`、`content_hash`、`remote_etag`、`sync_state`。
@@ -221,7 +221,7 @@ Planner 每次针对单个 `mapping_id` 运行，以 **Base（SQLite `entries`�
 1. **隔离接口 `RemoteStore`**：
    - `internal/planner` 与 `internal/engine` 只依赖自有接口 `RemoteStore`（包含 `Capabilities`, `List`, `Stat`, `Upload`, `Download`, `Move`, `Mkdir`, `Delete`, `WatchChanges`），绝不直接 import `rclone` 类型。这样 `tests/mockdrive` 可以 100% 替代真网盘进行确定性故障测试。
 2. **`rcloneadapter` 精准裁剪与变更订阅模型**：
-   - 仅空白导入（blank import）所需的 4 个驱动包：`drive`（Google Drive，强制设置 `skip_gdocs = true` 跳过云端原生在线文档）、`onedrive`（OneDrive）、`dropbox`（Dropbox）、`webdav`（WebDAV），避免把 `rclone` 全量百余种后端拖进二进制。
+   - 仅空白导入（blank import）所需的 4 个驱动包：`drive`（Google Drive，强制设置 `skip_gdocs = true` 跳过云端原生在线文档）、`onedrive`（OneDrive）、`dropbox`（Dropbox）、`webdav`（WebDAV），避免把 `rclone` 全量百余种后端拖进二进制；底层以 `(account_id, remote_drive_id)` 为键缓存实例化后的 `fs.Fs`（`remote_drive_id` 为空即主盘）。
    - **增量变更监听（[设计决策] v1 简化模型）**：因 `rclone` 的 `fs.ChangeNotifier`（`ChangeNotify`）仅在进程内存维护变化状态而不向外部暴露可持久化游标，且只发送 `(relPath, EntryType)` 失效信号，v1 **不手写三套 Google/OneDrive/Dropbox 独立 REST 增量客户端**：
      - 运行期优先订阅 `fs.ChangeNotifier` 作为实时变化唤醒信号（局部刷新对应目录/路径）；
      - 服务启动、断线重连及定期对账时执行远端 `List` 与本地 `entries` 比对，确保不漏离线期间的任何变更；
