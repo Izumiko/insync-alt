@@ -400,3 +400,62 @@ func TestMockDrive_ConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestMockDrive_SupportsHashFalse(t *testing.T) {
+	ctx := context.Background()
+	drive := New(backend.Capabilities{
+		SupportsChangeNotify: true,
+		SupportsServerMove:   true,
+		SupportsHash:         false,
+		CaseSensitive:        true,
+	})
+
+	modTime := time.Date(2026, 5, 2, 8, 0, 0, 0, time.UTC)
+	uploaded, err := drive.Upload(ctx, "Docs/nohash.txt", bytes.NewReader([]byte("alpha")), 5, modTime, nil)
+	if err != nil {
+		t.Fatalf("Upload failed: %v", err)
+	}
+	if uploaded.ContentHash != "" {
+		t.Fatalf("Upload ContentHash = %q, want empty when SupportsHash=false", uploaded.ContentHash)
+	}
+	if uploaded.ETag == "" {
+		t.Fatal("expected non-empty ETag when SupportsHash=false")
+	}
+
+	statted, err := drive.Stat(ctx, "Docs/nohash.txt")
+	if err != nil {
+		t.Fatalf("Stat failed: %v", err)
+	}
+	if statted.ContentHash != "" {
+		t.Fatalf("Stat ContentHash = %q, want empty when SupportsHash=false", statted.ContentHash)
+	}
+
+	listed, err := drive.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	for _, entry := range listed {
+		if entry.ContentHash != "" {
+			t.Fatalf("List entry %q ContentHash = %q, want empty when SupportsHash=false", entry.RelPath, entry.ContentHash)
+		}
+	}
+
+	moved, err := drive.Move(ctx, "Docs/nohash.txt", "Docs/nohash-moved.txt")
+	if err != nil {
+		t.Fatalf("Move failed: %v", err)
+	}
+	if moved.ContentHash != "" {
+		t.Fatalf("Move ContentHash = %q, want empty when SupportsHash=false", moved.ContentHash)
+	}
+	if moved.ETag == "" || moved.ETag == uploaded.ETag {
+		t.Fatalf("expected updated non-empty ETag after Move, got %q (before %q)", moved.ETag, uploaded.ETag)
+	}
+
+	edited, err := drive.SimulateEdit("Docs/sim.txt", []byte("beta"), modTime)
+	if err != nil {
+		t.Fatalf("SimulateEdit failed: %v", err)
+	}
+	if edited.ContentHash != "" {
+		t.Fatalf("SimulateEdit ContentHash = %q, want empty when SupportsHash=false", edited.ContentHash)
+	}
+}

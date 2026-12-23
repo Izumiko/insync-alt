@@ -576,7 +576,10 @@ func (m *MockDrive) nextRemoteIDLocked() string {
 
 func (m *MockDrive) nextFileETagLocked(hashHex string) string {
 	m.nextRev++
-	return fmt.Sprintf("\"v%d-%s\"", m.nextRev, hashHex[:12])
+	if len(hashHex) >= 12 {
+		return fmt.Sprintf("\"v%d-%s\"", m.nextRev, hashHex[:12])
+	}
+	return fmt.Sprintf("\"v%d\"", m.nextRev)
 }
 
 func (m *MockDrive) nextDirETagLocked() string {
@@ -652,8 +655,11 @@ func (m *MockDrive) putFileLocked(relPath, key string, data []byte, modTime time
 		remoteID = m.nextRemoteIDLocked()
 	}
 
-	sum := sha256.Sum256(data)
-	hashHex := hex.EncodeToString(sum[:])
+	var contentHash string
+	if m.caps.SupportsHash {
+		sum := sha256.Sum256(data)
+		contentHash = hex.EncodeToString(sum[:])
+	}
 
 	entry := &storedEntry{
 		meta: backend.RemoteEntry{
@@ -663,8 +669,8 @@ func (m *MockDrive) putFileLocked(relPath, key string, data []byte, modTime time
 			IsDir:       false,
 			Size:        int64(len(data)),
 			ModTime:     modTime,
-			ContentHash: hashHex,
-			ETag:        m.nextFileETagLocked(hashHex),
+			ContentHash: contentHash,
+			ETag:        m.nextFileETagLocked(contentHash),
 		},
 		data: data,
 	}
