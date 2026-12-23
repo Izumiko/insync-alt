@@ -1,0 +1,10 @@
+vendor/
+*.exe
+*.deb
+*.tar
+*.gz
+
+# skills
+.agents/
+.claude/
+skills-lock.json
