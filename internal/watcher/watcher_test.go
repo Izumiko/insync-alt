@@ -14,6 +14,8 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
+
 	"insync-alt/internal/ignore"
 )
 
@@ -538,4 +540,339 @@ func TestWatcher_RenameAndLifecycle(t *testing.T) {
 			t.Fatalf("unexpected stray delete for renamed alpha.txt: %+v", e)
 		}
 	}
+}
+
+func TestWatcher_IgnoredDirDeleteTrailingSlash(t *testing.T) {
+	root := t.TempDir()
+	matcher, err := ignore.NewMatcher([]string{"ignored_dir/", "file_or_dir/"})
+	if err != nil {
+		t.Fatalf("NewMatcher: %v", err)
+	}
+
+	preIgnored := filepath.Join(root, "ignored_dir")
+	if err := os.MkdirAll(preIgnored, 0o755); err != nil {
+		t.Fatalf("MkdirAll(preIgnored): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(preIgnored, "existing.txt"), []byte("ignore"), 0o644); err != nil {
+		t.Fatalf("WriteFile(existing.txt): %v", err)
+	}
+
+	w, err := New(root, matcher, 150*time.Millisecond)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := w.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	// Deleting a pre-existing directory matched by trailing-slash rule must emit zero events.
+	if err := os.RemoveAll(preIgnored); err != nil {
+		t.Fatalf("RemoveAll(preIgnored): %v", err)
+	}
+	if evs := collectEventsFor(w.Events(), 450*time.Millisecond); len(evs) != 0 {
+		t.Fatalf("expected zero events when deleting pre-existing ignored dir, got: %+v", evs)
+	}
+
+	// Creating then deleting a directory matched by trailing-slash rule must emit zero events.
+	if err := os.MkdirAll(preIgnored, 0o755); err != nil {
+		t.Fatalf("MkdirAll(runtime ignored_dir): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(preIgnored, "new.txt"), []byte("ignore"), 0o644); err != nil {
+		t.Fatalf("WriteFile(new.txt): %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if err := os.RemoveAll(preIgnored); err != nil {
+		t.Fatalf("RemoveAll(runtime ignored_dir): %v", err)
+	}
+	if evs := collectEventsFor(w.Events(), 450*time.Millisecond); len(evs) != 0 {
+		t.Fatalf("expected zero events when deleting runtime-created ignored dir, got: %+v", evs)
+	}
+
+	// A regular file sharing the same name as a directory-only rule ("file_or_dir/") is NOT ignored
+	// and must still emit EventDelete when removed.
+	filePath := filepath.Join(root, "file_or_dir")
+	if err := os.WriteFile(filePath, []byte("not a dir"), 0o644); err != nil {
+		t.Fatalf("WriteFile(file_or_dir): %v", err)
+	}
+	created, _ := waitForMatchingEvent(t, w.Events(), 2*time.Second, func(e Event) bool {
+		return e.RelPath == "file_or_dir" && (e.Kind == EventCreate || e.Kind == EventModify)
+	})
+	if created.IsDir {
+		t.Fatalf("expected IsDir=false for regular file file_or_dir: %+v", created)
+	}
+	if err := os.Remove(filePath); err != nil {
+		t.Fatalf("Remove(file_or_dir): %v", err)
+	}
+	deleted, _ := waitForMatchingEvent(t, w.Events(), 2*time.Second, func(e Event) bool {
+		return e.RelPath == "file_or_dir" && e.Kind == EventDelete
+	})
+	if deleted.IsDir {
+		t.Fatalf("expected IsDir=false on delete of regular file file_or_dir: %+v", deleted)
+	}
+}
+
+func TestWatcher_PendingRenameVanishAndSubdirDelete(t *testing.T) {
+	t.Run("real_rename_then_immediate_remove", func(t *testing.T) {
+		root := t.TempDir()
+		w, err := New(root, nil, 250*time.Millisecond)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := w.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = w.Close() })
+
+		aPath := filepath.Join(root, "a.txt")
+		if err := os.WriteFile(aPath, []byte("origin"), 0o644); err != nil {
+			t.Fatalf("WriteFile(a.txt): %v", err)
+		}
+		waitForMatchingEvent(t, w.Events(), 2*time.Second, func(e Event) bool {
+			return e.RelPath == "a.txt"
+		})
+
+		bPath := filepath.Join(root, "b.txt")
+		if err := os.Rename(aPath, bPath); err != nil {
+			t.Fatalf("Rename(a.txt -> b.txt): %v", err)
+		}
+		time.Sleep(30 * time.Millisecond)
+		if err := os.Remove(bPath); err != nil {
+			t.Fatalf("Remove(b.txt): %v", err)
+		}
+
+		evs := collectEventsFor(w.Events(), 900*time.Millisecond)
+		var sawDeleteA bool
+		for _, e := range evs {
+			if e.RelPath == "b.txt" {
+				t.Fatalf("unexpected event for vanished rename destination b.txt: %+v (all=%+v)", e, evs)
+			}
+			if e.RelPath == "a.txt" && e.Kind == EventDelete {
+				sawDeleteA = true
+			}
+		}
+		if !sawDeleteA {
+			t.Fatalf("expected EventDelete for a.txt, got: %+v", evs)
+		}
+	})
+
+	t.Run("real_rename_into_subdir_then_remove_subdir", func(t *testing.T) {
+		root := t.TempDir()
+		subDir := filepath.Join(root, "sub")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(sub): %v", err)
+		}
+		srcPath := filepath.Join(root, "src.txt")
+		if err := os.WriteFile(srcPath, []byte("moving"), 0o644); err != nil {
+			t.Fatalf("WriteFile(src.txt): %v", err)
+		}
+
+		w, err := New(root, nil, 250*time.Millisecond)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := w.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = w.Close() })
+
+		// Seed src.txt knownFileID via a quick touch so rename pairs cleanly.
+		if err := os.WriteFile(srcPath, []byte("moving-2"), 0o644); err != nil {
+			t.Fatalf("WriteFile(src.txt update): %v", err)
+		}
+		waitForMatchingEvent(t, w.Events(), 2*time.Second, func(e Event) bool {
+			return e.RelPath == "src.txt"
+		})
+
+		dstPath := filepath.Join(subDir, "dst.txt")
+		if err := os.Rename(srcPath, dstPath); err != nil {
+			t.Fatalf("Rename(src.txt -> sub/dst.txt): %v", err)
+		}
+		time.Sleep(30 * time.Millisecond)
+		if err := os.RemoveAll(subDir); err != nil {
+			t.Fatalf("RemoveAll(sub): %v", err)
+		}
+
+		evs := collectEventsFor(w.Events(), 900*time.Millisecond)
+		var sawDeleteSrc, sawDeleteSub bool
+		for _, e := range evs {
+			if e.RelPath == "sub/dst.txt" {
+				t.Fatalf("unexpected event for sub/dst.txt inside deleted subdir: %+v (all=%+v)", e, evs)
+			}
+			if e.RelPath == "src.txt" && e.Kind == EventDelete {
+				sawDeleteSrc = true
+			}
+			if e.RelPath == "sub" && e.Kind == EventDelete && e.IsDir {
+				sawDeleteSub = true
+			}
+		}
+		if !sawDeleteSrc || !sawDeleteSub {
+			t.Fatalf("expected EventDelete for src.txt and sub, got: %+v", evs)
+		}
+	})
+
+	t.Run("deterministic_vanish_before_remove_event", func(t *testing.T) {
+		root := t.TempDir()
+		debounce := 100 * time.Millisecond
+		w, err := New(root, nil, debounce)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = w.Close() })
+
+		ctx := context.Background()
+		drainEvents := func() []Event {
+			var out []Event
+			for {
+				select {
+				case ev := <-w.eventsCh:
+					out = append(out, ev)
+				default:
+					return out
+				}
+			}
+		}
+
+		// Case 1: rename A -> B vanishes on disk in phaseDebounce before Remove(B) arrives.
+		a1 := filepath.Join(root, "a1.txt")
+		b1 := filepath.Join(root, "b1.txt")
+		if err := os.WriteFile(a1, []byte("one"), 0o644); err != nil {
+			t.Fatalf("WriteFile(a1): %v", err)
+		}
+		fidA1, err := FileID(a1)
+		if err != nil {
+			t.Fatalf("FileID(a1): %v", err)
+		}
+		w.knownFileID["a1.txt"] = fidA1
+
+		t0 := time.Now()
+		if err := os.Rename(a1, b1); err != nil {
+			t.Fatalf("Rename(a1 -> b1): %v", err)
+		}
+		w.handleFSEvent(ctx, fsnotify.Event{Name: a1, Op: fsnotify.Rename}, t0)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: b1, Op: fsnotify.Create}, t0.Add(time.Millisecond))
+
+		// Remove b1 before Remove event is processed, then run flushReady at debounce deadline.
+		if err := os.Remove(b1); err != nil {
+			t.Fatalf("Remove(b1): %v", err)
+		}
+		t1 := t0.Add(debounce + time.Millisecond)
+		if !w.flushReady(ctx, t1) {
+			t.Fatal("flushReady returned false")
+		}
+		// Delayed Remove(b1) arrives after vanish detection; must be suppressed.
+		w.handleFSEvent(ctx, fsnotify.Event{Name: b1, Op: fsnotify.Remove}, t1.Add(time.Millisecond))
+		if !w.flushReady(ctx, t1.Add(debounce+2*time.Millisecond)) {
+			t.Fatal("flushReady returned false after vanish debounce")
+		}
+		evs := drainEvents()
+		if len(evs) != 1 || evs[0].RelPath != "a1.txt" || evs[0].Kind != EventDelete {
+			t.Fatalf("phaseDebounce vanish: got %+v, want single EventDelete(a1.txt)", evs)
+		}
+
+		// Case 2: rename A2 -> B2 enters phaseStabilizing, then vanishes before FileID re-check.
+		a2 := filepath.Join(root, "a2.txt")
+		b2 := filepath.Join(root, "b2.txt")
+		if err := os.WriteFile(a2, []byte("two"), 0o644); err != nil {
+			t.Fatalf("WriteFile(a2): %v", err)
+		}
+		fidA2, err := FileID(a2)
+		if err != nil {
+			t.Fatalf("FileID(a2): %v", err)
+		}
+		w.knownFileID["a2.txt"] = fidA2
+
+		t2 := t1.Add(time.Second)
+		if err := os.Rename(a2, b2); err != nil {
+			t.Fatalf("Rename(a2 -> b2): %v", err)
+		}
+		w.handleFSEvent(ctx, fsnotify.Event{Name: a2, Op: fsnotify.Rename}, t2)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: b2, Op: fsnotify.Create}, t2.Add(time.Millisecond))
+
+		// Advance past debounce -> b2 enters phaseStabilizing.
+		t3 := t2.Add(debounce + 2*time.Millisecond)
+		if !w.flushReady(ctx, t3) {
+			t.Fatal("flushReady returned false entering stabilizing")
+		}
+		if p := w.pending["b2.txt"]; p == nil || p.phase != phaseStabilizing {
+			t.Fatalf("expected b2.txt in phaseStabilizing, got %+v", p)
+		}
+
+		// Delete b2 before stability deadline fires.
+		if err := os.Remove(b2); err != nil {
+			t.Fatalf("Remove(b2): %v", err)
+		}
+		t4 := t3.Add(w.stability + time.Millisecond)
+		if !w.flushReady(ctx, t4) {
+			t.Fatal("flushReady returned false in stabilizing vanish")
+		}
+		w.handleFSEvent(ctx, fsnotify.Event{Name: b2, Op: fsnotify.Remove}, t4.Add(time.Millisecond))
+		if !w.flushReady(ctx, t4.Add(debounce+2*time.Millisecond)) {
+			t.Fatal("flushReady returned false after stabilizing vanish debounce")
+		}
+		evs2 := drainEvents()
+		if len(evs2) != 1 || evs2[0].RelPath != "a2.txt" || evs2[0].Kind != EventDelete {
+			t.Fatalf("phaseStabilizing vanish: got %+v, want single EventDelete(a2.txt)", evs2)
+		}
+
+		// Case 3: removeWatchedTree rewrites pending rename into deleted subdir and clears created child.
+		sub := filepath.Join(root, "dir")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatalf("MkdirAll(dir): %v", err)
+		}
+		w.watchedDirs["dir"] = struct{}{}
+		xPath := filepath.Join(root, "x.txt")
+		if err := os.WriteFile(xPath, []byte("x"), 0o644); err != nil {
+			t.Fatalf("WriteFile(x): %v", err)
+		}
+		fidX, err := FileID(xPath)
+		if err != nil {
+			t.Fatalf("FileID(x): %v", err)
+		}
+		w.knownFileID["x.txt"] = fidX
+
+		t5 := t4.Add(time.Second)
+		yPath := filepath.Join(sub, "y.txt")
+		zPath := filepath.Join(sub, "z.txt")
+		if err := os.Rename(xPath, yPath); err != nil {
+			t.Fatalf("Rename(x -> dir/y): %v", err)
+		}
+		if err := os.WriteFile(zPath, []byte("z"), 0o644); err != nil {
+			t.Fatalf("WriteFile(dir/z): %v", err)
+		}
+		w.handleFSEvent(ctx, fsnotify.Event{Name: xPath, Op: fsnotify.Rename}, t5)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: yPath, Op: fsnotify.Create}, t5.Add(time.Millisecond))
+		w.handleFSEvent(ctx, fsnotify.Event{Name: zPath, Op: fsnotify.Create}, t5.Add(2*time.Millisecond))
+
+		if err := os.RemoveAll(sub); err != nil {
+			t.Fatalf("RemoveAll(dir): %v", err)
+		}
+		t6 := t5.Add(10 * time.Millisecond)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: sub, Op: fsnotify.Remove}, t6)
+		// Delayed child remove arrives after removeWatchedTree; suppressed for y.txt.
+		w.handleFSEvent(ctx, fsnotify.Event{Name: yPath, Op: fsnotify.Remove}, t6.Add(time.Millisecond))
+
+		if !w.flushReady(ctx, t6.Add(debounce+2*time.Millisecond)) {
+			t.Fatal("flushReady returned false after dir delete")
+		}
+		evs3 := drainEvents()
+		if len(evs3) != 2 {
+			t.Fatalf("expected 2 events (dir delete + x.txt delete), got: %+v", evs3)
+		}
+		if evs3[0].RelPath != "dir" || evs3[0].Kind != EventDelete || !evs3[0].IsDir {
+			t.Fatalf("unexpected first event: %+v", evs3[0])
+		}
+		if evs3[1].RelPath != "x.txt" || evs3[1].Kind != EventDelete {
+			t.Fatalf("unexpected second event: %+v", evs3[1])
+		}
+		if len(w.pending) != 0 {
+			t.Fatalf("expected empty pending map after flush, got: %+v", w.pending)
+		}
+	})
 }
