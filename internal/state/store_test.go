@@ -1,0 +1,604 @@
+package state_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"insync-alt/internal/state"
+)
+
+func openTestStore(t *testing.T) *state.Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	res, err := state.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("state.Open(%q): %v", dbPath, err)
+	}
+	t.Cleanup(func() {
+		if err := res.Store.Close(); err != nil {
+			t.Errorf("store.Close(): %v", err)
+		}
+	})
+	return res.Store
+}
+
+func seedAccountAndMapping(t *testing.T, s *state.Store, localRoot string) (state.Account, state.Mapping) {
+	t.Helper()
+	ctx := context.Background()
+	acc, err := s.CreateAccount(ctx, state.Account{
+		ID:            "acc-1",
+		Provider:      "gdrive",
+		DisplayName:   "Test Account",
+		CredentialKey: "cred-1",
+		Status:        "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	m, err := s.CreateMapping(ctx, state.Mapping{
+		ID:         "map-1",
+		AccountID:  acc.ID,
+		LocalRoot:  localRoot,
+		RemoteRoot: "/Sync",
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	return acc, m
+}
+
+func TestOpen_PragmasAndPools(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+
+	res, err := state.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer res.Store.Close()
+
+	if res.RecoveredFromCorruption {
+		t.Fatalf("expected RecoveredFromCorruption=false on fresh DB")
+	}
+
+	writer := res.Store.WriterDB()
+	reader := res.Store.ReaderDB()
+
+	if got := writer.Stats().MaxOpenConnections; got != 1 {
+		t.Fatalf("writer MaxOpenConnections = %d, want 1", got)
+	}
+	if got := reader.Stats().MaxOpenConnections; got != 4 {
+		t.Fatalf("reader MaxOpenConnections = %d, want 4", got)
+	}
+
+	expectedPragmas := map[string]string{
+		"journal_mode": "wal",
+		"synchronous":  "1",
+		"busy_timeout": "5000",
+		"foreign_keys": "1",
+		"temp_store":   "2",
+		"cache_size":   "-32000",
+	}
+
+	pools := []struct {
+		name string
+		db   *sql.DB
+	}{
+		{name: "writer", db: writer},
+		{name: "reader", db: reader},
+	}
+
+	for _, pool := range pools {
+		for pragma, want := range expectedPragmas {
+			var got string
+			if err := pool.db.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&got); err != nil {
+				t.Fatalf("%s PRAGMA %s failed: %v", pool.name, pragma, err)
+			}
+			if got != want {
+				t.Errorf("%s PRAGMA %s = %q, want %q", pool.name, pragma, got, want)
+			}
+		}
+	}
+
+	if _, err := reader.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES ('k', 'v')`); err == nil {
+		t.Fatalf("expected reader pool to reject writes via query_only=ON")
+	}
+}
+
+func TestOpen_CorruptDBRecovery(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+
+	garbage := []byte("corrupted-not-a-sqlite-header-1234567890")
+	if err := os.WriteFile(dbPath, garbage, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	res, err := state.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("state.Open on corrupt DB: %v", err)
+	}
+	if !res.RecoveredFromCorruption {
+		t.Fatalf("expected RecoveredFromCorruption=true, got false")
+	}
+
+	matches, err := filepath.Glob(dbPath + ".corrupt.*")
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 backup file matching %s.corrupt.*, got %v", dbPath, matches)
+	}
+	backedUp, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", matches[0], err)
+	}
+	if string(backedUp) != string(garbage) {
+		t.Fatalf("backup contents mismatch: got %q, want %q", backedUp, garbage)
+	}
+
+	// Verify rebuilt DB works cleanly.
+	if err := res.Store.SetSetting(ctx, "default_conflict_policy", state.PolicyQueue); err != nil {
+		t.Fatalf("SetSetting after recovery: %v", err)
+	}
+	val, ok, err := res.Store.GetSetting(ctx, "default_conflict_policy")
+	if err != nil || !ok || val != state.PolicyQueue {
+		t.Fatalf("GetSetting = (%q, %v, %v), want (%q, true, nil)", val, ok, err, state.PolicyQueue)
+	}
+	if err := res.Store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopening the recovered DB should NOT report corruption again.
+	res2, err := state.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("re-open recovered DB: %v", err)
+	}
+	defer res2.Store.Close()
+	if res2.RecoveredFromCorruption {
+		t.Fatalf("expected RecoveredFromCorruption=false on clean reopened DB")
+	}
+}
+
+func TestOpen_CorruptBTreePageRecovery(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+
+	res, err := state.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("initial Open: %v", err)
+	}
+	acc, m := seedAccountAndMapping(t, res.Store, `D:\Sync\BTree`)
+	_ = acc
+	for i := 0; i < 200; i++ {
+		if err := res.Store.UpsertEntry(ctx, state.Entry{
+			MappingID: m.ID,
+			RelPath:   fmt.Sprintf("dir/file-%04d.txt", i),
+			Kind:      "file",
+			Size:      int64(i),
+			SyncState: "synced",
+		}); err != nil {
+			t.Fatalf("UpsertEntry: %v", err)
+		}
+	}
+	if err := res.Store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	data, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if len(data) < 8192 {
+		t.Fatalf("expected DB file >= 8192 bytes, got %d", len(data))
+	}
+	// Preserve SQLite header on page 1, corrupt B-tree content on later pages.
+	for i := 4096; i < len(data); i++ {
+		data[i] ^= 0xFF
+	}
+	if err := os.WriteFile(dbPath, data, 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt B-tree: %v", err)
+	}
+
+	res2, err := state.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open corrupt B-tree DB: %v", err)
+	}
+	defer res2.Store.Close()
+	if !res2.RecoveredFromCorruption {
+		t.Fatalf("expected RecoveredFromCorruption=true for corrupt B-tree pages")
+	}
+
+	matches, err := filepath.Glob(dbPath + ".corrupt.*")
+	if err != nil || len(matches) == 0 {
+		t.Fatalf("expected .corrupt.* backup file, got %v (err=%v)", matches, err)
+	}
+}
+
+func TestMapping_OverlapAndReservedDriveFields(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	acc, err := s.CreateAccount(ctx, state.Account{
+		ID:            "acc-drive",
+		Provider:      "gdrive",
+		DisplayName:   "Work Drive",
+		CredentialKey: "cred-drive",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	created, err := s.CreateMapping(ctx, state.Mapping{
+		ID:              "map-work",
+		AccountID:       acc.ID,
+		RemoteDriveID:   "drive-123",
+		RemoteDriveType: "shared_drive",
+		LocalRoot:       `D:\Sync\Work`,
+		RemoteRoot:      "/Work",
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	if created.RemoteDriveID != "drive-123" {
+		t.Fatalf("RemoteDriveID = %q, want %q", created.RemoteDriveID, "drive-123")
+	}
+	if created.RemoteDriveType != "shared_drive" {
+		t.Fatalf("RemoteDriveType = %q, want %q", created.RemoteDriveType, "shared_drive")
+	}
+	if created.BackupDeleteRemote {
+		t.Fatalf("BackupDeleteRemote = true, want false default")
+	}
+	if created.Mode != state.ModeTwoWay {
+		t.Fatalf("Mode = %q, want %q", created.Mode, state.ModeTwoWay)
+	}
+	if created.ConflictPolicy != state.PolicyInherit {
+		t.Fatalf("ConflictPolicy = %q, want %q", created.ConflictPolicy, state.PolicyInherit)
+	}
+
+	got, err := s.GetMapping(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetMapping: %v", err)
+	}
+	if got.RemoteDriveID != "drive-123" || got.BackupDeleteRemote {
+		t.Fatalf("GetMapping round-trip mismatch: %+v", got)
+	}
+
+	// Exact/parent/child overlap must fail.
+	overlapCandidates := []string{
+		`D:\Sync\Work`,
+		`D:\Sync\Work\sub`,
+		`D:\Sync`,
+	}
+	if runtime.GOOS == "windows" {
+		overlapCandidates = append(overlapCandidates, `d:\sync\work\sub`, `d:\sync`)
+	}
+	for _, p := range overlapCandidates {
+		_, err := s.CreateMapping(ctx, state.Mapping{
+			AccountID: acc.ID,
+			LocalRoot: p,
+		})
+		if !errors.Is(err, state.ErrPathOverlap) {
+			t.Errorf("CreateMapping(%q) err = %v, want ErrPathOverlap", p, err)
+		}
+	}
+
+	// Sibling prefix must succeed.
+	sibling, err := s.CreateMapping(ctx, state.Mapping{
+		ID:        "map-work2",
+		AccountID: acc.ID,
+		LocalRoot: `D:\Sync\Work2`,
+		Mode:      state.ModeBackup,
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping sibling: %v", err)
+	}
+
+	// UpdateMapping must allow modifying same mapping without self-overlap,
+	// and forbid moving LocalRoot into another mapping's path.
+	sibling.ConflictPolicy = state.PolicyAutoRename
+	if _, err := s.UpdateMapping(ctx, sibling); err != nil {
+		t.Fatalf("UpdateMapping own fields: %v", err)
+	}
+	sibling.LocalRoot = `D:\Sync\Work\nested`
+	if _, err := s.UpdateMapping(ctx, sibling); !errors.Is(err, state.ErrPathOverlap) {
+		t.Fatalf("UpdateMapping overlap err = %v, want ErrPathOverlap", err)
+	}
+}
+
+func TestBatchWriter_10kRowsWithConcurrentReaders(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	_, m := seedAccountAndMapping(t, s, `D:\Sync\Batch`)
+
+	bw := state.NewBatchWriter(s, 1000, 100*time.Millisecond)
+	defer bw.Close()
+
+	const totalRows = 10000
+	var readerErrs sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil || errors.Is(err, state.ErrNotFound) {
+			return
+		}
+		readerErrs.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		readerErrs.Unlock()
+	}
+
+	stopReaders := make(chan struct{})
+	var wg sync.WaitGroup
+	var readsDone atomic.Int64
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			i := 0
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					if _, err := s.ListEntries(ctx, m.ID); err != nil {
+						recordErr(err)
+						return
+					}
+					rel := fmt.Sprintf("folder-%d/file-%05d.bin", (i%10), i%totalRows)
+					if _, err := s.GetEntry(ctx, m.ID, rel); err != nil {
+						recordErr(err)
+						if !errors.Is(err, state.ErrNotFound) {
+							return
+						}
+					}
+					readsDone.Add(1)
+					i++
+				}
+			}
+		}(r)
+	}
+
+	for i := 0; i < totalRows; i++ {
+		rel := fmt.Sprintf("folder-%d/file-%05d.bin", i%10, i)
+		if err := bw.EnqueueUpsert(ctx, state.Entry{
+			MappingID:    m.ID,
+			RelPath:      rel,
+			Kind:         "file",
+			LocalFileID:  fmt.Sprintf("fid-%d", i),
+			RemoteID:     fmt.Sprintf("rid-%d", i),
+			Size:         int64(i * 10),
+			LocalMtimeNS: int64(1700000000000000000 + i),
+			ContentHash:  fmt.Sprintf("hash-%d", i),
+			SyncState:    "synced",
+		}); err != nil {
+			t.Fatalf("EnqueueUpsert(%d): %v", i, err)
+		}
+	}
+
+	if err := bw.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	close(stopReaders)
+	wg.Wait()
+
+	if firstErr != nil {
+		t.Fatalf("concurrent reader error (e.g. SQLITE_BUSY): %v", firstErr)
+	}
+	if readsDone.Load() == 0 {
+		t.Fatalf("expected concurrent readers to execute reads")
+	}
+
+	entries, err := s.ListEntries(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("ListEntries: %v", err)
+	}
+	if len(entries) != totalRows {
+		t.Fatalf("stored entries = %d, want %d", len(entries), totalRows)
+	}
+
+	// Test EnqueueDelete + timer-triggered flush (without calling Flush).
+	bwTimed := state.NewBatchWriter(s, 1000, 30*time.Millisecond)
+	defer bwTimed.Close()
+
+	if err := bwTimed.EnqueueDelete(ctx, m.ID, "folder-0/file-00000.bin"); err != nil {
+		t.Fatalf("EnqueueDelete: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, err := s.GetEntry(ctx, m.ID, "folder-0/file-00000.bin")
+		if errors.Is(err, state.ErrNotFound) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := s.GetEntry(ctx, m.ID, "folder-0/file-00000.bin"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected timer flush to delete entry, got err=%v", err)
+	}
+}
+
+func TestActivity_PruneRetention(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+
+	// 3 expired entries (> 30 days)
+	oldOffsets := []time.Duration{
+		60 * 24 * time.Hour,
+		45 * 24 * time.Hour,
+		31 * 24 * time.Hour,
+	}
+	for i, d := range oldOffsets {
+		if err := s.AppendActivity(ctx, state.ActivityEvent{
+			MappingID: "map-1",
+			RelPath:   fmt.Sprintf("old-%d.txt", i),
+			Kind:      "upload",
+			Message:   fmt.Sprintf("old-%d", i),
+			CreatedAt: now.Add(-d),
+		}); err != nil {
+			t.Fatalf("AppendActivity old %d: %v", i, err)
+		}
+	}
+
+	// 12 recent entries (12h ago .. 1h ago)
+	for i := 0; i < 12; i++ {
+		age := time.Duration(12-i) * time.Hour
+		if err := s.AppendActivity(ctx, state.ActivityEvent{
+			MappingID: "map-1",
+			RelPath:   fmt.Sprintf("recent-%02d.txt", i),
+			Kind:      "upload",
+			Message:   fmt.Sprintf("recent-%02d", i),
+			CreatedAt: now.Add(-age),
+		}); err != nil {
+			t.Fatalf("AppendActivity recent %d: %v", i, err)
+		}
+	}
+
+	if err := s.PruneActivities(ctx, 10, 30*24*time.Hour); err != nil {
+		t.Fatalf("PruneActivities: %v", err)
+	}
+
+	got, err := s.ListActivities(ctx, "", 0)
+	if err != nil {
+		t.Fatalf("ListActivities: %v", err)
+	}
+	if len(got) != 10 {
+		t.Fatalf("remaining activities = %d, want 10", len(got))
+	}
+	// Newest first: recent-11 .. recent-02 should remain.
+	if got[0].Message != "recent-11" || got[9].Message != "recent-02" {
+		t.Fatalf("unexpected retained activity bounds: first=%q last=%q", got[0].Message, got[9].Message)
+	}
+}
+
+func TestStore_CRUDCoverage(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	_, m := seedAccountAndMapping(t, s, `D:\Sync\CRUD`)
+
+	// Selective rules
+	err := s.SetSelectiveRules(ctx, m.ID, []state.SelectiveRule{
+		{RelPath: `Private\Secret`, Rule: "exclude", AutoSyncNewChildren: false},
+		{RelPath: "Docs", Rule: "include", AutoSyncNewChildren: true},
+	})
+	if err != nil {
+		t.Fatalf("SetSelectiveRules: %v", err)
+	}
+	sel, err := s.ListSelectiveRules(ctx, m.ID)
+	if err != nil || len(sel) != 2 {
+		t.Fatalf("ListSelectiveRules = (%+v, %v), want 2", sel, err)
+	}
+	if sel[0].RelPath != "Docs" || sel[1].RelPath != "Private/Secret" {
+		t.Fatalf("unexpected selective rules normalization/order: %+v", sel)
+	}
+
+	// Ignore rules
+	err = s.SetIgnoreRules(ctx, "global", []state.IgnoreRule{
+		{Pattern: "*.log"},
+		{Pattern: "build/"},
+	})
+	if err != nil {
+		t.Fatalf("SetIgnoreRules: %v", err)
+	}
+	ignores, err := s.ListIgnoreRules(ctx, "global")
+	if err != nil || len(ignores) != 2 || ignores[0].Pattern != "*.log" || ignores[1].Pattern != "build/" {
+		t.Fatalf("ListIgnoreRules = (%+v, %v)", ignores, err)
+	}
+
+	// Entry normalization (NFD + backslash -> NFC + '/')
+	if err := s.UpsertEntry(ctx, state.Entry{
+		MappingID:   m.ID,
+		RelPath:     "Cafe\u0301\\Menu.txt",
+		Kind:        "file",
+		ContentHash: "abc",
+		SyncState:   "synced",
+	}); err != nil {
+		t.Fatalf("UpsertEntry NFD: %v", err)
+	}
+	ent, err := s.GetEntry(ctx, m.ID, "Café/Menu.txt")
+	if err != nil {
+		t.Fatalf("GetEntry NFC: %v", err)
+	}
+	if ent.RelPath != "Café/Menu.txt" || ent.NormKey != "café/menu.txt" {
+		t.Fatalf("normalized entry = %+v", ent)
+	}
+	if err := s.DeleteEntry(ctx, m.ID, "Cafe\u0301\\Menu.txt"); err != nil {
+		t.Fatalf("DeleteEntry: %v", err)
+	}
+	if err := s.DeleteEntry(ctx, m.ID, "missing.txt"); err != nil {
+		t.Fatalf("DeleteEntry idempotent: %v", err)
+	}
+
+	// Conflicts
+	c, err := s.CreateConflict(ctx, state.Conflict{
+		ID:             "conf-1",
+		MappingID:      m.ID,
+		RelPath:        "notes\\todo.md",
+		Kind:           "local_edit_remote_edit",
+		LocalMetaJSON:  `{"size":10}`,
+		RemoteMetaJSON: `{"size":20}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateConflict: %v", err)
+	}
+	if c.Status != state.ConflictPending || c.RelPath != "notes/todo.md" {
+		t.Fatalf("created conflict = %+v", c)
+	}
+	pending, err := s.ListConflicts(ctx, m.ID, state.ConflictPending)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("ListConflicts pending = (%+v, %v)", pending, err)
+	}
+	if err := s.ResolveConflictRecord(ctx, c.ID, "keep_both"); err != nil {
+		t.Fatalf("ResolveConflictRecord: %v", err)
+	}
+	resolved, err := s.GetConflict(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("GetConflict: %v", err)
+	}
+	if resolved.Status != state.ConflictResolved || resolved.Resolution != "keep_both" || resolved.ResolvedAt.IsZero() {
+		t.Fatalf("resolved conflict = %+v", resolved)
+	}
+
+	// Mapping sync state
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if err := s.UpsertMappingSyncState(ctx, state.MappingSyncState{
+		MappingID:           m.ID,
+		LastMode:            "full_reconcile",
+		LastSuccessAt:       now,
+		ConsecutiveFailures: 2,
+		LastError:           "rate limit",
+	}); err != nil {
+		t.Fatalf("UpsertMappingSyncState: %v", err)
+	}
+	mss, err := s.GetMappingSyncState(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMappingSyncState: %v", err)
+	}
+	if mss.LastMode != "full_reconcile" || mss.ConsecutiveFailures != 2 || !mss.LastSuccessAt.Equal(now) {
+		t.Fatalf("GetMappingSyncState = %+v", mss)
+	}
+
+	// DeleteAccount cascades to mapping.
+	if err := s.DeleteAccount(ctx, "acc-1"); err != nil {
+		t.Fatalf("DeleteAccount: %v", err)
+	}
+	accs, err := s.ListAccounts(ctx)
+	if err != nil || len(accs) != 0 {
+		t.Fatalf("ListAccounts after delete = (%+v, %v)", accs, err)
+	}
+	if _, err := s.GetMapping(ctx, m.ID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected mapping cascade delete, got err=%v", err)
+	}
+}
