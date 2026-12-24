@@ -75,8 +75,10 @@ func mapError(err error) error {
 			return fmt.Errorf("%w: %w", backend.ErrAuthRequired, err)
 		case http.StatusNotFound:
 			return fmt.Errorf("%w: %w", backend.ErrNotFound, err)
-		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+		default:
+			if isTransientHTTPStatus(gErr.Code) {
+				return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+			}
 		}
 	}
 
@@ -85,14 +87,16 @@ func mapError(err error) error {
 		switch davErr.StatusCode {
 		case http.StatusTooManyRequests:
 			return &backend.ErrRateLimit{Err: err}
-		case http.StatusLocked, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			return fmt.Errorf("%w: %w", backend.ErrTransient, err)
 		case http.StatusUnauthorized:
 			return fmt.Errorf("%w: %w", backend.ErrAuthRequired, err)
 		case http.StatusForbidden:
 			return fmt.Errorf("%w: %w", backend.ErrPermissionDenied, err)
 		case http.StatusNotFound:
 			return fmt.Errorf("%w: %w", backend.ErrNotFound, err)
+		default:
+			if isTransientHTTPStatus(davErr.StatusCode) {
+				return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+			}
 		}
 	}
 
@@ -106,8 +110,10 @@ func mapError(err error) error {
 				RetryAfter: parseRetryAfter(oauthErr.Response.Header.Get("Retry-After"), time.Now()),
 				Err:        err,
 			}
-		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+		default:
+			if isTransientHTTPStatus(oauthErr.Response.StatusCode) {
+				return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+			}
 		}
 	}
 
@@ -123,6 +129,21 @@ func mapError(err error) error {
 	}
 
 	return err
+}
+
+func isTransientHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusLocked, // 423
+		http.StatusTooEarly,            // 425
+		http.StatusInternalServerError, // 500
+		http.StatusBadGateway,          // 502
+		http.StatusServiceUnavailable,  // 503
+		http.StatusGatewayTimeout,      // 504
+		509:                            // Bandwidth Limit Exceeded
+		return true
+	default:
+		return false
+	}
 }
 
 func isGoogleRateLimit(gErr *googleapi.Error) bool {
