@@ -1479,3 +1479,143 @@ func TestPlan_FixRound1Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestPlan_FixRound2Regressions(t *testing.T) {
+	t0 := baseTime()
+	t1 := t0.Add(10 * time.Second)
+
+	t.Run("blocked local dir move chain dirA -> dirB -> dirC (dirC occupied on remote) emits zero MoveRemote", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("dirA", "da", "rda", t0),
+				makeBaseDir("dirB", "db", "rdb", t0),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dirB", "da", t0),
+				makeLocalDir("dirC", "db", t0),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dirA", "rda", t0, "eda"),
+				makeRemoteDir("dirB", "rdb", t0, "edb"),
+				makeRemoteDir("dirC", "rdc-unrelated", t1, "edc"),
+			},
+		})
+
+		assertNoActionKind(t, res.Actions, planner.MoveRemote)
+	})
+
+	t.Run("blocked remote dir move chain dirA -> dirB -> dirC (dirC occupied on local) emits zero MoveLocal", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("dirA", "da", "rda", t0),
+				makeBaseDir("dirB", "db", "rdb", t0),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dirA", "da", t0),
+				makeLocalDir("dirB", "db", t0),
+				makeLocalDir("dirC", "dc-unrelated", t1),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dirB", "rda", t0, "eda-m"),
+				makeRemoteDir("dirC", "rdb", t0, "edb-m"),
+			},
+		})
+
+		assertNoActionKind(t, res.Actions, planner.MoveLocal)
+	})
+
+	t.Run("blocked file move chain a.txt -> b.txt -> c.txt (c.txt occupied on remote) emits zero MoveRemote", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("a.txt", "fa", "ra", 10, t0, "ha", "ea"),
+				makeBaseFile("b.txt", "fb", "rb", 12, t0, "hb", "eb"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("b.txt", "fa", 10, t0, ""),
+				makeLocalFile("c.txt", "fb", 12, t0, ""),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("a.txt", "ra", 10, t0, "ha", "ea"),
+				makeRemoteFile("b.txt", "rb", 12, t0, "hb", "eb"),
+				makeRemoteFile("c.txt", "rc-unrelated", 15, t1, "hc", "ec"),
+			},
+		})
+
+		assertNoActionKind(t, res.Actions, planner.MoveRemote)
+	})
+
+	t.Run("unblocked local dir move chain dirA -> dirB -> freeDirC emits dirB -> freeDirC before dirA -> dirB", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			Now:     t1,
+			Base: []state.Entry{
+				makeBaseDir("dirA", "da", "rda", t0),
+				makeBaseFile("dirA/a.txt", "fa", "rfa", 10, t0, "ha", "ea"),
+				makeBaseDir("dirB", "db", "rdb", t0),
+				makeBaseFile("dirB/b.txt", "fb", "rfb", 12, t0, "hb", "eb"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dirB", "da", t0),
+				makeLocalFile("dirB/a.txt", "fa", 10, t0, ""),
+				makeLocalDir("freeDirC", "db", t0),
+				makeLocalFile("freeDirC/b.txt", "fb", 12, t0, ""),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dirA", "rda", t0, "eda"),
+				makeRemoteFile("dirA/a.txt", "rfa", 10, t0, "ha", "ea"),
+				makeRemoteDir("dirB", "rdb", t0, "edb"),
+				makeRemoteFile("dirB/b.txt", "rfb", 12, t0, "hb", "eb"),
+			},
+		})
+
+		assertNoActionKind(t, res.Actions, planner.DeleteRemote, planner.DeleteLocal, planner.RecordConflict, planner.Upload, planner.Download)
+		iB := indexOfAction(res.Actions, planner.MoveRemote, "dirB")
+		iA := indexOfAction(res.Actions, planner.MoveRemote, "dirA")
+		if iB < 0 || iA < 0 ||
+			res.Actions[iB].TargetRelPath != "freeDirC" ||
+			res.Actions[iA].TargetRelPath != "dirB" ||
+			iB >= iA ||
+			len(res.Actions) != 2 {
+			t.Fatalf("expected MoveRemote(dirB->freeDirC) before MoveRemote(dirA->dirB), got %+v", res.Actions)
+		}
+	})
+
+	t.Run("unblocked remote dir move chain dirA -> dirB -> freeDirC emits dirB -> freeDirC before dirA -> dirB", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			Now:     t1,
+			Base: []state.Entry{
+				makeBaseDir("dirA", "da", "rda", t0),
+				makeBaseDir("dirB", "db", "rdb", t0),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dirA", "da", t0),
+				makeLocalDir("dirB", "db", t0),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dirB", "rda", t0, "eda-m"),
+				makeRemoteDir("freeDirC", "rdb", t0, "edb-m"),
+			},
+		})
+
+		assertNoActionKind(t, res.Actions, planner.DeleteRemote, planner.DeleteLocal, planner.RecordConflict)
+		iB := indexOfAction(res.Actions, planner.MoveLocal, "dirB")
+		iA := indexOfAction(res.Actions, planner.MoveLocal, "dirA")
+		if iB < 0 || iA < 0 ||
+			res.Actions[iB].TargetRelPath != "freeDirC" ||
+			res.Actions[iA].TargetRelPath != "dirB" ||
+			iB >= iA ||
+			len(res.Actions) != 2 {
+			t.Fatalf("expected MoveLocal(dirB->freeDirC) before MoveLocal(dirA->dirB), got %+v", res.Actions)
+		}
+	})
+}
