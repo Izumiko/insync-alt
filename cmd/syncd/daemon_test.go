@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -387,4 +388,183 @@ func TestDaemonRun_CorruptDBRecoveryLogsNotice(t *testing.T) {
 	if !strings.Contains(logLower, "corrupt") {
 		t.Fatalf("expected corruption warning in log file, got %s", fmt.Sprintf("%q", logLower))
 	}
+}
+
+func TestRedactLogString(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		secrets []string
+	}{
+		{
+			name:    "json escaped quotes",
+			input:   `payload={"access_token":"HEAD_SECRET\"with\"quotes-TAIL_SECRET"}`,
+			secrets: []string{"HEAD_SECRET", "TAIL_SECRET"},
+		},
+		{
+			name:    "nested token_json",
+			input:   `{"token_json":"{\"access_token\":\"NESTED_ACCESS\",\"refresh_token\":\"NESTED_REFRESH\"}"}`,
+			secrets: []string{"NESTED_ACCESS", "NESTED_REFRESH"},
+		},
+		{
+			name:    "json webdav_pass with escaped backslash",
+			input:   `{"webdav_pass":"wdpass\"part2\\"}`,
+			secrets: []string{"wdpass", "part2"},
+		},
+		{
+			name:    "query bare token and other params",
+			input:   `https://example.invalid/cb?token=BARE_TOK_123&access_token=ACC_456&webdav_pass=WD_789&code=AUTH_CODE`,
+			secrets: []string{"BARE_TOK_123", "ACC_456", "WD_789", "AUTH_CODE"},
+		},
+		{
+			name:    "authorization bearer header",
+			input:   `request failed: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.SECRET_PAYLOAD`,
+			secrets: []string{"eyJhbGciOiJIUzI1NiJ9", "SECRET_PAYLOAD"},
+		},
+		{
+			name:    "authorization basic header",
+			input:   `authorization="Basic dXNlcjpzZWNyZXQ="`,
+			secrets: []string{"dXNlcjpzZWNyZXQ="},
+		},
+		{
+			name:    "bare bearer scheme",
+			input:   `rejected bearer abcdefgh12345678`,
+			secrets: []string{"abcdefgh12345678"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactLogString(tc.input)
+			if !strings.Contains(got, redactedLogVal) {
+				t.Errorf("redacted string %q does not contain %q", got, redactedLogVal)
+			}
+			for _, sec := range tc.secrets {
+				if strings.Contains(got, sec) {
+					t.Errorf("redacted string %q leaked secret substring %q", got, sec)
+				}
+			}
+		})
+	}
+}
+
+func TestRedactLogAttr(t *testing.T) {
+	sensitiveKeys := []string{
+		"webdav_pass",
+		"webdav_bearer_token",
+		"token_json",
+		"client_secret",
+		"password",
+		"passphrase",
+		"pass",
+		"pwd",
+		"access_token",
+		"refresh_token",
+		"authorization",
+		"cookie",
+		"credential_key",
+		"master_key",
+	}
+	for _, key := range sensitiveKeys {
+		t.Run("key_"+key, func(t *testing.T) {
+			secret := "SUPER_SECRET_" + key
+			got := redactLogAttr(nil, slog.String(key, secret))
+			if got.Value.String() != redactedLogVal {
+				t.Errorf("key %q value = %q, want %q", key, got.Value.String(), redactedLogVal)
+			}
+			if strings.Contains(got.Value.String(), secret) {
+				t.Errorf("key %q leaked secret", key)
+			}
+		})
+	}
+
+	t.Run("non_sensitive_keys_preserved", func(t *testing.T) {
+		for _, tc := range []struct {
+			key string
+			val string
+		}{
+			{"key_source", "env"},
+			{"endpoint", "pipe-123"},
+			{"bypass_mode", "off"},
+		} {
+			got := redactLogAttr(nil, slog.String(tc.key, tc.val))
+			if got.Value.String() != tc.val {
+				t.Errorf("key %q value = %q, want %q", tc.key, got.Value.String(), tc.val)
+			}
+		}
+	})
+
+	t.Run("slog_any_error", func(t *testing.T) {
+		err := errors.New(`GET https://api.invalid?token=ERR_QUERY_TOK failed: Authorization: Bearer ERR_BEARER_TOK {"access_token":"ERR\"JSON_TAIL"}`)
+		got := redactLogAttr(nil, slog.Any("error", err))
+		s := got.Value.String()
+		for _, sec := range []string{"ERR_QUERY_TOK", "ERR_BEARER_TOK", "ERR", "JSON_TAIL"} {
+			if strings.Contains(s, sec) {
+				t.Errorf("redacted error %q leaked %q", s, sec)
+			}
+		}
+		if !strings.Contains(s, redactedLogVal) {
+			t.Errorf("expected %q in redacted error %q", redactedLogVal, s)
+		}
+	})
+
+	t.Run("nested_group", func(t *testing.T) {
+		grp := slog.Group("account",
+			slog.String("webdav_pass", "NESTED_WD_PASS"),
+			slog.String("detail", `url=https://x.invalid?token=GRP_QUERY_TOK`),
+			slog.Group("inner",
+				slog.String("token_json", `{"access_token":"INNER_TOK"}`),
+				slog.String("display_name", "Alice"),
+			),
+		)
+		got := redactLogAttr(nil, grp)
+		if got.Value.Kind() != slog.KindGroup {
+			t.Fatalf("expected KindGroup, got %s", got.Value.Kind())
+		}
+		attrs := got.Value.Group()
+		if len(attrs) != 3 {
+			t.Fatalf("expected 3 group attrs, got %d", len(attrs))
+		}
+		if attrs[0].Value.String() != redactedLogVal {
+			t.Errorf("account.webdav_pass = %q, want %q", attrs[0].Value.String(), redactedLogVal)
+		}
+		if strings.Contains(attrs[1].Value.String(), "GRP_QUERY_TOK") {
+			t.Errorf("account.detail leaked GRP_QUERY_TOK: %q", attrs[1].Value.String())
+		}
+		inner := attrs[2].Value.Group()
+		if inner[0].Value.String() != redactedLogVal {
+			t.Errorf("account.inner.token_json = %q, want %q", inner[0].Value.String(), redactedLogVal)
+		}
+		if inner[1].Value.String() != "Alice" {
+			t.Errorf("account.inner.display_name = %q, want %q", inner[1].Value.String(), "Alice")
+		}
+	})
+
+	t.Run("logger_json_output", func(t *testing.T) {
+		logFile := filepath.Join(t.TempDir(), "redact.log")
+		logger, closeLog, err := newLogger("info", logFile)
+		if err != nil {
+			t.Fatalf("newLogger: %v", err)
+		}
+		logger.Info("redaction check",
+			slog.String("webdav_pass", "LOG_WD_PASS"),
+			slog.Group("req",
+				slog.String("msg", `{"access_token":"LOG\"ESC_SECRET"} https://x.invalid?token=LOG_Q_TOK Authorization: Bearer LOG_BEARER_SECRET`),
+			),
+			slog.Any("err", errors.New(`token=LOG_ERR_TOK`)),
+		)
+		if err := closeLog(); err != nil {
+			t.Fatalf("closeLog: %v", err)
+		}
+		raw, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		text := string(raw)
+		for _, sec := range []string{"LOG_WD_PASS", "ESC_SECRET", "LOG_Q_TOK", "LOG_BEARER_SECRET", "LOG_ERR_TOK"} {
+			if strings.Contains(text, sec) {
+				t.Errorf("log output %q leaked %q", text, sec)
+			}
+		}
+	})
 }

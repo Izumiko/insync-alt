@@ -34,8 +34,8 @@ var Version = "dev"
 var ErrInstanceLocked = errors.New("syncd: instance lock already held")
 
 var (
-	logJSONSecretRe  = regexp.MustCompile(`(?i)"(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token)"\s*:\s*"[^"]*"`)
-	logQuerySecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|code)=[^&\s"']+`)
+	logJSONSecretRe  = regexp.MustCompile(`(?i)"(access_token|refresh_token|token_json|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token)"\s*:\s*"(?:[^"\\]|\\.)*"`)
+	logQuerySecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token|code)=[^&\s"']+`)
 	logAuthHeaderRe  = regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"',]+`)
 	logAuthSchemeRe  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 )
@@ -312,6 +312,13 @@ func redactLogAttr(_ []string, a slog.Attr) slog.Attr {
 	switch a.Value.Kind() {
 	case slog.KindString:
 		a.Value = slog.StringValue(redactLogString(a.Value.String()))
+	case slog.KindGroup:
+		attrs := a.Value.Group()
+		redacted := make([]slog.Attr, len(attrs))
+		for i, ga := range attrs {
+			redacted[i] = redactLogAttr(nil, ga)
+		}
+		a.Value = slog.GroupValue(redacted...)
 	case slog.KindAny:
 		if err, ok := a.Value.Any().(error); ok && err != nil {
 			a.Value = slog.StringValue(redactLogString(err.Error()))
@@ -322,9 +329,14 @@ func redactLogAttr(_ []string, a slog.Attr) slog.Attr {
 
 func isSensitiveLogKey(key string) bool {
 	lower := strings.ToLower(key)
+	if lower == "pass" || lower == "pwd" {
+		return true
+	}
 	for _, needle := range []string{
 		"password",
 		"passwd",
+		"passphrase",
+		"webdav_pass",
 		"secret",
 		"token",
 		"authorization",
