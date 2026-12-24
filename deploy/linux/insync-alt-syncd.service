@@ -1,0 +1,23 @@
+[Unit]
+Description=insync-alt headless sync daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/syncd
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=15
+NoNewPrivileges=true
+
+# Optional (headless Linux without Secret Service keyring):
+# Provide the 32-byte master key (raw, base64, or 64-char hex) via systemd credentials.
+# The daemon automatically reads $CREDENTIALS_DIRECTORY/insync-alt-master-key.
+# LoadCredential=insync-alt-master-key:%h/.config/insync-alt/master.key
+# Or encrypted with systemd-creds:
+# LoadCredentialEncrypted=insync-alt-master-key:%h/.config/insync-alt/master.key.cred
+
+[Install]
+WantedBy=default.target
