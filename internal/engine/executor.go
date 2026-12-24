@@ -1335,11 +1335,11 @@ func (s *executionSession) rollbackSwap() error {
 			fromAbs := localAbsPath(s.mapping.LocalRoot, rec.fromRel)
 			if err := os.MkdirAll(filepath.Dir(fromAbs), 0o755); err != nil {
 				rbErrs = append(rbErrs, fmt.Errorf("rollback mkdir %q: %w", rec.fromRel, err))
-				continue
+				break
 			}
 			if err := os.Rename(toAbs, fromAbs); err != nil && !errors.Is(err, os.ErrNotExist) {
 				rbErrs = append(rbErrs, fmt.Errorf("rollback local move %q -> %q: %w", rec.toRel, rec.fromRel, err))
-				continue
+				break
 			}
 		} else {
 			rbCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
@@ -1347,7 +1347,7 @@ func (s *executionSession) rollbackSwap() error {
 			cancel()
 			if err != nil {
 				rbErrs = append(rbErrs, fmt.Errorf("rollback remote move %q -> %q: %w", rec.toRel, rec.fromRel, err))
-				continue
+				break
 			}
 		}
 
