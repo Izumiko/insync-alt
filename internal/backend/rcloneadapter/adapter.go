@@ -285,7 +285,10 @@ func (s *Store) Stat(ctx context.Context, remoteRelPath string) (backend.RemoteE
 	}
 	if errors.Is(err, fs.ErrorIsDir) {
 		dir, found, pErr := s.findDirInParent(ctx, rel)
-		if pErr == nil && found {
+		if pErr != nil {
+			return backend.RemoteEntry{}, mapError(pErr)
+		}
+		if found {
 			return s.dirToRemoteEntry(ctx, dir)
 		}
 		return backend.RemoteEntry{
@@ -437,7 +440,7 @@ func (s *Store) Move(ctx context.Context, fromRelPath, toRelPath string) (backen
 		return s.moveDir(ctx, feats, fromRel, toRel)
 	}
 	if errors.Is(err, fs.ErrorObjectNotFound) {
-		_, found, pErr := s.findDirInParent(ctx, fromRel)
+		dir, found, pErr := s.findDirInParent(ctx, fromRel)
 		if pErr != nil {
 			if errors.Is(pErr, fs.ErrorDirNotFound) {
 				return backend.RemoteEntry{}, fmt.Errorf("%w: %q", backend.ErrNotFound, fromRel)
@@ -445,7 +448,7 @@ func (s *Store) Move(ctx context.Context, fromRelPath, toRelPath string) (backen
 			return backend.RemoteEntry{}, mapError(pErr)
 		}
 		if found {
-			return s.moveDir(ctx, feats, fromRel, toRel)
+			return s.moveDir(ctx, feats, dir.Remote(), toRel)
 		}
 		return backend.RemoteEntry{}, fmt.Errorf("%w: %q", backend.ErrNotFound, fromRel)
 	}
@@ -492,7 +495,7 @@ func (s *Store) Delete(ctx context.Context, remoteRelPath string) error {
 		return s.deleteDir(ctx, rel)
 	}
 	if errors.Is(err, fs.ErrorObjectNotFound) {
-		_, found, pErr := s.findDirInParent(ctx, rel)
+		dir, found, pErr := s.findDirInParent(ctx, rel)
 		if pErr != nil {
 			if errors.Is(pErr, fs.ErrorDirNotFound) {
 				return fmt.Errorf("%w: %q", backend.ErrNotFound, rel)
@@ -502,7 +505,7 @@ func (s *Store) Delete(ctx context.Context, remoteRelPath string) error {
 		if !found {
 			return fmt.Errorf("%w: %q", backend.ErrNotFound, rel)
 		}
-		return s.deleteDir(ctx, rel)
+		return s.deleteDir(ctx, dir.Remote())
 	}
 	return mapError(err)
 }

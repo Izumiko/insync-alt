@@ -816,3 +816,93 @@ func TestAdapter_WatchChangesBridge(t *testing.T) {
 
 	assertNoRcloneConf(t, rcloneConfPath)
 }
+
+type fakeDirOpsFs struct {
+	newObjErr     error
+	listFn        func(ctx context.Context, dir string) (rclonefs.DirEntries, error)
+	movedSrc      string
+	movedDst      string
+	purgedDir     string
+	dirMoveResult error
+}
+
+func (f *fakeDirOpsFs) Name() string             { return "fakedirops" }
+func (f *fakeDirOpsFs) Root() string             { return "" }
+func (f *fakeDirOpsFs) String() string           { return "fakedirops:" }
+func (f *fakeDirOpsFs) Precision() time.Duration { return time.Second }
+func (f *fakeDirOpsFs) Hashes() hash.Set         { return hash.Set(hash.None) }
+func (f *fakeDirOpsFs) Features() *rclonefs.Features {
+	return &rclonefs.Features{
+		DirMove: func(_ context.Context, _ rclonefs.Fs, srcRemote, dstRemote string) error {
+			f.movedSrc = srcRemote
+			f.movedDst = dstRemote
+			return f.dirMoveResult
+		},
+		Purge: func(_ context.Context, dir string) error {
+			f.purgedDir = dir
+			return nil
+		},
+	}
+}
+func (f *fakeDirOpsFs) List(ctx context.Context, dir string) (rclonefs.DirEntries, error) {
+	return f.listFn(ctx, dir)
+}
+func (f *fakeDirOpsFs) NewObject(context.Context, string) (rclonefs.Object, error) {
+	return nil, f.newObjErr
+}
+func (f *fakeDirOpsFs) Put(context.Context, io.Reader, rclonefs.ObjectInfo, ...rclonefs.OpenOption) (rclonefs.Object, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeDirOpsFs) Mkdir(context.Context, string) error { return nil }
+func (f *fakeDirOpsFs) Rmdir(context.Context, string) error { return nil }
+
+func TestAdapter_StatPropagatesParentListError(t *testing.T) {
+	fake := &fakeDirOpsFs{
+		newObjErr: rclonefs.ErrorIsDir,
+		listFn: func(context.Context, string) (rclonefs.DirEntries, error) {
+			return nil, io.ErrUnexpectedEOF
+		},
+	}
+	st := &Store{rfs: fake, pollInterval: time.Second}
+	if _, err := st.Stat(context.Background(), "docs/sub"); !errors.Is(err, backend.ErrTransient) {
+		t.Fatalf("Stat err = %v, want ErrTransient", err)
+	}
+}
+
+func TestAdapter_MoveAndDeleteUseRawDirRemote(t *testing.T) {
+	nfdDir := norm.NFD.String("caf\u00e9")
+	nfcDir := norm.NFC.String("caf\u00e9")
+	modTime := time.Date(2026, 12, 24, 5, 0, 0, 0, time.UTC)
+
+	fake := &fakeDirOpsFs{
+		newObjErr: rclonefs.ErrorObjectNotFound,
+		listFn: func(_ context.Context, dir string) (rclonefs.DirEntries, error) {
+			if dir != "" {
+				return nil, rclonefs.ErrorDirNotFound
+			}
+			return rclonefs.DirEntries{
+				rclonefs.NewDir(nfdDir, modTime),
+				rclonefs.NewDir("moved", modTime),
+			}, nil
+		},
+	}
+	st := &Store{rfs: fake, pollInterval: time.Second}
+
+	moved, err := st.Move(context.Background(), nfcDir, "moved")
+	if err != nil {
+		t.Fatalf("Move failed: %v", err)
+	}
+	if fake.movedSrc != nfdDir || fake.movedDst != "moved" {
+		t.Fatalf("DirMove called with (%q, %q), want (%q, %q)", fake.movedSrc, fake.movedDst, nfdDir, "moved")
+	}
+	if !moved.IsDir || moved.RelPath != "moved" {
+		t.Fatalf("unexpected moved entry: %+v", moved)
+	}
+
+	if err := st.Delete(context.Background(), nfcDir); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	if fake.purgedDir != nfdDir {
+		t.Fatalf("Purge called with %q, want %q", fake.purgedDir, nfdDir)
+	}
+}
