@@ -120,6 +120,7 @@ type Coordinator struct {
 	batchWriter *state.BatchWriter
 	actors      map[string]*mappingActor
 	draining    map[*mappingActor]struct{}
+	mappingBusy map[string]chan struct{}
 	states      map[string]string
 }
 
@@ -179,6 +180,7 @@ func NewCoordinator(opts Options) (*Coordinator, error) {
 		tolerateStartupErrors: opts.TolerateStartupErrors,
 		actors:                make(map[string]*mappingActor),
 		draining:              make(map[*mappingActor]struct{}),
+		mappingBusy:           make(map[string]chan struct{}),
 		states:                make(map[string]string),
 		stopCh:                make(chan struct{}),
 	}, nil
@@ -379,18 +381,51 @@ func (c *Coordinator) initialActorState(actor *mappingActor, paused bool) string
 }
 
 func (c *Coordinator) startActor(actor *mappingActor, paused bool) {
-	if actor.actorCtx.Err() == nil {
+	hasRemote := actor.getRemote() != nil
+	c.mu.Lock()
+	if !c.stopped && c.actors[actor.mappingID] == actor {
 		if paused {
 			c.bus.PublishState(actor.mappingID, StatePaused, "")
-		} else if actor.getRemote() == nil && actor.initialState != "" {
+		} else if !hasRemote && actor.initialState != "" {
 			c.bus.PublishState(actor.mappingID, actor.initialState, actor.initialErr)
 		} else {
 			c.bus.PublishState(actor.mappingID, StateScanning, "")
 			actor.enqueueTrigger()
 		}
 	}
+	c.mu.Unlock()
 	go actor.runLoop(actor.actorCtx)
 	go actor.pumpEvents(actor.actorCtx)
+}
+
+func (c *Coordinator) lockMapping(ctx context.Context, mappingID string) (func(), error) {
+	for {
+		c.mu.Lock()
+		if !c.started || c.stopped {
+			c.mu.Unlock()
+			return nil, errors.New("engine: coordinator not running")
+		}
+		if busy := c.mappingBusy[mappingID]; busy != nil {
+			c.mu.Unlock()
+			select {
+			case <-busy:
+				continue
+			case <-c.stopCh:
+				return nil, errors.New("engine: coordinator stopped")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		doneCh := make(chan struct{})
+		c.mappingBusy[mappingID] = doneCh
+		c.mu.Unlock()
+		return func() {
+			c.mu.Lock()
+			delete(c.mappingBusy, mappingID)
+			close(doneCh)
+			c.mu.Unlock()
+		}, nil
+	}
 }
 
 // AddMapping builds and starts a live actor for mappingID on a running Coordinator.
@@ -398,6 +433,15 @@ func (c *Coordinator) AddMapping(ctx context.Context, mappingID string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	unlock, err := c.lockMapping(ctx, mappingID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return c.addMappingLocked(ctx, mappingID)
+}
+
+func (c *Coordinator) addMappingLocked(ctx context.Context, mappingID string) error {
 	c.mu.RLock()
 	if !c.started || c.stopped {
 		c.mu.RUnlock()
@@ -455,6 +499,15 @@ func (c *Coordinator) RemoveMapping(ctx context.Context, mappingID string) error
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	unlock, err := c.lockMapping(ctx, mappingID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return c.removeMappingLocked(ctx, mappingID)
+}
+
+func (c *Coordinator) removeMappingLocked(ctx context.Context, mappingID string) error {
 	c.mu.Lock()
 	if !c.started || c.stopped {
 		c.mu.Unlock()
@@ -492,7 +545,12 @@ func (c *Coordinator) ReloadMapping(ctx context.Context, mappingID string) error
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := c.RemoveMapping(ctx, mappingID); err != nil {
+	unlock, err := c.lockMapping(ctx, mappingID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := c.removeMappingLocked(ctx, mappingID); err != nil {
 		return err
 	}
 	if _, err := c.store.GetMapping(ctx, mappingID); err != nil {
@@ -501,7 +559,7 @@ func (c *Coordinator) ReloadMapping(ctx context.Context, mappingID string) error
 		}
 		return err
 	}
-	return c.AddMapping(ctx, mappingID)
+	return c.addMappingLocked(ctx, mappingID)
 }
 
 // ReloadAllMappings reconciles live actors against all mappings currently persisted in Store.
@@ -808,18 +866,25 @@ func (c *Coordinator) sendActorCmd(ctx context.Context, mappingID string, cmd ma
 	}
 }
 
-func (c *Coordinator) setMappingState(mappingID, st, errMsg string) {
+func (a *mappingActor) setState(st, errMsg string) {
+	c := a.coord
 	c.mu.Lock()
-	prev := c.states[mappingID]
-	c.states[mappingID] = st
-	c.mu.Unlock()
-
-	if prev != st || errMsg != "" {
-		c.bus.PublishState(mappingID, st, errMsg)
+	if c.stopped || c.actors[a.mappingID] != a {
+		c.mu.Unlock()
+		return
 	}
+	prev := c.states[a.mappingID]
+	c.states[a.mappingID] = st
+	if prev != st || errMsg != "" {
+		c.bus.PublishState(a.mappingID, st, errMsg)
+	}
+	c.mu.Unlock()
 }
 
 func (c *Coordinator) persistRestingMappingStatus(ctx context.Context, mapping state.Mapping, st string) {
+	if ctx.Err() != nil {
+		return
+	}
 	if mapping.Status == st && mapping.Paused == (st == StatePaused) {
 		return
 	}
@@ -1069,7 +1134,7 @@ func (a *mappingActor) handleCmd(runCtx context.Context, cmd mappingCmd) {
 			m.Status = StatePaused
 			_, err = a.coord.store.UpdateMapping(runCtx, m)
 		}
-		a.coord.setMappingState(a.mappingID, StatePaused, "")
+		a.setState(StatePaused, "")
 		cmd.done <- err
 
 	case cmdResume:
@@ -1148,11 +1213,11 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 		return false, err
 	}
 	if m.Paused || a.paused.Load() {
-		a.coord.setMappingState(a.mappingID, StatePaused, "")
+		a.setState(StatePaused, "")
 		return false, nil
 	}
 
-	a.coord.setMappingState(a.mappingID, StateScanning, "")
+	a.setState(StateScanning, "")
 
 	remote, err := a.ensureRemote(passCtx)
 	if err != nil {
@@ -1248,7 +1313,7 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 	})
 
 	if hasMutationActions(planRes.Actions) {
-		a.coord.setMappingState(a.mappingID, StateSyncing, "")
+		a.setState(StateSyncing, "")
 	}
 
 	// Clear stale unsync warning keys if paths are no longer protected in this plan.
@@ -1269,6 +1334,9 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 	if err != nil {
 		return a.failPass(runCtx, m, triggerMode, err)
 	}
+	if runCtx.Err() != nil {
+		return false, runCtx.Err()
+	}
 
 	now := a.coord.now().UTC()
 	_ = a.coord.store.UpsertMappingSyncState(runCtx, state.MappingSyncState{
@@ -1286,22 +1354,22 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 	}
 	if len(remainingConflicts) > 0 {
 		a.coord.persistRestingMappingStatus(runCtx, m, StateConflict)
-		a.coord.setMappingState(a.mappingID, StateConflict, "")
+		a.setState(StateConflict, "")
 	} else {
 		a.coord.persistRestingMappingStatus(runCtx, m, StateIdle)
-		a.coord.setMappingState(a.mappingID, StateIdle, "")
+		a.setState(StateIdle, "")
 	}
 	return needsRescan, nil
 }
 
 func (a *mappingActor) failPass(runCtx context.Context, m state.Mapping, triggerMode string, err error) (bool, error) {
+	if runCtx.Err() != nil {
+		return false, runCtx.Err()
+	}
 	if a.paused.Load() {
 		a.coord.persistRestingMappingStatus(runCtx, m, StatePaused)
-		a.coord.setMappingState(a.mappingID, StatePaused, "")
+		a.setState(StatePaused, "")
 		return false, nil
-	}
-	if errors.Is(err, context.Canceled) && runCtx.Err() != nil {
-		return false, err
 	}
 	if errors.Is(err, context.Canceled) {
 		// Interrupted by pause/retry command; caller handles state transition.
@@ -1326,7 +1394,7 @@ func (a *mappingActor) failPass(runCtx context.Context, m state.Mapping, trigger
 	})
 	st := classifyErrorState(err)
 	a.coord.persistRestingMappingStatus(runCtx, m, st)
-	a.coord.setMappingState(a.mappingID, st, err.Error())
+	a.setState(st, err.Error())
 
 	ev := state.ActivityEvent{
 		MappingID: m.ID,
@@ -1399,8 +1467,11 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 		return nil
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if a.paused.Load() {
-		a.coord.setMappingState(m.ID, StatePaused, "")
+		a.setState(StatePaused, "")
 		return nil
 	}
 	remaining, err := a.coord.store.ListConflicts(ctx, m.ID, state.ConflictPending)
@@ -1409,10 +1480,10 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 	}
 	if len(remaining) > 0 {
 		a.coord.persistRestingMappingStatus(ctx, m, StateConflict)
-		a.coord.setMappingState(m.ID, StateConflict, "")
+		a.setState(StateConflict, "")
 	} else {
 		a.coord.persistRestingMappingStatus(ctx, m, StateIdle)
-		a.coord.setMappingState(m.ID, StateIdle, "")
+		a.setState(StateIdle, "")
 	}
 	return nil
 }

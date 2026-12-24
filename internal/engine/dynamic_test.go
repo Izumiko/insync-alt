@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,5 +232,291 @@ func TestCoordinator_TolerateStartupErrorsAndOfflineRecovery(t *testing.T) {
 	}
 	if got := coord.MappingState(mp.ID); got != engine.StateDegraded {
 		t.Fatalf("MappingState after ErrTransient = %q, want %q", got, engine.StateDegraded)
+	}
+}
+
+type blockingListRemote struct {
+	backend.RemoteStore
+	blockOnce   atomic.Bool
+	entered     chan struct{}
+	release     chan struct{}
+	listErr     error
+	activeCount *atomic.Int64
+	maxActive   *atomic.Int64
+}
+
+func (b *blockingListRemote) List(ctx context.Context, remoteRoot string) ([]backend.RemoteEntry, error) {
+	if b.activeCount != nil && b.maxActive != nil {
+		cur := b.activeCount.Add(1)
+		for {
+			prev := b.maxActive.Load()
+			if cur <= prev || b.maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer b.activeCount.Add(-1)
+	}
+	if b.blockOnce.CompareAndSwap(true, false) {
+		close(b.entered)
+		<-b.release
+		if b.listErr != nil {
+			return nil, b.listErr
+		}
+	}
+	return b.RemoteStore.List(ctx, remoteRoot)
+}
+
+func assertChannelPending[T any](t *testing.T, ch <-chan T, wait time.Duration, label string) {
+	t.Helper()
+	select {
+	case v := <-ch:
+		t.Fatalf("%s returned early with %v", label, v)
+	case <-time.After(wait):
+	}
+}
+
+func TestCoordinator_RemoveMappingDuringBlockedPassDoesNotResurrectState(t *testing.T) {
+	h := newTestHarness(t)
+	_, mp, drv := h.createAccountAndMapping(
+		"acc-drain",
+		"map-drain",
+		state.ModeTwoWay,
+		state.PolicyQueue,
+		false,
+		defaultCaps(),
+	)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	blocker := &blockingListRemote{
+		RemoteStore: drv,
+		entered:     entered,
+		release:     release,
+		listErr:     errors.New("non-cancel remote error after cancellation"),
+	}
+	blocker.blockOnce.Store(true)
+	h.setRemoteStore(mp.ID, blocker)
+
+	coord := h.newCoordinator()
+	if err := coord.Start(h.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := coord.Stop(stopCtx); err != nil {
+			t.Errorf("Stop: %v", err)
+		}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for blocked List pass")
+	}
+
+	evCh, unsub := coord.ProgressBus().Subscribe()
+	defer unsub()
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- coord.RemoveMapping(h.ctx, mp.ID)
+	}()
+
+	assertChannelPending(t, removeDone, 80*time.Millisecond, "RemoveMapping during blocked List")
+	close(release)
+
+	select {
+	case err := <-removeDone:
+		if err != nil {
+			t.Fatalf("RemoveMapping: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for RemoveMapping to finish")
+	}
+
+	if got := coord.MappingState(mp.ID); got != "" {
+		t.Fatalf("MappingState after RemoveMapping = %q, want empty", got)
+	}
+	if _, exists := coord.States()[mp.ID]; exists {
+		t.Fatalf("States() still contains removed mapping %q: %v", mp.ID, coord.States())
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if got := coord.MappingState(mp.ID); got != "" {
+		t.Fatalf("MappingState resurrected to %q after drain", got)
+	}
+
+drainEvents:
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.MappingID == mp.ID && ev.Type == engine.EventStateChanged {
+				t.Fatalf("unexpected stale EventStateChanged after removal began: %+v", ev)
+			}
+			if ev.MappingID == mp.ID && ev.Type == engine.EventActivityAdded && ev.Activity != nil && ev.Activity.Kind == "error" {
+				t.Fatalf("unexpected error activity after removal began: %+v", ev.Activity)
+			}
+		default:
+			break drainEvents
+		}
+	}
+
+	acts, err := h.store.ListActivities(h.ctx, mp.ID, 0)
+	if err != nil {
+		t.Fatalf("ListActivities: %v", err)
+	}
+	for _, a := range acts {
+		if a.Kind == "error" {
+			t.Fatalf("unexpected persisted error activity for cancelled actor: %+v", a)
+		}
+	}
+	if err := h.store.DeleteMapping(h.ctx, mp.ID); err != nil {
+		t.Fatalf("DeleteMapping after RemoveMapping: %v", err)
+	}
+}
+
+func TestCoordinator_ConcurrentMappingLifecycleSerialization(t *testing.T) {
+	t.Run("concurrent RemoveMapping waits for first drain", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping(
+			"acc-rm2",
+			"map-rm2",
+			state.ModeTwoWay,
+			state.PolicyQueue,
+			false,
+			defaultCaps(),
+		)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		blocker := &blockingListRemote{
+			RemoteStore: drv,
+			entered:     entered,
+			release:     release,
+			listErr:     errors.New("unblocked"),
+		}
+		blocker.blockOnce.Store(true)
+		h.setRemoteStore(mp.ID, blocker)
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := coord.Stop(stopCtx); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
+
+		<-entered
+
+		rm1 := make(chan error, 1)
+		rm2 := make(chan error, 1)
+		go func() { rm1 <- coord.RemoveMapping(h.ctx, mp.ID) }()
+		time.Sleep(30 * time.Millisecond)
+		go func() { rm2 <- coord.RemoveMapping(h.ctx, mp.ID) }()
+
+		assertChannelPending(t, rm2, 80*time.Millisecond, "second concurrent RemoveMapping")
+		assertChannelPending(t, rm1, 10*time.Millisecond, "first RemoveMapping")
+
+		close(release)
+		for i, ch := range []chan error{rm1, rm2} {
+			select {
+			case err := <-ch:
+				if err != nil {
+					t.Fatalf("rm%d error: %v", i+1, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for rm%d", i+1)
+			}
+		}
+		if len(coord.States()) != 0 {
+			t.Fatalf("expected empty States(), got %v", coord.States())
+		}
+	})
+
+	for _, opName := range []string{"AddMapping", "ReloadMapping"} {
+		t.Run("concurrent RemoveMapping and "+opName+" never overlap actors", func(t *testing.T) {
+			h := newTestHarness(t)
+			_, mp, drv := h.createAccountAndMapping(
+				"acc-ser",
+				"map-ser",
+				state.ModeTwoWay,
+				state.PolicyQueue,
+				false,
+				defaultCaps(),
+			)
+			writeLocalFile(t, mp.LocalRoot, "synced.txt", "after readd")
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var activeCount, maxActive, factoryCalls atomic.Int64
+			blocker := &blockingListRemote{
+				RemoteStore: drv,
+				entered:     entered,
+				release:     release,
+				listErr:     errors.New("unblocked"),
+				activeCount: &activeCount,
+				maxActive:   &maxActive,
+			}
+			blocker.blockOnce.Store(true)
+
+			coord := h.newCoordinator(func(opts *engine.Options) {
+				opts.StoreFactory = func(ctx context.Context, account state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
+					factoryCalls.Add(1)
+					return blocker, nil
+				}
+			})
+			if err := coord.Start(h.ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer func() {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := coord.Stop(stopCtx); err != nil {
+					t.Errorf("Stop: %v", err)
+				}
+			}()
+
+			<-entered
+			if got := factoryCalls.Load(); got != 1 {
+				t.Fatalf("initial factoryCalls = %d, want 1", got)
+			}
+
+			rmDone := make(chan error, 1)
+			opDone := make(chan error, 1)
+			go func() { rmDone <- coord.RemoveMapping(h.ctx, mp.ID) }()
+			time.Sleep(30 * time.Millisecond)
+			go func() {
+				if opName == "AddMapping" {
+					opDone <- coord.AddMapping(h.ctx, mp.ID)
+				} else {
+					opDone <- coord.ReloadMapping(h.ctx, mp.ID)
+				}
+			}()
+
+			assertChannelPending(t, opDone, 80*time.Millisecond, opName+" during RemoveMapping drain")
+			if got := factoryCalls.Load(); got != 1 {
+				t.Fatalf("%s invoked StoreFactory (%d) while old actor was still draining", opName, got)
+			}
+
+			close(release)
+			if err := <-rmDone; err != nil {
+				t.Fatalf("RemoveMapping: %v", err)
+			}
+			if err := <-opDone; err != nil {
+				t.Fatalf("%s: %v", opName, err)
+			}
+			if got := maxActive.Load(); got != 1 {
+				t.Fatalf("max concurrent List calls = %d, want 1", got)
+			}
+			waitForState(t, coord, mp.ID, engine.StateIdle, 5*time.Second)
+			if data, ok := readRemoteBytes(t, drv, "synced.txt"); !ok || string(data) != "after readd" {
+				t.Fatalf("remote synced.txt = (%q, %v), want (%q, true)", string(data), ok, "after readd")
+			}
+		})
 	}
 }
