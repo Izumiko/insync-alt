@@ -1,0 +1,742 @@
+package rcloneadapter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"insync-alt/internal/backend"
+	"insync-alt/internal/backend/credentials"
+	"insync-alt/internal/pathutil"
+	"insync-alt/internal/state"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/object"
+)
+
+const (
+	defaultLowLevelRetries          = 1
+	defaultChangeNotifyPollInterval = 15 * time.Second
+	changeEventBufferSize           = 64
+	maxRangeResumes                 = 3
+)
+
+// ManagerOptions configures a Manager that instantiates and caches rclone-backed RemoteStores.
+type ManagerOptions struct {
+	Credentials              credentials.CredentialStore
+	LowLevelRetries          int
+	ChangeNotifyPollInterval time.Duration
+}
+
+type storeCacheKey struct {
+	accountID     string
+	remoteDriveID string
+}
+
+// Manager builds and caches *Store instances keyed by (account_id, remote_drive_id).
+type Manager struct {
+	credentials     credentials.CredentialStore
+	lowLevelRetries int
+	pollInterval    time.Duration
+
+	mu     sync.Mutex
+	epoch  uint64
+	stores map[storeCacheKey]*Store
+}
+
+// NewManager validates opts and returns a Manager ready to produce RemoteStores.
+func NewManager(opts ManagerOptions) (*Manager, error) {
+	if opts.Credentials == nil {
+		return nil, errors.New("rcloneadapter: Credentials store must not be nil")
+	}
+	retries := opts.LowLevelRetries
+	if retries <= 0 {
+		retries = defaultLowLevelRetries
+	}
+	pollInterval := opts.ChangeNotifyPollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultChangeNotifyPollInterval
+	}
+	return &Manager{
+		credentials:     opts.Credentials,
+		lowLevelRetries: retries,
+		pollInterval:    pollInterval,
+		stores:          make(map[storeCacheKey]*Store),
+	}, nil
+}
+
+// StoreFor returns a cached *Store for (account.ID, mapping.RemoteDriveID), creating one
+// from in-memory credentials when not yet cached.
+func (m *Manager) StoreFor(ctx context.Context, account state.Account, mapping state.Mapping) (*Store, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := storeCacheKey{
+		accountID:     account.ID,
+		remoteDriveID: mapping.RemoteDriveID,
+	}
+
+	m.mu.Lock()
+	if st, ok := m.stores[key]; ok {
+		m.mu.Unlock()
+		return st, nil
+	}
+	epoch := m.epoch
+	m.mu.Unlock()
+
+	built, err := m.buildStore(ctx, account, mapping)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Avoid re-populating cache with a store constructed before an invalidation.
+	if m.epoch != epoch {
+		return built, nil
+	}
+	if existing, ok := m.stores[key]; ok {
+		return existing, nil
+	}
+	m.stores[key] = built
+	return built, nil
+}
+
+// StoreFactory adapts Manager.StoreFor to the engine.StoreFactory signature.
+func (m *Manager) StoreFactory() func(ctx context.Context, account state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
+	return func(ctx context.Context, account state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
+		return m.StoreFor(ctx, account, mapping)
+	}
+}
+
+// Invalidate removes the cached store for (accountID, remoteDriveID), if present.
+func (m *Manager) Invalidate(accountID, remoteDriveID string) {
+	m.mu.Lock()
+	delete(m.stores, storeCacheKey{accountID: accountID, remoteDriveID: remoteDriveID})
+	m.epoch++
+	m.mu.Unlock()
+}
+
+// InvalidateAccount removes all cached stores belonging to accountID.
+func (m *Manager) InvalidateAccount(accountID string) {
+	m.mu.Lock()
+	for k := range m.stores {
+		if k.accountID == accountID {
+			delete(m.stores, k)
+		}
+	}
+	m.epoch++
+	m.mu.Unlock()
+}
+
+func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping state.Mapping) (*Store, error) {
+	rcloneName, err := NormalizeProvider(account.Provider)
+	if err != nil {
+		return nil, err
+	}
+
+	credKey := account.CredentialKey
+	creds, err := m.credentials.Get(credKey)
+	if err != nil {
+		return nil, fmt.Errorf("rcloneadapter: load credentials for account %q: %w", account.ID, err)
+	}
+
+	cfgValues, err := BuildConfigValues(rcloneName, creds, mapping.RemoteDriveID, mapping.RemoteDriveType)
+	if err != nil {
+		return nil, err
+	}
+
+	cfgMap := NewMemoryConfigMap(cfgValues, func(tokenJSON string) error {
+		latest, err := m.credentials.Get(credKey)
+		if err != nil {
+			return err
+		}
+		latest.TokenJSON = tokenJSON
+		return m.credentials.Set(credKey, latest)
+	})
+
+	fsCtx, ci := fs.AddConfig(ctx)
+	ci.LowLevelRetries = m.lowLevelRetries
+
+	ri, err := fs.Find(rcloneName)
+	if err != nil {
+		return nil, fmt.Errorf("rcloneadapter: find driver %q: %w", rcloneName, err)
+	}
+
+	fsName := sanitizeFsName(account.ID, mapping.RemoteDriveID)
+	rfs, err := ri.NewFs(fsCtx, fsName, "", cfgMap)
+	if err != nil {
+		return nil, mapError(err)
+	}
+
+	return &Store{
+		rfs:          rfs,
+		pollInterval: m.pollInterval,
+	}, nil
+}
+
+func sanitizeFsName(accountID, remoteDriveID string) string {
+	raw := accountID
+	if remoteDriveID != "" {
+		raw += "_" + remoteDriveID
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		switch r {
+		case ':', '/', '\\', ' ', '\t', '\r', '\n':
+			return '_'
+		default:
+			return r
+		}
+	}, raw)
+	if cleaned == "" {
+		return "remote"
+	}
+	return cleaned
+}
+
+// Store implements backend.RemoteStore on top of an rclone fs.Fs instance.
+type Store struct {
+	rfs          fs.Fs
+	pollInterval time.Duration
+}
+
+var _ backend.RemoteStore = (*Store)(nil)
+
+// Capabilities reports the optional features and semantics exposed by the underlying rclone Fs.
+func (s *Store) Capabilities() backend.Capabilities {
+	feats := s.rfs.Features()
+	return backend.Capabilities{
+		SupportsChangeNotify: feats.ChangeNotify != nil,
+		SupportsServerMove:   feats.Move != nil,
+		SupportsHash:         s.rfs.Hashes().Contains(hash.SHA256),
+		CaseSensitive:        !feats.CaseInsensitive,
+	}
+}
+
+// List recursively traverses remoteRelRoot in breadth-first order and returns sorted normalized entries.
+func (s *Store) List(ctx context.Context, remoteRelRoot string) ([]backend.RemoteEntry, error) {
+	root, err := normalizeRemoteRoot(remoteRelRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	queue := []string{root}
+	visited := map[string]struct{}{root: {}}
+	var out []backend.RemoteEntry
+
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+
+		entries, err := s.rfs.List(ctx, dir)
+		if err != nil {
+			return nil, mapError(err)
+		}
+
+		for _, entry := range entries {
+			switch e := entry.(type) {
+			case fs.Directory:
+				re, err := s.dirToRemoteEntry(ctx, e)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, re)
+				subDir := e.Remote()
+				if _, seen := visited[subDir]; !seen {
+					visited[subDir] = struct{}{}
+					queue = append(queue, subDir)
+				}
+			case fs.Object:
+				re, err := s.objectToRemoteEntry(ctx, e)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, re)
+			}
+		}
+	}
+
+	slices.SortFunc(out, func(a, b backend.RemoteEntry) int {
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
+	return out, nil
+}
+
+// Stat returns metadata for a file or directory at remoteRelPath, or backend.ErrNotFound.
+func (s *Store) Stat(ctx context.Context, remoteRelPath string) (backend.RemoteEntry, error) {
+	if remoteRelPath == "" || remoteRelPath == "." {
+		return backend.RemoteEntry{IsDir: true}, nil
+	}
+	rel, err := pathutil.NormalizeRelPath(remoteRelPath)
+	if err != nil {
+		return backend.RemoteEntry{}, err
+	}
+
+	obj, err := s.rfs.NewObject(ctx, rel)
+	if err == nil {
+		return s.objectToRemoteEntry(ctx, obj)
+	}
+	if errors.Is(err, fs.ErrorIsDir) {
+		dir, found, pErr := s.findDirInParent(ctx, rel)
+		if pErr == nil && found {
+			return s.dirToRemoteEntry(ctx, dir)
+		}
+		return backend.RemoteEntry{
+			RelPath: rel,
+			NormKey: pathutil.NormKey(rel),
+			IsDir:   true,
+		}, nil
+	}
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		dir, found, pErr := s.findDirInParent(ctx, rel)
+		if pErr != nil {
+			if errors.Is(pErr, fs.ErrorDirNotFound) {
+				return backend.RemoteEntry{}, fmt.Errorf("%w: %q", backend.ErrNotFound, rel)
+			}
+			return backend.RemoteEntry{}, mapError(pErr)
+		}
+		if found {
+			return s.dirToRemoteEntry(ctx, dir)
+		}
+		return backend.RemoteEntry{}, fmt.Errorf("%w: %q", backend.ErrNotFound, rel)
+	}
+	return backend.RemoteEntry{}, mapError(err)
+}
+
+// Upload streams r to remoteRelPath while reporting transfer progress.
+func (s *Store) Upload(ctx context.Context, remoteRelPath string, r io.Reader, size int64, modTime time.Time, progress backend.ProgressFunc) (backend.RemoteEntry, error) {
+	if r == nil {
+		return backend.RemoteEntry{}, errors.New("rcloneadapter: upload reader must not be nil")
+	}
+	rel, err := pathutil.NormalizeRelPath(remoteRelPath)
+	if err != nil {
+		return backend.RemoteEntry{}, err
+	}
+
+	pr := &progressReader{
+		r:        r,
+		total:    size,
+		progress: progress,
+	}
+	info := object.NewStaticObjectInfo(rel, modTime, size, true, nil, s.rfs)
+	obj, err := s.rfs.Put(ctx, pr, info)
+	if err != nil {
+		return backend.RemoteEntry{}, mapError(err)
+	}
+	if size == 0 && progress != nil {
+		progress(0, 0)
+	}
+	return s.objectToRemoteEntry(ctx, obj)
+}
+
+// Download streams remoteRelPath into w, resuming transient mid-stream failures with HTTP Range
+// requests after verifying size and modification time have not drifted.
+func (s *Store) Download(ctx context.Context, remoteRelPath string, w io.Writer, progress backend.ProgressFunc) (backend.RemoteEntry, error) {
+	if w == nil {
+		return backend.RemoteEntry{}, errors.New("rcloneadapter: download writer must not be nil")
+	}
+	rel, err := pathutil.NormalizeRelPath(remoteRelPath)
+	if err != nil {
+		return backend.RemoteEntry{}, err
+	}
+
+	obj, err := s.rfs.NewObject(ctx, rel)
+	if err != nil {
+		return backend.RemoteEntry{}, mapError(err)
+	}
+
+	totalSize := obj.Size()
+	origModTime := obj.ModTime(ctx)
+	pw := &progressWriter{
+		w:        w,
+		total:    totalSize,
+		progress: progress,
+	}
+
+	resumes := 0
+	var opts []fs.OpenOption
+	for {
+		rc, err := obj.Open(ctx, opts...)
+		if err != nil {
+			if errors.Is(err, fs.ErrorRangeIgnored) {
+				return backend.RemoteEntry{}, fmt.Errorf("%w: %w", backend.ErrTransient, err)
+			}
+			return backend.RemoteEntry{}, mapError(err)
+		}
+
+		_, copyErr := io.Copy(pw, rc)
+		closeErr := rc.Close()
+		if copyErr == nil {
+			if closeErr != nil {
+				return backend.RemoteEntry{}, mapError(closeErr)
+			}
+			if totalSize >= 0 && pw.written != totalSize {
+				return backend.RemoteEntry{}, fmt.Errorf("%w: short download for %q: got %d, want %d", backend.ErrTransient, rel, pw.written, totalSize)
+			}
+			break
+		}
+
+		if pw.writeErr != nil {
+			return backend.RemoteEntry{}, copyErr
+		}
+		mapped := mapError(copyErr)
+		if !errors.Is(mapped, backend.ErrTransient) || ctx.Err() != nil ||
+			pw.written <= 0 || totalSize <= pw.written || resumes >= maxRangeResumes {
+			return backend.RemoteEntry{}, mapped
+		}
+
+		freshObj, statErr := s.rfs.NewObject(ctx, rel)
+		if statErr != nil {
+			return backend.RemoteEntry{}, mapError(statErr)
+		}
+		if freshObj.Size() != totalSize || !freshObj.ModTime(ctx).Equal(origModTime) {
+			return backend.RemoteEntry{}, fmt.Errorf("%w: remote object changed during download resume for %q", backend.ErrTransient, rel)
+		}
+		obj = freshObj
+		resumes++
+		opts = []fs.OpenOption{&fs.RangeOption{Start: pw.written, End: totalSize - 1}}
+	}
+
+	if totalSize == 0 && progress != nil {
+		progress(0, 0)
+	}
+	return s.objectToRemoteEntry(ctx, obj)
+}
+
+// Move renames or moves a file or directory on the remote using server-side move features.
+func (s *Store) Move(ctx context.Context, fromRelPath, toRelPath string) (backend.RemoteEntry, error) {
+	fromRel, err := pathutil.NormalizeRelPath(fromRelPath)
+	if err != nil {
+		return backend.RemoteEntry{}, err
+	}
+	toRel, err := pathutil.NormalizeRelPath(toRelPath)
+	if err != nil {
+		return backend.RemoteEntry{}, err
+	}
+
+	feats := s.rfs.Features()
+	obj, err := s.rfs.NewObject(ctx, fromRel)
+	if err == nil {
+		if feats.Move == nil {
+			return backend.RemoteEntry{}, errors.New("rcloneadapter: server-side move unsupported")
+		}
+		movedObj, moveErr := feats.Move(ctx, obj, toRel)
+		if moveErr != nil {
+			return backend.RemoteEntry{}, mapError(moveErr)
+		}
+		return s.objectToRemoteEntry(ctx, movedObj)
+	}
+	if errors.Is(err, fs.ErrorIsDir) {
+		return s.moveDir(ctx, feats, fromRel, toRel)
+	}
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		_, found, pErr := s.findDirInParent(ctx, fromRel)
+		if pErr != nil {
+			if errors.Is(pErr, fs.ErrorDirNotFound) {
+				return backend.RemoteEntry{}, fmt.Errorf("%w: %q", backend.ErrNotFound, fromRel)
+			}
+			return backend.RemoteEntry{}, mapError(pErr)
+		}
+		if found {
+			return s.moveDir(ctx, feats, fromRel, toRel)
+		}
+		return backend.RemoteEntry{}, fmt.Errorf("%w: %q", backend.ErrNotFound, fromRel)
+	}
+	return backend.RemoteEntry{}, mapError(err)
+}
+
+func (s *Store) moveDir(ctx context.Context, feats *fs.Features, fromRel, toRel string) (backend.RemoteEntry, error) {
+	if feats.DirMove == nil {
+		return backend.RemoteEntry{}, errors.New("rcloneadapter: server-side directory move unsupported")
+	}
+	if err := feats.DirMove(ctx, s.rfs, fromRel, toRel); err != nil {
+		return backend.RemoteEntry{}, mapError(err)
+	}
+	return s.Stat(ctx, toRel)
+}
+
+// Mkdir ensures the directory at remoteRelPath exists idempotently.
+func (s *Store) Mkdir(ctx context.Context, remoteRelPath string) (backend.RemoteEntry, error) {
+	rel, err := normalizeRemoteRoot(remoteRelPath)
+	if err != nil {
+		return backend.RemoteEntry{}, err
+	}
+	if err := s.rfs.Mkdir(ctx, rel); err != nil {
+		return backend.RemoteEntry{}, mapError(err)
+	}
+	if rel == "" {
+		return backend.RemoteEntry{IsDir: true}, nil
+	}
+	return s.Stat(ctx, rel)
+}
+
+// Delete removes a file or directory (recursively or via Purge), returning backend.ErrNotFound when missing.
+func (s *Store) Delete(ctx context.Context, remoteRelPath string) error {
+	rel, err := pathutil.NormalizeRelPath(remoteRelPath)
+	if err != nil {
+		return err
+	}
+
+	obj, err := s.rfs.NewObject(ctx, rel)
+	if err == nil {
+		return mapError(obj.Remove(ctx))
+	}
+	if errors.Is(err, fs.ErrorIsDir) {
+		return s.deleteDir(ctx, rel)
+	}
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		_, found, pErr := s.findDirInParent(ctx, rel)
+		if pErr != nil {
+			if errors.Is(pErr, fs.ErrorDirNotFound) {
+				return fmt.Errorf("%w: %q", backend.ErrNotFound, rel)
+			}
+			return mapError(pErr)
+		}
+		if !found {
+			return fmt.Errorf("%w: %q", backend.ErrNotFound, rel)
+		}
+		return s.deleteDir(ctx, rel)
+	}
+	return mapError(err)
+}
+
+func (s *Store) deleteDir(ctx context.Context, rel string) error {
+	if feats := s.rfs.Features(); feats.Purge != nil {
+		return mapError(feats.Purge(ctx, rel))
+	}
+
+	entries, err := s.rfs.List(ctx, rel)
+	if err != nil {
+		return mapError(err)
+	}
+	for _, entry := range entries {
+		switch e := entry.(type) {
+		case fs.Object:
+			if err := e.Remove(ctx); err != nil {
+				return mapError(err)
+			}
+		case fs.Directory:
+			if err := s.deleteDir(ctx, e.Remote()); err != nil {
+				return err
+			}
+		}
+	}
+	return mapError(s.rfs.Rmdir(ctx, rel))
+}
+
+// WatchChanges bridges rclone's ChangeNotify feature onto a buffered channel of normalized ChangeEvents.
+func (s *Store) WatchChanges(ctx context.Context) (<-chan backend.ChangeEvent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	feats := s.rfs.Features()
+	if feats.ChangeNotify == nil {
+		return nil, errors.New("rcloneadapter: remote does not support change notifications")
+	}
+
+	events := make(chan backend.ChangeEvent, changeEventBufferSize)
+	pollCh := make(chan time.Duration, 1)
+	pollCh <- s.pollInterval
+
+	var (
+		mu     sync.Mutex
+		closed bool
+	)
+
+	notify := func(rawPath string, entryType fs.EntryType) {
+		normPath, err := pathutil.NormalizeRelPath(rawPath)
+		if err != nil {
+			return
+		}
+		ev := backend.ChangeEvent{
+			RelPath: normPath,
+			IsDir:   entryType == fs.EntryDirectory,
+		}
+		mu.Lock()
+		if !closed {
+			select {
+			case events <- ev:
+			default:
+			}
+		}
+		mu.Unlock()
+	}
+
+	feats.ChangeNotify(ctx, notify, pollCh)
+
+	go func() {
+		<-ctx.Done()
+		mu.Lock()
+		if !closed {
+			closed = true
+			close(events)
+		}
+		mu.Unlock()
+	}()
+
+	return events, nil
+}
+
+func (s *Store) findDirInParent(ctx context.Context, rel string) (fs.Directory, bool, error) {
+	parent := path.Dir(rel)
+	if parent == "." {
+		parent = ""
+	}
+	entries, err := s.rfs.List(ctx, parent)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, entry := range entries {
+		d, ok := entry.(fs.Directory)
+		if !ok {
+			continue
+		}
+		if d.Remote() == rel {
+			return d, true, nil
+		}
+		if normDir, nErr := pathutil.NormalizeRelPath(d.Remote()); nErr == nil && normDir == rel {
+			return d, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func (s *Store) objectToRemoteEntry(ctx context.Context, obj fs.Object) (backend.RemoteEntry, error) {
+	normRel, err := pathutil.NormalizeRelPath(obj.Remote())
+	if err != nil {
+		return backend.RemoteEntry{}, err
+	}
+	size := obj.Size()
+	modTime := obj.ModTime(ctx).UTC()
+	hashes := s.rfs.Hashes()
+
+	var contentHash string
+	if hashes.Contains(hash.SHA256) {
+		h, hErr := obj.Hash(ctx, hash.SHA256)
+		if hErr != nil && !errors.Is(hErr, hash.ErrUnsupported) {
+			return backend.RemoteEntry{}, mapError(hErr)
+		}
+		if h != "" {
+			contentHash = strings.ToLower(h)
+		}
+	}
+
+	etag := extractMetadataETag(ctx, obj)
+	if etag == "" {
+		if ht, h := firstSupportedHash(ctx, obj, hashes, contentHash); h != "" {
+			etag = fmt.Sprintf("%s:%s", ht, h)
+		} else {
+			etag = fmt.Sprintf("sz%d-mt%d", size, modTime.UTC().UnixNano())
+		}
+	}
+
+	var remoteID string
+	if ider, ok := obj.(fs.IDer); ok {
+		remoteID = ider.ID()
+	}
+
+	return backend.RemoteEntry{
+		RelPath:     normRel,
+		NormKey:     pathutil.NormKey(normRel),
+		RemoteID:    remoteID,
+		IsDir:       false,
+		Size:        size,
+		ModTime:     modTime,
+		ContentHash: contentHash,
+		ETag:        etag,
+	}, nil
+}
+
+func (s *Store) dirToRemoteEntry(ctx context.Context, dir fs.Directory) (backend.RemoteEntry, error) {
+	normRel, err := pathutil.NormalizeRelPath(dir.Remote())
+	if err != nil {
+		return backend.RemoteEntry{}, err
+	}
+	return backend.RemoteEntry{
+		RelPath:  normRel,
+		NormKey:  pathutil.NormKey(normRel),
+		RemoteID: dir.ID(),
+		IsDir:    true,
+		ModTime:  dir.ModTime(ctx).UTC(),
+		ETag:     extractMetadataETag(ctx, dir),
+	}, nil
+}
+
+func extractMetadataETag(ctx context.Context, entry fs.DirEntry) string {
+	metaEntry, ok := entry.(fs.Metadataer)
+	if !ok {
+		return ""
+	}
+	meta, err := metaEntry.Metadata(ctx)
+	if err != nil || meta == nil {
+		return ""
+	}
+	return strings.TrimSpace(meta["etag"])
+}
+
+func firstSupportedHash(ctx context.Context, obj fs.Object, hashes hash.Set, knownSHA256 string) (hash.Type, string) {
+	for _, ht := range hashes.Array() {
+		if ht == hash.SHA256 && knownSHA256 != "" {
+			return ht, knownSHA256
+		}
+		h, err := obj.Hash(ctx, ht)
+		if err == nil && h != "" {
+			return ht, h
+		}
+	}
+	return hash.None, ""
+}
+
+func normalizeRemoteRoot(p string) (string, error) {
+	if p == "" || p == "." {
+		return "", nil
+	}
+	return pathutil.NormalizeRelPath(p)
+}
+
+type progressReader struct {
+	r        io.Reader
+	written  int64
+	total    int64
+	progress backend.ProgressFunc
+}
+
+func (pr *progressReader) Read(p []byte) (int, error) {
+	n, err := pr.r.Read(p)
+	if n > 0 {
+		pr.written += int64(n)
+		if pr.progress != nil {
+			pr.progress(pr.written, pr.total)
+		}
+	}
+	return n, err
+}
+
+type progressWriter struct {
+	w        io.Writer
+	written  int64
+	total    int64
+	progress backend.ProgressFunc
+	writeErr error
+}
+
+func (pw *progressWriter) Write(p []byte) (int, error) {
+	n, err := pw.w.Write(p)
+	if n > 0 {
+		pw.written += int64(n)
+		if pw.progress != nil {
+			pw.progress(pw.written, pw.total)
+		}
+	}
+	if err != nil {
+		pw.writeErr = err
+	}
+	return n, err
+}

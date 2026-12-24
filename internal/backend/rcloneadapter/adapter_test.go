@@ -1,0 +1,818 @@
+package rcloneadapter
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"insync-alt/internal/backend"
+	"insync-alt/internal/backend/credentials"
+	"insync-alt/internal/state"
+
+	rclonefs "github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/hash"
+	"golang.org/x/net/webdav"
+	"golang.org/x/text/unicode/norm"
+)
+
+type webdavTestServer struct {
+	server *httptest.Server
+	fs     webdav.FileSystem
+	user   string
+	pass   string
+
+	mu           sync.Mutex
+	rangeHeaders []string
+	rangeStatus  []int
+	dropOnce     bool
+	dropped      bool
+	dropAtBytes  int
+	ignoreRange  bool
+	onAfterDrop  func()
+}
+
+func newWebDAVTestServer(t *testing.T, user, pass string) *webdavTestServer {
+	t.Helper()
+	memFS := webdav.NewMemFS()
+	dav := &webdav.Handler{
+		FileSystem: memFS,
+		LockSystem: webdav.NewMemLS(),
+	}
+	ws := &webdavTestServer{
+		fs:   memFS,
+		user: user,
+		pass: pass,
+	}
+	ws.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != ws.user || p != ws.pass {
+			w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		ws.mu.Lock()
+		rng := r.Header.Get("Range")
+		shouldDrop := r.Method == http.MethodGet && ws.dropOnce && !ws.dropped && rng == ""
+		dropAt := ws.dropAtBytes
+		ignoreRange := ws.ignoreRange
+		afterDrop := ws.onAfterDrop
+		if shouldDrop {
+			ws.dropped = true
+		}
+		if r.Method == http.MethodGet && rng != "" {
+			ws.rangeHeaders = append(ws.rangeHeaders, rng)
+		}
+		ws.mu.Unlock()
+
+		if shouldDrop {
+			ws.serveDroppedBody(w, r, dropAt, afterDrop)
+			return
+		}
+
+		if r.Method == http.MethodGet && rng != "" {
+			if ignoreRange {
+				r2 := r.Clone(r.Context())
+				r2.Header = r.Header.Clone()
+				r2.Header.Del("Range")
+				rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+				dav.ServeHTTP(rec, r2)
+				ws.mu.Lock()
+				ws.rangeStatus = append(ws.rangeStatus, rec.status)
+				ws.mu.Unlock()
+				return
+			}
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			dav.ServeHTTP(rec, r)
+			ws.mu.Lock()
+			ws.rangeStatus = append(ws.rangeStatus, rec.status)
+			ws.mu.Unlock()
+			return
+		}
+
+		dav.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ws.server.Close)
+	return ws
+}
+
+func (ws *webdavTestServer) serveDroppedBody(w http.ResponseWriter, r *http.Request, dropAt int, afterDrop func()) {
+	f, err := ws.fs.OpenFile(r.Context(), r.URL.Path, os.O_RDONLY, 0)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	prefix := make([]byte, dropAt)
+	if _, err := io.ReadFull(f, prefix); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	conn, buf, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	_, _ = fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nAccept-Ranges: bytes\r\n\r\n", info.Size())
+	_, _ = buf.Write(prefix)
+	_ = buf.Flush()
+
+	if afterDrop != nil {
+		afterDrop()
+	}
+}
+
+func (ws *webdavTestServer) seedFile(ctx context.Context, path string, data []byte) error {
+	f, err := ws.fs.OpenFile(ctx, path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func newTestWebDAVStore(t *testing.T, ws *webdavTestServer) (*Manager, *Store, *credentials.Vault, string) {
+	t.Helper()
+	vault, _, rcloneConfPath := openTestVault(t)
+	acct := state.Account{
+		ID:            "acct-dav-1",
+		Provider:      "webdav",
+		DisplayName:   "Test DAV",
+		CredentialKey: "cred-dav-1",
+	}
+	if err := vault.Set(acct.CredentialKey, credentials.Credentials{
+		WebDAVURL:    ws.server.URL,
+		WebDAVVendor: "other",
+		WebDAVUser:   ws.user,
+		WebDAVPass:   ws.pass,
+	}); err != nil {
+		t.Fatalf("vault.Set failed: %v", err)
+	}
+	mgr, err := NewManager(ManagerOptions{Credentials: vault})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	st, err := mgr.StoreFor(context.Background(), acct, state.Mapping{
+		ID:        "map-1",
+		AccountID: acct.ID,
+	})
+	if err != nil {
+		t.Fatalf("StoreFor failed: %v", err)
+	}
+	return mgr, st, vault, rcloneConfPath
+}
+
+func TestAdapter_CRUDAndProgress(t *testing.T) {
+	ws := newWebDAVTestServer(t, "alice", "secret-pass")
+	_, st, _, rcloneConfPath := newTestWebDAVStore(t, ws)
+	ctx := context.Background()
+
+	caps := st.Capabilities()
+	if caps.SupportsChangeNotify {
+		t.Fatalf("SupportsChangeNotify = true, want false")
+	}
+	if !caps.SupportsServerMove {
+		t.Fatalf("SupportsServerMove = false, want true")
+	}
+	if caps.SupportsHash {
+		t.Fatalf("SupportsHash = true, want false")
+	}
+	if !caps.CaseSensitive {
+		t.Fatalf("CaseSensitive = false, want true")
+	}
+
+	// Mkdir (and idempotent repeat).
+	dirEntry, err := st.Mkdir(ctx, "docs/nested")
+	if err != nil {
+		t.Fatalf("Mkdir failed: %v", err)
+	}
+	if !dirEntry.IsDir || dirEntry.RelPath != "docs/nested" {
+		t.Fatalf("unexpected Mkdir entry: %+v", dirEntry)
+	}
+	if _, err := st.Mkdir(ctx, "docs/nested"); err != nil {
+		t.Fatalf("repeat Mkdir failed: %v", err)
+	}
+
+	// Upload non-empty file and verify progress reaches size.
+	payload := bytes.Repeat([]byte("hello-insync-alt-"), 1024)
+	var upTicks [][2]int64
+	upEntry, err := st.Upload(ctx, "docs/nested/report.bin", bytes.NewReader(payload), int64(len(payload)), time.Now().UTC(), func(written, total int64) {
+		upTicks = append(upTicks, [2]int64{written, total})
+	})
+	if err != nil {
+		t.Fatalf("Upload failed: %v", err)
+	}
+	if upEntry.RelPath != "docs/nested/report.bin" || upEntry.IsDir || upEntry.Size != int64(len(payload)) {
+		t.Fatalf("unexpected Upload entry: %+v", upEntry)
+	}
+	if len(upTicks) == 0 || upTicks[len(upTicks)-1][0] != int64(len(payload)) || upTicks[len(upTicks)-1][1] != int64(len(payload)) {
+		t.Fatalf("unexpected upload progress ticks: %v", upTicks)
+	}
+
+	// Upload with NFD name to verify NFC normalization in List.
+	nfdName := norm.NFD.String("docs/caf\u00e9.txt")
+	nfcName := norm.NFC.String("docs/caf\u00e9.txt")
+	if _, err := st.Upload(ctx, nfdName, strings.NewReader("espresso"), 8, time.Now().UTC(), nil); err != nil {
+		t.Fatalf("Upload NFD file failed: %v", err)
+	}
+
+	// Zero-byte Upload & Download progress(0, 0).
+	var zeroUp [][2]int64
+	if _, err := st.Upload(ctx, "empty.txt", bytes.NewReader(nil), 0, time.Now().UTC(), func(written, total int64) {
+		zeroUp = append(zeroUp, [2]int64{written, total})
+	}); err != nil {
+		t.Fatalf("zero-byte Upload failed: %v", err)
+	}
+	if !slices.Equal(zeroUp, [][2]int64{{0, 0}}) {
+		t.Fatalf("zero-byte Upload progress = %v, want [[0 0]]", zeroUp)
+	}
+
+	var zeroBuf bytes.Buffer
+	var zeroDown [][2]int64
+	zeroEntry, err := st.Download(ctx, "empty.txt", &zeroBuf, func(written, total int64) {
+		zeroDown = append(zeroDown, [2]int64{written, total})
+	})
+	if err != nil {
+		t.Fatalf("zero-byte Download failed: %v", err)
+	}
+	if zeroBuf.Len() != 0 || zeroEntry.Size != 0 {
+		t.Fatalf("unexpected zero-byte Download result: len=%d entry=%+v", zeroBuf.Len(), zeroEntry)
+	}
+	if !slices.Equal(zeroDown, [][2]int64{{0, 0}}) {
+		t.Fatalf("zero-byte Download progress = %v, want [[0 0]]", zeroDown)
+	}
+
+	// Stat: file, dir, missing.
+	stFile, err := st.Stat(ctx, "docs/nested/report.bin")
+	if err != nil {
+		t.Fatalf("Stat file failed: %v", err)
+	}
+	if stFile != upEntry {
+		t.Fatalf("Stat file = %+v, want %+v", stFile, upEntry)
+	}
+	stDir, err := st.Stat(ctx, "docs/nested")
+	if err != nil {
+		t.Fatalf("Stat dir failed: %v", err)
+	}
+	if !stDir.IsDir || stDir.RelPath != "docs/nested" {
+		t.Fatalf("unexpected Stat dir: %+v", stDir)
+	}
+	if _, err := st.Stat(ctx, "docs/missing.txt"); !errors.Is(err, backend.ErrNotFound) {
+		t.Fatalf("Stat missing err = %v, want ErrNotFound", err)
+	}
+
+	// List: nested sorted deterministically with NFC '/' paths.
+	listed, err := st.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List root failed: %v", err)
+	}
+	wantPaths := []string{"docs", nfcName, "docs/nested", "docs/nested/report.bin", "empty.txt"}
+	var gotPaths []string
+	var listedReport backend.RemoteEntry
+	for _, e := range listed {
+		gotPaths = append(gotPaths, e.RelPath)
+		if e.RelPath == "docs/nested/report.bin" {
+			listedReport = e
+		}
+	}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("List paths = %v, want %v", gotPaths, wantPaths)
+	}
+	if listedReport != upEntry {
+		t.Fatalf("List entry = %+v, Upload entry = %+v", listedReport, upEntry)
+	}
+	if _, err := st.List(ctx, "does-not-exist"); !errors.Is(err, backend.ErrNotFound) {
+		t.Fatalf("List missing dir err = %v, want ErrNotFound", err)
+	}
+
+	// Move file & dir preserving contents.
+	movedFile, err := st.Move(ctx, "docs/nested/report.bin", "docs/nested/report-moved.bin")
+	if err != nil {
+		t.Fatalf("Move file failed: %v", err)
+	}
+	if movedFile.RelPath != "docs/nested/report-moved.bin" || movedFile.Size != int64(len(payload)) {
+		t.Fatalf("unexpected moved file entry: %+v", movedFile)
+	}
+	if _, err := st.Stat(ctx, "docs/nested/report.bin"); !errors.Is(err, backend.ErrNotFound) {
+		t.Fatalf("old moved file still exists: err=%v", err)
+	}
+
+	movedDir, err := st.Move(ctx, "docs/nested", "archive")
+	if err != nil {
+		t.Fatalf("Move dir failed: %v", err)
+	}
+	if !movedDir.IsDir || movedDir.RelPath != "archive" {
+		t.Fatalf("unexpected moved dir entry: %+v", movedDir)
+	}
+	var dlBuf bytes.Buffer
+	var dlTicks [][2]int64
+	if _, err := st.Download(ctx, "archive/report-moved.bin", &dlBuf, func(written, total int64) {
+		dlTicks = append(dlTicks, [2]int64{written, total})
+	}); err != nil {
+		t.Fatalf("Download moved file failed: %v", err)
+	}
+	if !bytes.Equal(dlBuf.Bytes(), payload) {
+		t.Fatalf("downloaded bytes mismatch after dir move")
+	}
+	if len(dlTicks) == 0 || dlTicks[len(dlTicks)-1][0] != int64(len(payload)) {
+		t.Fatalf("unexpected download progress ticks: %v", dlTicks)
+	}
+
+	// Delete file, nested dir, missing.
+	if err := st.Delete(ctx, "empty.txt"); err != nil {
+		t.Fatalf("Delete file failed: %v", err)
+	}
+	if err := st.Delete(ctx, "archive"); err != nil {
+		t.Fatalf("Delete nested dir failed: %v", err)
+	}
+	if _, err := st.Stat(ctx, "archive/report-moved.bin"); !errors.Is(err, backend.ErrNotFound) {
+		t.Fatalf("file inside deleted dir still exists: err=%v", err)
+	}
+	if err := st.Delete(ctx, "missing-item"); !errors.Is(err, backend.ErrNotFound) {
+		t.Fatalf("Delete missing err = %v, want ErrNotFound", err)
+	}
+
+	assertNoRcloneConf(t, rcloneConfPath)
+}
+
+func TestAdapter_HashAndETagSemantics(t *testing.T) {
+	ws := newWebDAVTestServer(t, "alice", "secret-pass")
+	_, st, _, rcloneConfPath := newTestWebDAVStore(t, ws)
+	ctx := context.Background()
+
+	data := []byte("deterministic-etag-check")
+	up, err := st.Upload(ctx, "item.txt", bytes.NewReader(data), int64(len(data)), time.Now().UTC(), nil)
+	if err != nil {
+		t.Fatalf("Upload failed: %v", err)
+	}
+	if up.ContentHash != "" {
+		t.Fatalf("WebDAV ContentHash = %q, want empty", up.ContentHash)
+	}
+	if up.ETag == "" {
+		t.Fatalf("expected non-empty deterministic ETag on Upload")
+	}
+
+	stEntry, err := st.Stat(ctx, "item.txt")
+	if err != nil {
+		t.Fatalf("Stat failed: %v", err)
+	}
+	if stEntry.ContentHash != "" || stEntry.ETag != up.ETag {
+		t.Fatalf("Stat hash/etag = (%q, %q), want (\"\", %q)", stEntry.ContentHash, stEntry.ETag, up.ETag)
+	}
+
+	listed, err := st.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ContentHash != "" || listed[0].ETag != up.ETag {
+		t.Fatalf("List entries = %+v, want single item matching ETag %q with empty ContentHash", listed, up.ETag)
+	}
+
+	t.Run("sha256 and metadata etag when supported", func(t *testing.T) {
+		sha := "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+		fakeObj := &fakeMetaObject{
+			remote:  "hashed.bin",
+			size:    42,
+			modTime: time.Date(2026, 12, 24, 5, 0, 0, 0, time.UTC),
+			id:      "obj-id-1",
+			hashes:  map[hash.Type]string{hash.SHA256: sha},
+			meta:    rclonefs.Metadata{"etag": "meta-etag-99"},
+		}
+		fake := &fakeHashFs{
+			hashes: hash.NewHashSet(hash.SHA256),
+			obj:    fakeObj,
+		}
+		st := &Store{rfs: fake, pollInterval: time.Second}
+		if !st.Capabilities().SupportsHash {
+			t.Fatalf("expected SupportsHash == true")
+		}
+		got, err := st.Stat(context.Background(), "hashed.bin")
+		if err != nil {
+			t.Fatalf("Stat failed: %v", err)
+		}
+		if got.ContentHash != strings.ToLower(sha) {
+			t.Fatalf("ContentHash = %q, want %q", got.ContentHash, strings.ToLower(sha))
+		}
+		if got.ETag != "meta-etag-99" {
+			t.Fatalf("ETag = %q, want %q", got.ETag, "meta-etag-99")
+		}
+		if got.RemoteID != "obj-id-1" {
+			t.Fatalf("RemoteID = %q, want %q", got.RemoteID, "obj-id-1")
+		}
+
+		// Without metadata etag, fall back to "<hashType>:<hash>".
+		fakeObj.meta = nil
+		fakeObj.hashes = map[hash.Type]string{hash.MD5: "0123456789abcdef0123456789abcdef"}
+		fake.hashes = hash.NewHashSet(hash.MD5)
+		if st.Capabilities().SupportsHash {
+			t.Fatalf("expected SupportsHash == false for MD5-only remote")
+		}
+		gotMD5, err := st.Stat(context.Background(), "hashed.bin")
+		if err != nil {
+			t.Fatalf("Stat MD5 failed: %v", err)
+		}
+		if gotMD5.ContentHash != "" {
+			t.Fatalf("MD5-only ContentHash = %q, want empty", gotMD5.ContentHash)
+		}
+		if gotMD5.ETag != "md5:0123456789abcdef0123456789abcdef" {
+			t.Fatalf("MD5-only ETag = %q, want %q", gotMD5.ETag, "md5:0123456789abcdef0123456789abcdef")
+		}
+	})
+
+	assertNoRcloneConf(t, rcloneConfPath)
+}
+
+type fakeHashFs struct {
+	hashes hash.Set
+	obj    rclonefs.Object
+}
+
+func (f *fakeHashFs) Name() string               { return "fakehash" }
+func (f *fakeHashFs) Root() string               { return "" }
+func (f *fakeHashFs) String() string             { return "fakehash:" }
+func (f *fakeHashFs) Precision() time.Duration   { return time.Second }
+func (f *fakeHashFs) Hashes() hash.Set           { return f.hashes }
+func (f *fakeHashFs) Features() *rclonefs.Features { return &rclonefs.Features{} }
+func (f *fakeHashFs) List(context.Context, string) (rclonefs.DirEntries, error) {
+	return rclonefs.DirEntries{f.obj}, nil
+}
+func (f *fakeHashFs) NewObject(context.Context, string) (rclonefs.Object, error) {
+	return f.obj, nil
+}
+func (f *fakeHashFs) Put(context.Context, io.Reader, rclonefs.ObjectInfo, ...rclonefs.OpenOption) (rclonefs.Object, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeHashFs) Mkdir(context.Context, string) error { return nil }
+func (f *fakeHashFs) Rmdir(context.Context, string) error { return nil }
+
+type fakeMetaObject struct {
+	remote  string
+	size    int64
+	modTime time.Time
+	id      string
+	hashes  map[hash.Type]string
+	meta    rclonefs.Metadata
+}
+
+func (o *fakeMetaObject) Fs() rclonefs.Info                { return rclonefs.Unknown }
+func (o *fakeMetaObject) String() string                   { return o.remote }
+func (o *fakeMetaObject) Remote() string                   { return o.remote }
+func (o *fakeMetaObject) ModTime(context.Context) time.Time { return o.modTime }
+func (o *fakeMetaObject) Size() int64                      { return o.size }
+func (o *fakeMetaObject) Storable() bool                   { return true }
+func (o *fakeMetaObject) ID() string                       { return o.id }
+func (o *fakeMetaObject) Hash(_ context.Context, ty hash.Type) (string, error) {
+	h, ok := o.hashes[ty]
+	if !ok {
+		return "", hash.ErrUnsupported
+	}
+	return h, nil
+}
+func (o *fakeMetaObject) Metadata(context.Context) (rclonefs.Metadata, error) {
+	return o.meta, nil
+}
+func (o *fakeMetaObject) SetModTime(context.Context, time.Time) error { return nil }
+func (o *fakeMetaObject) Open(context.Context, ...rclonefs.OpenOption) (io.ReadCloser, error) {
+	return nil, errors.New("not implemented")
+}
+func (o *fakeMetaObject) Update(context.Context, io.Reader, rclonefs.ObjectInfo, ...rclonefs.OpenOption) error {
+	return errors.New("not implemented")
+}
+func (o *fakeMetaObject) Remove(context.Context) error { return nil }
+
+func TestAdapter_DownloadRangeResumeAndDrift(t *testing.T) {
+	const fileSize = 256 * 1024
+	const dropAt = 64 * 1024
+	content := make([]byte, fileSize)
+	for i := range content {
+		content[i] = byte((i*31 + 17) % 251)
+	}
+	wantSum := sha256.Sum256(content)
+	wantHex := hex.EncodeToString(wantSum[:])
+
+	t.Run("resumes with Range 206 and matches SHA-256", func(t *testing.T) {
+		ws := newWebDAVTestServer(t, "alice", "secret-pass")
+		_, st, _, rcloneConfPath := newTestWebDAVStore(t, ws)
+		ctx := context.Background()
+
+		if _, err := st.Upload(ctx, "big.bin", bytes.NewReader(content), int64(len(content)), time.Now().UTC(), nil); err != nil {
+			t.Fatalf("Upload failed: %v", err)
+		}
+
+		ws.mu.Lock()
+		ws.dropOnce = true
+		ws.dropAtBytes = dropAt
+		ws.mu.Unlock()
+
+		var buf bytes.Buffer
+		var lastWritten int64
+		_, err := st.Download(ctx, "big.bin", &buf, func(written, total int64) {
+			if written < lastWritten {
+				t.Errorf("progress moved backwards: %d -> %d", lastWritten, written)
+			}
+			lastWritten = written
+		})
+		if err != nil {
+			t.Fatalf("Download failed: %v", err)
+		}
+		if buf.Len() != fileSize {
+			t.Fatalf("downloaded len = %d, want %d", buf.Len(), fileSize)
+		}
+		gotSum := sha256.Sum256(buf.Bytes())
+		if gotHex := hex.EncodeToString(gotSum[:]); gotHex != wantHex {
+			t.Fatalf("downloaded sha256 = %s, want %s", gotHex, wantHex)
+		}
+		if lastWritten != fileSize {
+			t.Fatalf("final progress written = %d, want %d", lastWritten, fileSize)
+		}
+
+		ws.mu.Lock()
+		ranges := slices.Clone(ws.rangeHeaders)
+		statuses := slices.Clone(ws.rangeStatus)
+		ws.mu.Unlock()
+		wantRange := fmt.Sprintf("bytes=%d-%d", dropAt, fileSize-1)
+		if !slices.Equal(ranges, []string{wantRange}) {
+			t.Fatalf("Range headers = %v, want [%s]", ranges, wantRange)
+		}
+		if !slices.Equal(statuses, []int{http.StatusPartialContent}) {
+			t.Fatalf("Range statuses = %v, want [206]", statuses)
+		}
+		assertNoRcloneConf(t, rcloneConfPath)
+	})
+
+	t.Run("returns ErrTransient when server ignores Range with 200", func(t *testing.T) {
+		ws := newWebDAVTestServer(t, "alice", "secret-pass")
+		_, st, _, rcloneConfPath := newTestWebDAVStore(t, ws)
+		ctx := context.Background()
+
+		if _, err := st.Upload(ctx, "big.bin", bytes.NewReader(content), int64(len(content)), time.Now().UTC(), nil); err != nil {
+			t.Fatalf("Upload failed: %v", err)
+		}
+
+		ws.mu.Lock()
+		ws.dropOnce = true
+		ws.dropAtBytes = dropAt
+		ws.ignoreRange = true
+		ws.mu.Unlock()
+
+		var buf bytes.Buffer
+		_, err := st.Download(ctx, "big.bin", &buf, nil)
+		if !errors.Is(err, backend.ErrTransient) {
+			t.Fatalf("Download err = %v, want ErrTransient", err)
+		}
+		assertNoRcloneConf(t, rcloneConfPath)
+	})
+
+	t.Run("returns ErrTransient when file drifts before resume", func(t *testing.T) {
+		ws := newWebDAVTestServer(t, "alice", "secret-pass")
+		_, st, _, rcloneConfPath := newTestWebDAVStore(t, ws)
+		ctx := context.Background()
+
+		if _, err := st.Upload(ctx, "big.bin", bytes.NewReader(content), int64(len(content)), time.Now().UTC(), nil); err != nil {
+			t.Fatalf("Upload failed: %v", err)
+		}
+
+		mutated := append(bytes.Clone(content), []byte("drifted-version")...)
+		ws.mu.Lock()
+		ws.dropOnce = true
+		ws.dropAtBytes = dropAt
+		ws.onAfterDrop = func() {
+			if err := ws.seedFile(context.Background(), "/big.bin", mutated); err != nil {
+				t.Errorf("seed mutated file failed: %v", err)
+			}
+		}
+		ws.mu.Unlock()
+
+		var buf bytes.Buffer
+		_, err := st.Download(ctx, "big.bin", &buf, nil)
+		if !errors.Is(err, backend.ErrTransient) {
+			t.Fatalf("Download err = %v, want ErrTransient", err)
+		}
+		assertNoRcloneConf(t, rcloneConfPath)
+	})
+}
+
+func TestManager_CacheByAccountAndRemoteDriveID(t *testing.T) {
+	ws := newWebDAVTestServer(t, "alice", "secret-pass")
+	vault, _, rcloneConfPath := openTestVault(t)
+	ctx := context.Background()
+
+	acct := state.Account{
+		ID:            "acct-cache-1",
+		Provider:      "webdav",
+		CredentialKey: "cred-cache-1",
+	}
+	if err := vault.Set(acct.CredentialKey, credentials.Credentials{
+		WebDAVURL:    ws.server.URL,
+		WebDAVVendor: "other",
+		WebDAVUser:   ws.user,
+		WebDAVPass:   ws.pass,
+	}); err != nil {
+		t.Fatalf("vault.Set failed: %v", err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{Credentials: vault})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+
+	m1 := state.Mapping{ID: "m1", AccountID: acct.ID, RemoteDriveID: ""}
+	m2 := state.Mapping{ID: "m2", AccountID: acct.ID, RemoteDriveID: ""}
+	m3 := state.Mapping{ID: "m3", AccountID: acct.ID, RemoteDriveID: "drive-2"}
+
+	s1, err := mgr.StoreFor(ctx, acct, m1)
+	if err != nil {
+		t.Fatalf("StoreFor(m1) failed: %v", err)
+	}
+	s2, err := mgr.StoreFor(ctx, acct, m2)
+	if err != nil {
+		t.Fatalf("StoreFor(m2) failed: %v", err)
+	}
+	if s1 != s2 {
+		t.Fatalf("expected identical cached *Store for same (accountID, \"\")")
+	}
+
+	s3, err := mgr.StoreFor(ctx, acct, m3)
+	if err != nil {
+		t.Fatalf("StoreFor(m3) failed: %v", err)
+	}
+	if s1 == s3 {
+		t.Fatalf("expected distinct *Store for different remoteDriveID")
+	}
+
+	// StoreFactory returns the same cached instance via backend.RemoteStore.
+	factory := mgr.StoreFactory()
+	rs, err := factory(ctx, acct, m1)
+	if err != nil {
+		t.Fatalf("StoreFactory failed: %v", err)
+	}
+	if rs.(*Store) != s1 {
+		t.Fatalf("StoreFactory did not return cached *Store")
+	}
+
+	mgr.InvalidateAccount(acct.ID)
+
+	s4, err := mgr.StoreFor(ctx, acct, m1)
+	if err != nil {
+		t.Fatalf("StoreFor(m1 after invalidate) failed: %v", err)
+	}
+	s5, err := mgr.StoreFor(ctx, acct, m3)
+	if err != nil {
+		t.Fatalf("StoreFor(m3 after invalidate) failed: %v", err)
+	}
+	if s4 == s1 {
+		t.Fatalf("expected fresh *Store for (accountID, \"\") after InvalidateAccount")
+	}
+	if s5 == s3 {
+		t.Fatalf("expected fresh *Store for (accountID, \"drive-2\") after InvalidateAccount")
+	}
+
+	// Verify no rclone.conf created anywhere under the isolated config dir.
+	cfgRoot := filepath.Dir(rcloneConfPath)
+	if err := filepath.WalkDir(cfgRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.Contains(strings.ToLower(d.Name()), "rclone") {
+			return fmt.Errorf("unexpected rclone config file created: %s", path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type fakeNotifyFs struct {
+	notifyFn func(string, rclonefs.EntryType)
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (f *fakeNotifyFs) Name() string               { return "fakenotify" }
+func (f *fakeNotifyFs) Root() string               { return "" }
+func (f *fakeNotifyFs) String() string             { return "fakenotify:" }
+func (f *fakeNotifyFs) Precision() time.Duration   { return time.Second }
+func (f *fakeNotifyFs) Hashes() hash.Set           { return hash.Set(hash.None) }
+func (f *fakeNotifyFs) Features() *rclonefs.Features {
+	return &rclonefs.Features{
+		ChangeNotify: func(ctx context.Context, fn func(string, rclonefs.EntryType), _ <-chan time.Duration) {
+			f.notifyFn = fn
+			close(f.started)
+			go func() {
+				<-ctx.Done()
+				close(f.canceled)
+			}()
+		},
+	}
+}
+func (f *fakeNotifyFs) List(context.Context, string) (rclonefs.DirEntries, error) { return nil, nil }
+func (f *fakeNotifyFs) NewObject(context.Context, string) (rclonefs.Object, error) {
+	return nil, rclonefs.ErrorObjectNotFound
+}
+func (f *fakeNotifyFs) Put(context.Context, io.Reader, rclonefs.ObjectInfo, ...rclonefs.OpenOption) (rclonefs.Object, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeNotifyFs) Mkdir(context.Context, string) error { return nil }
+func (f *fakeNotifyFs) Rmdir(context.Context, string) error { return nil }
+
+func TestAdapter_WatchChangesBridge(t *testing.T) {
+	// WebDAV does not support ChangeNotify and must return an explicit error.
+	ws := newWebDAVTestServer(t, "alice", "secret-pass")
+	_, davStore, _, rcloneConfPath := newTestWebDAVStore(t, ws)
+	if davStore.Capabilities().SupportsChangeNotify {
+		t.Fatalf("expected WebDAV SupportsChangeNotify == false")
+	}
+	if _, err := davStore.WatchChanges(context.Background()); err == nil {
+		t.Fatalf("expected explicit error from WebDAV WatchChanges")
+	}
+
+	fake := &fakeNotifyFs{started: make(chan struct{}), canceled: make(chan struct{})}
+	st := &Store{
+		rfs:          fake,
+		pollInterval: 100 * time.Millisecond,
+	}
+	if !st.Capabilities().SupportsChangeNotify {
+		t.Fatalf("expected fake SupportsChangeNotify == true")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := st.WatchChanges(ctx)
+	if err != nil {
+		t.Fatalf("WatchChanges failed: %v", err)
+	}
+	<-fake.started
+
+	nfdPath := `dir\` + norm.NFD.String("caf\u00e9.txt")
+	wantFilePath := "dir/" + norm.NFC.String("caf\u00e9.txt")
+	fake.notifyFn(nfdPath, rclonefs.EntryObject)
+	fake.notifyFn("folder/sub", rclonefs.EntryDirectory)
+
+	ev1 := <-ch
+	if ev1.RelPath != wantFilePath || ev1.IsDir {
+		t.Fatalf("ev1 = %+v, want {RelPath:%q IsDir:false}", ev1, wantFilePath)
+	}
+	ev2 := <-ch
+	if ev2.RelPath != "folder/sub" || !ev2.IsDir {
+		t.Fatalf("ev2 = %+v, want {RelPath:\"folder/sub\" IsDir:true}", ev2)
+	}
+
+	cancel()
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatalf("expected WatchChanges channel to close on ctx cancel")
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for WatchChanges channel to close")
+	}
+
+	select {
+	case <-fake.canceled:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for fake ChangeNotify context cancel")
+	}
+
+	// Late callback invocation after cancellation must not panic.
+	fake.notifyFn("after/cancel.txt", rclonefs.EntryObject)
+
+	assertNoRcloneConf(t, rcloneConfPath)
+}
