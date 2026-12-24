@@ -1968,3 +1968,235 @@ func TestEngine_ExistsOnEither_PropagatesErrors_And_CaseFolds(t *testing.T) {
 		}
 	})
 }
+
+type hookRemoteStore struct {
+	*mockdrive.MockDrive
+	mu         sync.Mutex
+	listHook   func(remoteRoot string) error
+	statHook   func(remoteRelPath string) error
+	deleteHook func(remoteRelPath string) error
+}
+
+func (s *hookRemoteStore) List(ctx context.Context, remoteRoot string) ([]backend.RemoteEntry, error) {
+	s.mu.Lock()
+	hook := s.listHook
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(remoteRoot); err != nil {
+			return nil, err
+		}
+	}
+	return s.MockDrive.List(ctx, remoteRoot)
+}
+
+func (s *hookRemoteStore) Stat(ctx context.Context, remoteRelPath string) (backend.RemoteEntry, error) {
+	s.mu.Lock()
+	hook := s.statHook
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(remoteRelPath); err != nil {
+			return backend.RemoteEntry{}, err
+		}
+	}
+	return s.MockDrive.Stat(ctx, remoteRelPath)
+}
+
+func (s *hookRemoteStore) Delete(ctx context.Context, remoteRelPath string) error {
+	s.mu.Lock()
+	hook := s.deleteHook
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(remoteRelPath); err != nil {
+			return err
+		}
+	}
+	return s.MockDrive.Delete(ctx, remoteRelPath)
+}
+
+func TestEngine_LeftoverSwapPreservedAndNextSwapUsesSwap2(t *testing.T) {
+	h := newTestHarness(t)
+	_, mp, drv := h.createAccountAndMapping("acc-swap-resv", "map-swap-resv", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+	writeLocalFile(t, mp.LocalRoot, "a.txt", "alpha")
+	writeLocalFile(t, mp.LocalRoot, "b.txt", "beta")
+
+	coord1 := h.newCoordinator()
+	if err := coord1.Start(h.ctx); err != nil {
+		t.Fatalf("coord1.Start: %v", err)
+	}
+	waitForState(t, coord1, mp.ID, engine.StateIdle, 10*time.Second)
+	if err := coord1.Stop(context.Background()); err != nil {
+		t.Fatalf("coord1.Stop: %v", err)
+	}
+
+	// Preserve a stranded local .insync-alt.tmp.swap-1 across restart.
+	writeLocalFile(t, mp.LocalRoot, ".insync-alt.tmp.swap-1", "stranded-swap")
+
+	// Swap a.txt <-> b.txt remotely while editing local a.txt so the planner must allocate a local swap temp.
+	if _, err := drv.SimulateRename("a.txt", ".insync-alt.tmp.rswap"); err != nil {
+		t.Fatalf("SimulateRename a->tmp: %v", err)
+	}
+	if _, err := drv.SimulateRename("b.txt", "a.txt"); err != nil {
+		t.Fatalf("SimulateRename b->a: %v", err)
+	}
+	if _, err := drv.SimulateRename(".insync-alt.tmp.rswap", "b.txt"); err != nil {
+		t.Fatalf("SimulateRename tmp->b: %v", err)
+	}
+	writeLocalFile(t, mp.LocalRoot, "a.txt", "alpha-edited")
+
+	coord2 := h.newCoordinator()
+	if err := coord2.Start(h.ctx); err != nil {
+		t.Fatalf("coord2.Start: %v", err)
+	}
+	defer func() { _ = coord2.Stop(context.Background()) }()
+
+	waitForState(t, coord2, mp.ID, engine.StateIdle, 10*time.Second)
+
+	if stranded, ok := readLocalFile(t, mp.LocalRoot, ".insync-alt.tmp.swap-1"); !ok || stranded != "stranded-swap" {
+		t.Fatalf("expected leftover .insync-alt.tmp.swap-1 preserved, got %q (ok=%v)", stranded, ok)
+	}
+	if _, exists := readLocalFile(t, mp.LocalRoot, ".insync-alt.tmp.swap-2"); exists {
+		t.Fatal("expected .insync-alt.tmp.swap-2 cleaned up after swap completed")
+	}
+	if loc, ok := readLocalFile(t, mp.LocalRoot, "a.txt"); !ok || loc != "beta" {
+		t.Fatalf("local a.txt = %q (ok=%v), want beta", loc, ok)
+	}
+	if loc, ok := readLocalFile(t, mp.LocalRoot, "b.txt"); !ok || loc != "alpha-edited" {
+		t.Fatalf("local b.txt = %q (ok=%v), want alpha-edited", loc, ok)
+	}
+	if rem, ok := readRemoteBytes(t, drv, "a.txt"); !ok || string(rem) != "beta" {
+		t.Fatalf("remote a.txt = %q (ok=%v), want beta", string(rem), ok)
+	}
+	if rem, ok := readRemoteBytes(t, drv, "b.txt"); !ok || string(rem) != "alpha-edited" {
+		t.Fatalf("remote b.txt = %q (ok=%v), want alpha-edited", string(rem), ok)
+	}
+}
+
+func TestEngine_KeepRemoteCaseCollision_CleanupFailurePreservesBase(t *testing.T) {
+	h := newTestHarness(t)
+	_, mp, drv := h.createAccountAndMapping("acc-cc-fail", "map-cc-fail", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+	wrapped := &hookRemoteStore{MockDrive: drv}
+	h.setRemoteStore(mp.ID, wrapped)
+
+	if _, err := drv.SimulateEdit("Case.txt", []byte("upper"), time.Now().UTC()); err != nil {
+		t.Fatalf("SimulateEdit(Case.txt): %v", err)
+	}
+	if _, err := drv.SimulateEdit("case.txt", []byte("lower"), time.Now().UTC().Add(time.Second)); err != nil {
+		t.Fatalf("SimulateEdit(case.txt): %v", err)
+	}
+
+	coord := h.newCoordinator(func(o *engine.Options) {
+		o.CaseInsensitiveFS = boolPtr(true)
+	})
+	if err := coord.Start(h.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = coord.Stop(context.Background()) }()
+
+	waitForState(t, coord, mp.ID, engine.StateConflict, 10*time.Second)
+
+	conflicts, err := h.store.ListConflicts(h.ctx, mp.ID, state.ConflictPending)
+	if err != nil || len(conflicts) != 1 {
+		t.Fatalf("expected 1 pending case collision conflict, got %+v (err=%v)", conflicts, err)
+	}
+	c := conflicts[0]
+	if c.Kind != planner.ConflictPathCaseCollision {
+		t.Fatalf("unexpected conflict kind %q, want %q", c.Kind, planner.ConflictPathCaseCollision)
+	}
+
+	baseBefore, errBefore := h.store.GetEntry(h.ctx, mp.ID, c.RelPath)
+
+	wrapped.mu.Lock()
+	wrapped.deleteHook = func(remoteRelPath string) error {
+		if pathutil.NormKey(remoteRelPath) == c.NormKey && remoteRelPath != c.RelPath {
+			return backend.ErrPermissionDenied
+		}
+		return nil
+	}
+	wrapped.mu.Unlock()
+
+	err = coord.ResolveConflict(h.ctx, c.ID, "keep_remote")
+	if !errors.Is(err, backend.ErrPermissionDenied) {
+		t.Fatalf("ResolveConflict(keep_remote) err = %v, want ErrPermissionDenied", err)
+	}
+
+	baseAfter, errAfter := h.store.GetEntry(h.ctx, mp.ID, c.RelPath)
+	if errors.Is(errBefore, state.ErrNotFound) {
+		if !errors.Is(errAfter, state.ErrNotFound) {
+			t.Fatalf("expected Base[%q] untouched (ErrNotFound) after cleanup failure, got %+v (err=%v)", c.RelPath, baseAfter, errAfter)
+		}
+	} else if errAfter != nil || baseAfter != baseBefore {
+		t.Fatalf("expected Base[%q] unchanged (%+v), got %+v (err=%v)", c.RelPath, baseBefore, baseAfter, errAfter)
+	}
+}
+
+func TestEngine_ListConflictsFailureDoesNotReportIdle(t *testing.T) {
+	t.Run("runSinglePass fails degraded when final ListConflicts errors", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-lc-pass", "map-lc-pass", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+		var listCalls atomic.Int32
+		wrapped := &hookRemoteStore{
+			MockDrive: drv,
+			listHook: func(string) error {
+				if listCalls.Add(1) == 1 {
+					_ = h.store.ReaderDB().Close()
+				}
+				return nil
+			},
+		}
+		h.setRemoteStore(mp.ID, wrapped)
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+
+		waitForState(t, coord, mp.ID, engine.StateDegraded, 10*time.Second)
+		if st := coord.MappingState(mp.ID); st == engine.StateIdle {
+			t.Fatalf("mapping state must not be StateIdle on ListConflicts failure, got %q", st)
+		}
+	})
+
+	t.Run("resolveConflict returns error and does not set StateIdle when ListConflicts errors", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-lc-res", "map-lc-res", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+		wrapped := &hookRemoteStore{MockDrive: drv}
+		h.setRemoteStore(mp.ID, wrapped)
+
+		writeLocalFile(t, mp.LocalRoot, "doc.txt", "local-v")
+		if _, err := drv.SimulateEdit("doc.txt", []byte("remote-v"), time.Now().UTC()); err != nil {
+			t.Fatalf("SimulateEdit: %v", err)
+		}
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateConflict, 10*time.Second)
+
+		conflicts, err := h.store.ListConflicts(h.ctx, mp.ID, state.ConflictPending)
+		if err != nil || len(conflicts) != 1 {
+			t.Fatalf("expected 1 conflict, got %+v (err=%v)", conflicts, err)
+		}
+
+		var closeOnce sync.Once
+		wrapped.mu.Lock()
+		wrapped.statHook = func(string) error {
+			closeOnce.Do(func() {
+				_ = h.store.ReaderDB().Close()
+			})
+			return nil
+		}
+		wrapped.mu.Unlock()
+
+		err = coord.ResolveConflict(h.ctx, conflicts[0].ID, "keep_local")
+		if err == nil || !strings.Contains(err.Error(), "list pending conflicts") {
+			t.Fatalf("ResolveConflict err = %v, want list pending conflicts error", err)
+		}
+		if st := coord.MappingState(mp.ID); st == engine.StateIdle {
+			t.Fatalf("mapping state must not become StateIdle when ListConflicts fails, got %q", st)
+		}
+	})
+}

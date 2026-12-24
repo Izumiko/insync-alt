@@ -968,7 +968,10 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 	})
 
 	remainingConflicts, err := a.coord.store.ListConflicts(runCtx, m.ID, state.ConflictPending)
-	if err == nil && len(remainingConflicts) > 0 {
+	if err != nil {
+		return a.failPass(runCtx, m, triggerMode, fmt.Errorf("list pending conflicts: %w", err))
+	}
+	if len(remainingConflicts) > 0 {
 		a.coord.persistRestingMappingStatus(runCtx, m, StateConflict)
 		a.coord.setMappingState(a.mappingID, StateConflict, "")
 	} else {
@@ -1083,7 +1086,10 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 		return nil
 	}
 	remaining, err := a.coord.store.ListConflicts(ctx, m.ID, state.ConflictPending)
-	if err == nil && len(remaining) > 0 {
+	if err != nil {
+		return fmt.Errorf("list pending conflicts: %w", err)
+	}
+	if len(remaining) > 0 {
 		a.coord.persistRestingMappingStatus(ctx, m, StateConflict)
 		a.coord.setMappingState(m.ID, StateConflict, "")
 	} else {
@@ -1467,15 +1473,18 @@ func (a *mappingActor) resolveKeepRemoteCaseCollision(
 			return err
 		}
 		tmpPath = ""
-		if err := sess.upsertDownloadedBase(ctx, c.RelPath, dstPath, dlMeta, dlHash, bytesWritten); err != nil {
-			restoreBackup()
-			return err
-		}
 	}
 
 	if err := a.clearCollidingRemoteCasings(ctx, sess, remoteRoot, c); err != nil {
 		restoreBackup()
 		return err
+	}
+
+	if !remEntry.IsDir {
+		if err := sess.upsertDownloadedBase(ctx, c.RelPath, dstPath, dlMeta, dlHash, bytesWritten); err != nil {
+			restoreBackup()
+			return err
+		}
 	}
 
 	if backupPath != "" {
@@ -1573,6 +1582,10 @@ func (a *mappingActor) clearCollidingRemoteCasings(ctx context.Context, sess *ex
 	if err := withRetry(ctx, a.coord.backoff, func() error {
 		var err error
 		all, err = a.remote.List(ctx, remoteRoot)
+		if remoteRoot != "" && errors.Is(err, backend.ErrNotFound) {
+			all = nil
+			return nil
+		}
 		return err
 	}); err != nil {
 		return err

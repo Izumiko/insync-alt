@@ -234,9 +234,6 @@ func backupCorruptDatabase(dbPath string) (string, error) {
 		backupPath = fmt.Sprintf("%s_%d", base, i)
 	}
 
-	if err := os.Rename(dbPath, backupPath); err != nil {
-		return "", fmt.Errorf("rename corrupt db %q -> %q: %w", dbPath, backupPath, err)
-	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		sidecar := dbPath + suffix
 		if _, err := os.Stat(sidecar); err == nil {
@@ -244,6 +241,9 @@ func backupCorruptDatabase(dbPath string) (string, error) {
 				return "", fmt.Errorf("rename corrupt sidecar %q: %w", sidecar, err)
 			}
 		}
+	}
+	if err := os.Rename(dbPath, backupPath); err != nil {
+		return "", fmt.Errorf("rename corrupt db %q -> %q: %w", dbPath, backupPath, err)
 	}
 	return backupPath, nil
 }

@@ -123,7 +123,12 @@ func (b *BatchWriter) Flush(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-b.doneCh:
-		return ErrBatchWriterClosed
+		select {
+		case err := <-flushCh:
+			return err
+		default:
+			return ErrBatchWriterClosed
+		}
 	}
 }
 

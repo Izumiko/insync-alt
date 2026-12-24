@@ -381,21 +381,48 @@ func (w *Watcher) run(ctx context.Context) {
 		}
 	}
 
+	var (
+		eventsOverflowPending bool
+		errorsOverflowPending bool
+	)
+	tryFlushOverflow := func() {
+		if eventsOverflowPending {
+			select {
+			case w.warningsCh <- ScanWarning{Reason: "watcher event queue overflow; rescan recommended"}:
+				eventsOverflowPending = false
+			default:
+			}
+		}
+		if errorsOverflowPending {
+			select {
+			case w.warningsCh <- ScanWarning{Reason: "watcher error queue overflow"}:
+				errorsOverflowPending = false
+			default:
+			}
+		}
+	}
+	nextOverflowSend := func() (chan<- ScanWarning, ScanWarning) {
+		if eventsOverflowPending {
+			return w.warningsCh, ScanWarning{Reason: "watcher event queue overflow; rescan recommended"}
+		}
+		if errorsOverflowPending {
+			return w.warningsCh, ScanWarning{Reason: "watcher error queue overflow"}
+		}
+		return nil, ScanWarning{}
+	}
+
 	for {
 		if isStopped() {
 			return
 		}
 		events, errs, eventsOverflow, errorsOverflow, fswClosed := w.drainFSWBatch()
 		if eventsOverflow {
-			w.emitWarning(ScanWarning{
-				Reason: "watcher event queue overflow; rescan recommended",
-			})
+			eventsOverflowPending = true
 		}
 		if errorsOverflow {
-			w.emitWarning(ScanWarning{
-				Reason: "watcher error queue overflow",
-			})
+			errorsOverflowPending = true
 		}
+		tryFlushOverflow()
 		if len(events) > 0 || len(errs) > 0 {
 			now := time.Now()
 			for _, ev := range events {
@@ -413,6 +440,7 @@ func (w *Watcher) run(ctx context.Context) {
 					Err:    err,
 				})
 			}
+			tryFlushOverflow()
 			now = time.Now()
 			if next, ok := w.nextDeadline(); ok && !next.After(now) {
 				if !w.flushReady(ctx, now) {
@@ -422,15 +450,22 @@ func (w *Watcher) run(ctx context.Context) {
 			armTimer(time.Now())
 			continue
 		}
-		if fswClosed {
+		if fswClosed && !eventsOverflowPending && !errorsOverflowPending {
 			return
 		}
 
+		overflowCh, overflowWarn := nextOverflowSend()
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.stopCh:
 			return
+		case overflowCh <- overflowWarn:
+			if eventsOverflowPending {
+				eventsOverflowPending = false
+			} else {
+				errorsOverflowPending = false
+			}
 		case <-w.fswWake:
 		case <-timer.C:
 			timerActive = false
@@ -611,17 +646,17 @@ func (w *Watcher) walkAndWatch(ctx context.Context, startAbs, startRel string, e
 		}
 
 		if relPath != "" {
+			if isIgnoredRelPath(w.matcher, relPath, d.IsDir()) {
+				if d.IsDir() {
+					w.ignoredDirs[relPath] = struct{}{}
+				}
+				return skipEntry(d)
+			}
 			if skip, reason := isReparseOrSpecial(d.Type()); skip {
 				w.emitWarning(ScanWarning{
 					RelPath: relPath,
 					Reason:  reason,
 				})
-				return skipEntry(d)
-			}
-			if isIgnoredRelPath(w.matcher, relPath, d.IsDir()) {
-				if d.IsDir() {
-					w.ignoredDirs[relPath] = struct{}{}
-				}
 				return skipEntry(d)
 			}
 		}

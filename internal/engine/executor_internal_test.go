@@ -431,3 +431,165 @@ func TestRollbackSwap_StopsOnFirstRollbackFailure(t *testing.T) {
 		}
 	})
 }
+
+type statFaultStore struct {
+	*mockdrive.MockDrive
+	statHook func(relPath string) error
+}
+
+func (s *statFaultStore) Stat(ctx context.Context, remoteRelPath string) (backend.RemoteEntry, error) {
+	if s.statHook != nil {
+		if err := s.statHook(remoteRelPath); err != nil {
+			return backend.RemoteEntry{}, err
+		}
+	}
+	return s.MockDrive.Stat(ctx, remoteRelPath)
+}
+
+func TestExecuteMoveRemote_StagingExistsGuard(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = res.Store.Close() }()
+
+	bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+	defer func() { _ = bw.Close() }()
+
+	drv := mockdrive.New(backend.Capabilities{SupportsServerMove: true, SupportsHash: true})
+	if _, err := drv.Upload(ctx, "a.txt", bytes.NewReader([]byte("alpha")), 5, time.Now().UTC(), nil); err != nil {
+		t.Fatalf("Upload(a.txt): %v", err)
+	}
+	if _, err := drv.Upload(ctx, ".insync-alt.tmp.swap-1", bytes.NewReader([]byte("stranded-remote")), 15, time.Now().UTC(), nil); err != nil {
+		t.Fatalf("Upload(swap-1): %v", err)
+	}
+
+	sess := newExecutionSession(executorDeps{
+		store:   res.Store,
+		batch:   bw,
+		bus:     NewProgressBus(),
+		backoff: DefaultBackoffPolicy(),
+		now:     time.Now,
+	}, state.Mapping{ID: "m-rem-guard", LocalRoot: dir}, drv, nil, nil)
+
+	err = sess.executeMoveRemote(ctx, planner.Action{
+		Kind:          planner.MoveRemote,
+		RelPath:       "a.txt",
+		TargetRelPath: ".insync-alt.tmp.swap-1",
+	})
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("already exists")) {
+		t.Fatalf("executeMoveRemote err = %v, want already exists error", err)
+	}
+
+	var buf bytes.Buffer
+	if _, err := drv.Download(ctx, ".insync-alt.tmp.swap-1", &buf, nil); err != nil || buf.String() != "stranded-remote" {
+		t.Fatalf("remote swap-1 = %q (err=%v), want stranded-remote", buf.String(), err)
+	}
+	buf.Reset()
+	if _, err := drv.Download(ctx, "a.txt", &buf, nil); err != nil || buf.String() != "alpha" {
+		t.Fatalf("remote a.txt = %q (err=%v), want alpha", buf.String(), err)
+	}
+
+	// Non-ErrNotFound Stat errors propagate without calling Move.
+	wrapped := &statFaultStore{
+		MockDrive: drv,
+		statHook: func(relPath string) error {
+			if relPath == ".insync-alt.tmp.swap-2" {
+				return backend.ErrPermissionDenied
+			}
+			return nil
+		},
+	}
+	sessErr := newExecutionSession(executorDeps{
+		store:   res.Store,
+		batch:   bw,
+		bus:     NewProgressBus(),
+		backoff: DefaultBackoffPolicy(),
+		now:     time.Now,
+	}, state.Mapping{ID: "m-rem-guard", LocalRoot: dir}, wrapped, nil, nil)
+
+	err = sessErr.executeMoveRemote(ctx, planner.Action{
+		Kind:          planner.MoveRemote,
+		RelPath:       "a.txt",
+		TargetRelPath: ".insync-alt.tmp.swap-2",
+	})
+	if !errors.Is(err, backend.ErrPermissionDenied) {
+		t.Fatalf("executeMoveRemote stat error = %v, want ErrPermissionDenied", err)
+	}
+}
+
+func TestProgressBus_CompleteAndClearEmitImmediately(t *testing.T) {
+	bus := NewProgressBus()
+	ch, unsub := bus.Subscribe()
+	defer unsub()
+
+	bus.PublishProgress(TransferItemProgress{
+		MappingID:        "map-1",
+		RelPath:          "file.txt",
+		Direction:        "upload",
+		BytesTransferred: 10,
+		TotalBytes:       100,
+	})
+	select {
+	case ev := <-ch:
+		if ev.Type != EventTransferProgress || len(ev.Transfers) != 1 {
+			t.Fatalf("initial event = %+v, want 1 active transfer", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial progress event")
+	}
+
+	// CompleteTransfer (<100ms after publish) must still deliver the final empty snapshot.
+	bus.CompleteTransfer("map-1", "file.txt")
+	select {
+	case ev := <-ch:
+		if ev.Type != EventTransferProgress || len(ev.Transfers) != 0 {
+			t.Fatalf("completion clear event = %+v, want empty Transfers", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for CompleteTransfer trailing-edge clearing event")
+	}
+
+	// ClearMappingTransfers must emit an update when entries are removed, and not when none match.
+	bus.mu.Lock()
+	bus.lastProgressEmit = time.Time{}
+	bus.mu.Unlock()
+	bus.PublishProgress(TransferItemProgress{MappingID: "map-1", RelPath: "a.txt", BytesTransferred: 1, TotalBytes: 2})
+	bus.PublishProgress(TransferItemProgress{MappingID: "map-2", RelPath: "b.txt", BytesTransferred: 1, TotalBytes: 2})
+	// Drain initial publish event.
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial ClearMappingTransfers setup event")
+	}
+
+	bus.ClearMappingTransfers("map-1")
+	select {
+	case ev := <-ch:
+		if ev.Type != EventTransferProgress || ev.MappingID != "map-1" || len(ev.Transfers) != 1 || ev.Transfers[0].MappingID != "map-2" {
+			t.Fatalf("ClearMappingTransfers(map-1) event = %+v, want only map-2 remaining", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ClearMappingTransfers(map-1) event")
+	}
+
+	// Clearing an already-empty mapping emits nothing.
+	bus.ClearMappingTransfers("map-1")
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected spurious event after no-op ClearMappingTransfers: %+v", ev)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	bus.ClearMappingTransfers("map-2")
+	select {
+	case ev := <-ch:
+		if ev.Type != EventTransferProgress || ev.MappingID != "map-2" || len(ev.Transfers) != 0 {
+			t.Fatalf("ClearMappingTransfers(map-2) event = %+v, want empty Transfers", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ClearMappingTransfers(map-2) event")
+	}
+}

@@ -761,6 +761,27 @@ func (s *executionSession) executeMoveRemote(ctx context.Context, act planner.Ac
 	remFrom := joinRemoteRel(s.remoteRoot, act.RelPath)
 	remTo := joinRemoteRel(s.remoteRoot, act.TargetRelPath)
 
+	if toStaging {
+		var exists bool
+		if err := withRetry(ctx, s.deps.backoff, func() error {
+			_, statErr := s.remote.Stat(ctx, remTo)
+			if errors.Is(statErr, backend.ErrNotFound) {
+				exists = false
+				return nil
+			}
+			if statErr != nil {
+				return statErr
+			}
+			exists = true
+			return nil
+		}); err != nil {
+			return fmt.Errorf("stat remote swap staging path %q: %w", act.TargetRelPath, err)
+		}
+		if exists {
+			return fmt.Errorf("remote swap staging path %q already exists", act.TargetRelPath)
+		}
+	}
+
 	var staged []state.Entry
 	if !fromStaging {
 		staged = s.snapshotBaseEntries(act.RelPath, act.IsDir)
@@ -1875,8 +1896,9 @@ func keyForFS(relPath string, caseInsensitive bool) string {
 	return relPath
 }
 
-// collectIgnoredLocalPaths walks any selective-excluded local folder still present on disk
-// so planner.Plan sees ignored files inside excluded trees and protects them with SkipUnsyncProtected.
+// collectIgnoredLocalPaths collects top-level preserved swap staging entries in localRoot
+// and walks any selective-excluded local folder still present on disk so planner.Plan reserves
+// stranded swap names and protects ignored files inside excluded trees with SkipUnsyncProtected.
 func collectIgnoredLocalPaths(
 	ctx context.Context,
 	localRoot string,
@@ -1884,11 +1906,17 @@ func collectIgnoredLocalPaths(
 	matcher *ignore.Matcher,
 	caseInsensitive bool,
 ) ([]string, error) {
-	if len(rules) == 0 {
-		return nil, nil
+	var out []string
+	topEntries, err := os.ReadDir(localRoot)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range topEntries {
+		if isSwapTempName(entry.Name()) {
+			out = append(out, entry.Name())
+		}
 	}
 
-	var out []string
 	for _, r := range rules {
 		if r.Rule != state.SelectiveExclude {
 			continue

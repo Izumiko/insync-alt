@@ -715,3 +715,44 @@ func TestIgnoreRules_PreservesExplicitSortOrderZero(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchWriter_FlushConcurrentWithCloseNeverHidesResult(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	for i := 0; i < 200; i++ {
+		bw := state.NewBatchWriter(s, 1000, time.Hour)
+		if err := bw.EnqueueUpsert(ctx, state.Entry{
+			MappingID: "missing-mapping-race",
+			RelPath:   "bad.txt",
+			Kind:      state.EntryKindFile,
+		}); err != nil {
+			t.Fatalf("iter %d EnqueueUpsert: %v", i, err)
+		}
+
+		flushDone := make(chan error, 1)
+		closeDone := make(chan error, 1)
+		start := make(chan struct{})
+		go func() {
+			<-start
+			flushDone <- bw.Flush(ctx)
+		}()
+		go func() {
+			<-start
+			closeDone <- bw.Close()
+		}()
+		close(start)
+
+		flushErr := <-flushDone
+		closeErr := <-closeDone
+
+		if closeErr == nil {
+			if flushErr == nil || errors.Is(flushErr, state.ErrBatchWriterClosed) {
+				t.Fatalf("iter %d: Flush result hidden behind close (flushErr=%v, closeErr=%v)", i, flushErr, closeErr)
+			}
+			if !strings.Contains(flushErr.Error(), "bad.txt") {
+				t.Fatalf("iter %d: unexpected flushErr=%v, want bad.txt FK error", i, flushErr)
+			}
+		}
+	}
+}

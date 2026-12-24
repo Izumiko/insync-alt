@@ -1273,3 +1273,161 @@ func TestWatcher_QueueOverflowEmitsScanWarningAndHonorsContextCancel(t *testing.
 		}
 	})
 }
+
+func TestScanAndWatch_IgnoredSymlinkEmitsZeroWarnings(t *testing.T) {
+	matcher, err := ignore.NewMatcher([]string{"node_modules/"})
+	if err != nil {
+		t.Fatalf("NewMatcher: %v", err)
+	}
+
+	t.Run("scanFS skips ignored symlink without warning", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"src":                  {Mode: fs.ModeDir | 0o755},
+			"src/main.go":          {Data: []byte("package main"), Mode: 0o644},
+			"node_modules":         {Mode: fs.ModeDir | 0o755},
+			"node_modules/.bin":    {Mode: fs.ModeDir | 0o755},
+			"node_modules/.bin/go": {Mode: fs.ModeSymlink | 0o777},
+			"node_modules/symdir":  {Mode: fs.ModeDir | fs.ModeSymlink | 0o777},
+		}
+		entries, warnings, err := scanFS(context.Background(), fsys, matcher, nil)
+		if err != nil {
+			t.Fatalf("scanFS: %v", err)
+		}
+		if len(warnings) != 0 {
+			t.Fatalf("expected zero warnings for ignored symlinks, got %+v", warnings)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("expected 2 non-ignored entries, got %+v", entries)
+		}
+	})
+
+	t.Run("walkAndWatch skips ignored symlink/junction without warning", func(t *testing.T) {
+		root := t.TempDir()
+		nm := filepath.Join(root, "node_modules")
+		if err := os.MkdirAll(filepath.Join(nm, ".bin"), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		target := filepath.Join(root, "target.txt")
+		if err := os.WriteFile(target, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		created := false
+		if err := os.Symlink(target, filepath.Join(nm, ".bin", "tool")); err == nil {
+			created = true
+		} else if runtime.GOOS == "windows" {
+			junc := filepath.Join(nm, "junc")
+			if out, jErr := exec.Command("cmd", "/c", "mklink", "/J", junc, filepath.Join(root, "node_modules")).CombinedOutput(); jErr == nil {
+				created = true
+				t.Cleanup(func() { _ = os.Remove(junc) })
+			} else {
+				t.Logf("mklink /J skipped: %v (%s)", jErr, string(out))
+			}
+		}
+		if !created {
+			t.Skip("symlink/junction creation unavailable on this host")
+		}
+
+		// Also create an ignored symlink directly at top-level so walkAndWatch hits the entry itself.
+		topMatcher, err := ignore.NewMatcher([]string{"ignored_link", "node_modules/"})
+		if err != nil {
+			t.Fatalf("NewMatcher(topMatcher): %v", err)
+		}
+		topLink := filepath.Join(root, "ignored_link")
+		if err := os.Symlink(target, topLink); err != nil && runtime.GOOS == "windows" {
+			_ = exec.Command("cmd", "/c", "mklink", "/J", topLink, nm).Run()
+		}
+
+		w, err := New(root, topMatcher, 50*time.Millisecond)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := w.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		select {
+		case warn := <-w.Warnings():
+			t.Fatalf("unexpected warning for ignored symlink/junction: %+v", warn)
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+}
+
+func TestWatcher_OverflowWarningDeliveredAfterFullWarningsCh(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(root, nil, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	w.maxFSWQueue = 2
+
+	// Completely saturate warningsCh (cap 128) before run() processes the overflow batch.
+	for i := 0; i < cap(w.warningsCh); i++ {
+		w.warningsCh <- ScanWarning{Reason: "filler"}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w.startFSWPump()
+	if err := w.walkAndWatch(ctx, w.absRoot, "", false, time.Time{}); err != nil {
+		_ = w.Close()
+		t.Fatalf("walkAndWatch: %v", err)
+	}
+
+	dummy := filepath.Join(root, "burst.txt")
+	for i := 0; i < 10; i++ {
+		select {
+		case w.fsw.Events <- fsnotify.Event{Name: dummy, Op: fsnotify.Write}:
+		case <-time.After(time.Second):
+			_ = w.Close()
+			t.Fatal("timed out sending to fsnotify.Events")
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		w.fswMu.Lock()
+		ov := w.fswEventsOverflow
+		w.fswMu.Unlock()
+		if ov {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	w.mu.Lock()
+	w.started = true
+	w.wg.Add(1)
+	w.mu.Unlock()
+	go w.run(ctx)
+	defer func() { _ = w.Close() }()
+
+	// Wait briefly while warningsCh is still full so run() hits the full-channel path.
+	time.Sleep(50 * time.Millisecond)
+
+	var (
+		fillerCount int
+		sawOverflow bool
+	)
+	timeout := time.After(2 * time.Second)
+	for !sawOverflow {
+		select {
+		case warn, ok := <-w.Warnings():
+			if !ok {
+				t.Fatalf("Warnings closed before overflow warning delivered (fillers=%d)", fillerCount)
+			}
+			if strings.Contains(warn.Reason, "overflow") {
+				sawOverflow = true
+			} else {
+				fillerCount++
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for sticky overflow warning (fillers=%d)", fillerCount)
+		}
+	}
+	if fillerCount != cap(w.warningsCh) {
+		t.Fatalf("received %d filler warnings before overflow, want %d", fillerCount, cap(w.warningsCh))
+	}
+}

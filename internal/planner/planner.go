@@ -1820,7 +1820,7 @@ func isRemoteDestFreed(
 		}
 		// If bBase was deleted/overwritten locally, DeleteRemote frees it only if no pending conflict
 		// blocks deletion, BackupDeleteRemote allows it, and the remote copy was not independently edited.
-		if pending.hasPending(cur.RelPath, caseInsensitive) {
+		if pending.hasPending(cur.RelPath, caseInsensitive) || pending.hasPendingAncestor(cur.RelPath, caseInsensitive) {
 			return false
 		}
 		if mode == state.ModeBackup && !backupDeleteRemote {
@@ -1875,7 +1875,7 @@ func isLocalDestFreed(
 			cur = lNext
 			continue
 		}
-		if pending.hasPending(cur.RelPath, caseInsensitive) {
+		if pending.hasPending(cur.RelPath, caseInsensitive) || pending.hasPendingAncestor(cur.RelPath, caseInsensitive) {
 			return false
 		}
 		if rAtDest, hasR := remoteByKey[pathKey(cur.RelPath, caseInsensitive)]; hasR && bBase.RemoteID != "" && rAtDest.RemoteID == bBase.RemoteID {
@@ -1907,7 +1907,7 @@ func resolvePendingMoves(
 		bySrc := make(map[string]int)
 		for i, m := range moves {
 			if m.kind == kind {
-				bySrc[m.fromRel] = i
+				bySrc[pathKey(m.fromRel, caseInsensitive)] = i
 			}
 		}
 		visitedGlobal := make([]bool, len(moves))
@@ -1921,10 +1921,12 @@ func resolvePendingMoves(
 			for {
 				if pos, ok := pathPos[cur]; ok {
 					cycle := path[pos:]
-					for _, idx := range cycle {
-						inCycle[idx] = true
+					if len(cycle) > 1 {
+						for _, idx := range cycle {
+							inCycle[idx] = true
+						}
+						emitCycleActions(moves, cycle, mode, policy, pending, alloc, caseInsensitive, &out)
 					}
-					emitCycleActions(moves, cycle, mode, policy, pending, alloc, caseInsensitive, &out)
 					break
 				}
 				if visitedGlobal[cur] {
@@ -1933,7 +1935,7 @@ func resolvePendingMoves(
 				visitedGlobal[cur] = true
 				pathPos[cur] = len(path)
 				path = append(path, cur)
-				nextIdx, ok := bySrc[moves[cur].toRel]
+				nextIdx, ok := bySrc[pathKey(moves[cur].toRel, caseInsensitive)]
 				if !ok {
 					break
 				}
@@ -2683,8 +2685,9 @@ func sortActions(actions []Action) []Action {
 					if ai.RelPath == aj.TargetRelPath && !isStagingTempRelPath(aj.TargetRelPath) {
 						addEdge(i, j)
 					}
-					// Parent dir move precedes child move from the moved subtree.
-					if ai.IsDir && !isStagingTempRelPath(ai.TargetRelPath) && isStrictAncestor(ai.TargetRelPath, aj.RelPath) {
+					// Parent dir move precedes child move from or into the moved subtree.
+					if ai.IsDir && !isStagingTempRelPath(ai.TargetRelPath) &&
+						(isStrictAncestor(ai.TargetRelPath, aj.RelPath) || isStrictAncestor(ai.TargetRelPath, aj.TargetRelPath)) {
 						addEdge(i, j)
 					}
 				}
@@ -2711,7 +2714,8 @@ func sortActions(actions []Action) []Action {
 					if ai.RelPath == aj.TargetRelPath && !isStagingTempRelPath(aj.TargetRelPath) {
 						addEdge(i, j)
 					}
-					if ai.IsDir && !isStagingTempRelPath(ai.TargetRelPath) && isStrictAncestor(ai.TargetRelPath, aj.RelPath) {
+					if ai.IsDir && !isStagingTempRelPath(ai.TargetRelPath) &&
+						(isStrictAncestor(ai.TargetRelPath, aj.RelPath) || isStrictAncestor(ai.TargetRelPath, aj.TargetRelPath)) {
 						addEdge(i, j)
 					}
 				}

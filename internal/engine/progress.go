@@ -76,6 +76,8 @@ type ProgressBus struct {
 	active           map[transferKey]TransferItemProgress
 	startedAt        map[transferKey]time.Time
 	lastProgressEmit time.Time
+	clearTimer       *time.Timer
+	clearGen         uint64
 }
 
 // NewProgressBus constructs an in-memory ProgressBus throttled to ~10 Hz (100 ms).
@@ -156,6 +158,7 @@ func (b *ProgressBus) PublishProgress(item TransferItemProgress) {
 	}
 
 	b.active[key] = item
+	b.cancelClearTimerLocked()
 
 	if b.lastProgressEmit.IsZero() || now.Sub(b.lastProgressEmit) >= b.throttleInterval {
 		b.lastProgressEmit = now
@@ -169,6 +172,8 @@ func (b *ProgressBus) PublishProgress(item TransferItemProgress) {
 }
 
 // CompleteTransfer removes a finished or canceled transfer from the in-memory active snapshot.
+// When the active set drains to empty within the throttle window, a trailing-edge timer guarantees
+// the final clearing snapshot is delivered without breaking ~10 Hz throttling during bursts.
 func (b *ProgressBus) CompleteTransfer(mappingID, relPath string) {
 	if b == nil {
 		return
@@ -186,13 +191,40 @@ func (b *ProgressBus) CompleteTransfer(mappingID, relPath string) {
 	delete(b.active, key)
 	delete(b.startedAt, key)
 
-	if len(b.active) == 0 && (b.lastProgressEmit.IsZero() || now.Sub(b.lastProgressEmit) >= b.throttleInterval) {
+	if len(b.active) != 0 {
+		return
+	}
+	elapsed := now.Sub(b.lastProgressEmit)
+	if b.lastProgressEmit.IsZero() || elapsed >= b.throttleInterval {
+		b.cancelClearTimerLocked()
 		b.lastProgressEmit = now
 		b.emitLocked(BusEvent{
 			Type:       EventTransferProgress,
 			MappingID:  mappingID,
 			Transfers:  nil,
 			OccurredAt: now,
+		})
+		return
+	}
+	if b.clearTimer == nil {
+		b.clearGen++
+		gen := b.clearGen
+		delay := b.throttleInterval - elapsed
+		b.clearTimer = time.AfterFunc(delay, func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.clearGen != gen || len(b.active) != 0 {
+				return
+			}
+			b.clearTimer = nil
+			t := time.Now().UTC()
+			b.lastProgressEmit = t
+			b.emitLocked(BusEvent{
+				Type:       EventTransferProgress,
+				MappingID:  mappingID,
+				Transfers:  nil,
+				OccurredAt: t,
+			})
 		})
 	}
 }
@@ -202,13 +234,34 @@ func (b *ProgressBus) ClearMappingTransfers(mappingID string) {
 	if b == nil {
 		return
 	}
+	now := time.Now().UTC()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	removed := false
 	for k := range b.active {
 		if k.mappingID == mappingID {
 			delete(b.active, k)
 			delete(b.startedAt, k)
+			removed = true
 		}
+	}
+	if removed {
+		b.cancelClearTimerLocked()
+		b.lastProgressEmit = now
+		b.emitLocked(BusEvent{
+			Type:       EventTransferProgress,
+			MappingID:  mappingID,
+			Transfers:  b.snapshotLocked(),
+			OccurredAt: now,
+		})
+	}
+}
+
+func (b *ProgressBus) cancelClearTimerLocked() {
+	b.clearGen++
+	if b.clearTimer != nil {
+		b.clearTimer.Stop()
+		b.clearTimer = nil
 	}
 }
 

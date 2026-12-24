@@ -1796,3 +1796,172 @@ func TestPlan_FixRound3Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestPlanner_FinalReviewEdgeCases(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+
+	t.Run("case-variant swap cycle on CaseInsensitiveFS detects staging cycle", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			CaseInsensitiveFS:       true,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("a.txt", "fa", "ra", 5, t0, "ha", "ea"),
+				makeBaseFile("b.txt", "fb", "rb", 5, t0, "hb", "eb"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("A.txt", "fb", 5, t1, "hb-edited"),
+				makeLocalFile("B.txt", "fa", 5, t1, "ha-edited"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("a.txt", "ra", 5, t1, "ha-remote", "ea-remote"),
+				makeRemoteFile("b.txt", "rb", 5, t0, "hb", "eb"),
+			},
+		})
+
+		var moves []planner.Action
+		var sawStaging bool
+		for _, a := range res.Actions {
+			if a.Kind == planner.MoveRemote {
+				moves = append(moves, a)
+				if strings.HasPrefix(a.TargetRelPath, ".insync-alt.tmp.swap-") {
+					sawStaging = true
+				}
+			}
+		}
+		if !sawStaging || len(moves) != 3 {
+			t.Fatalf("expected 3 MoveRemote actions with staging temp for case-variant swap, got %+v (all=%+v)", moves, res.Actions)
+		}
+	})
+
+	t.Run("single case-only rename on CaseInsensitiveFS stays non-cycle", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			CaseInsensitiveFS:       true,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("a.txt", "fa", "ra", 5, t0, "ha", "ea"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("A.txt", "fa", 5, t0, "ha"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("a.txt", "ra", 5, t0, "ha", "ea"),
+			},
+		})
+
+		var moves []planner.Action
+		for _, a := range res.Actions {
+			if a.Kind == planner.MoveRemote {
+				moves = append(moves, a)
+				if strings.HasPrefix(a.RelPath, ".insync-alt.tmp.swap-") || strings.HasPrefix(a.TargetRelPath, ".insync-alt.tmp.swap-") {
+					t.Fatalf("single case-only rename must not use swap staging, got %+v", res.Actions)
+				}
+			}
+		}
+		if len(moves) != 1 || moves[0].RelPath != "a.txt" || moves[0].TargetRelPath != "A.txt" {
+			t.Fatalf("expected single MoveRemote a.txt -> A.txt, got %+v (all=%+v)", moves, res.Actions)
+		}
+	})
+
+	t.Run("sortActions orders outside -> dst/child after dir move src -> dst", func(t *testing.T) {
+		resRem := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("src", "ds", "rds", t0),
+				makeBaseFile("outside.txt", "fo", "ro", 5, t0, "ho", "eo"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dst", "ds", t0),
+				makeLocalFile("dst/child.txt", "fo", 5, t0, "ho"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("src", "rds", t0, "eds"),
+				makeRemoteFile("outside.txt", "ro", 5, t0, "ho", "eo"),
+			},
+		})
+		dirIdx, childIdx := -1, -1
+		for i, a := range resRem.Actions {
+			if a.Kind == planner.MoveRemote && a.RelPath == "src" && a.TargetRelPath == "dst" {
+				dirIdx = i
+			}
+			if a.Kind == planner.MoveRemote && a.RelPath == "outside.txt" && a.TargetRelPath == "dst/child.txt" {
+				childIdx = i
+			}
+		}
+		if dirIdx == -1 || childIdx == -1 || dirIdx >= childIdx {
+			t.Fatalf("expected MoveRemote(src->dst) before MoveRemote(outside.txt->dst/child.txt), got dirIdx=%d childIdx=%d actions=%+v", dirIdx, childIdx, resRem.Actions)
+		}
+
+		resLoc := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("src", "ds", "rds", t0),
+				makeBaseFile("outside.txt", "fo", "ro", 5, t0, "ho", "eo"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("src", "ds", t0),
+				makeLocalFile("outside.txt", "fo", 5, t0, "ho"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dst", "rds", t0, "eds"),
+				makeRemoteFile("dst/child.txt", "ro", 5, t0, "ho", "eo"),
+			},
+		})
+		dirIdx, childIdx = -1, -1
+		for i, a := range resLoc.Actions {
+			if a.Kind == planner.MoveLocal && a.RelPath == "src" && a.TargetRelPath == "dst" {
+				dirIdx = i
+			}
+			if a.Kind == planner.MoveLocal && a.RelPath == "outside.txt" && a.TargetRelPath == "dst/child.txt" {
+				childIdx = i
+			}
+		}
+		if dirIdx == -1 || childIdx == -1 || dirIdx >= childIdx {
+			t.Fatalf("expected MoveLocal(src->dst) before MoveLocal(outside.txt->dst/child.txt), got dirIdx=%d childIdx=%d actions=%+v", dirIdx, childIdx, resLoc.Actions)
+		}
+	})
+
+	t.Run("isRemoteDestFreed blocks 2-hop move onto child under pending ancestor dir", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("dir", "dd", "rdd", t0),
+				makeBaseFile("dir/a.txt", "fa", "ra", 10, t0, "ha", "ea"),
+				makeBaseFile("b.txt", "fb", "rb", 11, t0, "hb", "eb"),
+				makeBaseFile("c.txt", "fc", "rc", 12, t0, "hc", "ec"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dir", "dd", t0),
+				makeLocalFile("dir/a.txt", "fb", 11, t0, "hb"),
+				makeLocalFile("b.txt", "fc", 12, t0, "hc"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dir", "rdd", t0, "edd"),
+				makeRemoteFile("dir/a.txt", "ra", 10, t0, "ha", "ea"),
+				makeRemoteFile("b.txt", "rb", 11, t0, "hb", "eb"),
+				makeRemoteFile("c.txt", "rc", 12, t0, "hc", "ec"),
+			},
+			PendingConflicts: []state.Conflict{
+				{
+					ID:        "c-dir",
+					MappingID: "map-1",
+					RelPath:   "dir",
+					NormKey:   "dir",
+					Kind:      planner.ConflictLocalEditRemoteEdit,
+					Status:    state.ConflictPending,
+				},
+			},
+		})
+		assertNoActionKind(t, res.Actions, planner.MoveRemote, planner.DeleteRemote)
+	})
+}

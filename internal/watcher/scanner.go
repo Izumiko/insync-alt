@@ -138,16 +138,16 @@ func scanFS(
 			return nil
 		}
 
+		isDir := d.IsDir()
+		if isIgnoredRelPath(matcher, relPath, isDir) {
+			return skipEntry(d)
+		}
+
 		if skip, reason := isReparseOrSpecial(d.Type()); skip {
 			warnings = append(warnings, ScanWarning{
 				RelPath: relPath,
 				Reason:  reason,
 			})
-			return skipEntry(d)
-		}
-
-		isDir := d.IsDir()
-		if isIgnoredRelPath(matcher, relPath, isDir) {
 			return skipEntry(d)
 		}
 
