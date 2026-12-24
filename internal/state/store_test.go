@@ -756,3 +756,92 @@ func TestBatchWriter_FlushConcurrentWithCloseNeverHidesResult(t *testing.T) {
 		}
 	}
 }
+
+func TestStore_GetAndUpdateAccount(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	if _, err := s.GetAccount(ctx, "missing-acc"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("GetAccount missing err = %v, want ErrNotFound", err)
+	}
+
+	created, err := s.CreateAccount(ctx, state.Account{
+		ID:            "acc-update",
+		Provider:      "gdrive",
+		DisplayName:   "Initial Name",
+		CredentialKey: "cred-v1",
+		Status:        "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	got, err := s.GetAccount(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if got.ID != created.ID || got.Provider != "gdrive" || got.DisplayName != "Initial Name" ||
+		got.CredentialKey != "cred-v1" || got.Status != "active" ||
+		!got.CreatedAt.Equal(created.CreatedAt) || !got.UpdatedAt.Equal(created.UpdatedAt) {
+		t.Fatalf("GetAccount mismatch: got=%+v want=%+v", got, created)
+	}
+
+	// Ensure UpdatedAt strictly advances across clock resolution.
+	time.Sleep(5 * time.Millisecond)
+
+	updated, err := s.UpdateAccount(ctx, state.Account{
+		ID:            created.ID,
+		Provider:      "onedrive", // must be preserved as original "gdrive"
+		DisplayName:   "Renamed Account",
+		CredentialKey: "cred-v2",
+		Status:        "needs_reauth",
+		CreatedAt:     time.Unix(0, 12345).UTC(), // must be preserved as created.CreatedAt
+	})
+	if err != nil {
+		t.Fatalf("UpdateAccount: %v", err)
+	}
+	if updated.Provider != "gdrive" {
+		t.Fatalf("UpdateAccount changed Provider to %q, want %q", updated.Provider, "gdrive")
+	}
+	if !updated.CreatedAt.Equal(created.CreatedAt) {
+		t.Fatalf("UpdateAccount changed CreatedAt to %v, want %v", updated.CreatedAt, created.CreatedAt)
+	}
+	if !updated.UpdatedAt.After(created.UpdatedAt) {
+		t.Fatalf("UpdateAccount UpdatedAt = %v, want after %v", updated.UpdatedAt, created.UpdatedAt)
+	}
+	if updated.DisplayName != "Renamed Account" || updated.CredentialKey != "cred-v2" || updated.Status != "needs_reauth" {
+		t.Fatalf("UpdateAccount fields mismatch: %+v", updated)
+	}
+
+	reloaded, err := s.GetAccount(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetAccount after update: %v", err)
+	}
+	if reloaded.Provider != "gdrive" || reloaded.DisplayName != "Renamed Account" ||
+		reloaded.CredentialKey != "cred-v2" || reloaded.Status != "needs_reauth" ||
+		!reloaded.CreatedAt.Equal(created.CreatedAt) || !reloaded.UpdatedAt.Equal(updated.UpdatedAt) {
+		t.Fatalf("reloaded account mismatch: got=%+v want=%+v", reloaded, updated)
+	}
+
+	if _, err := s.UpdateAccount(ctx, state.Account{
+		ID:            "missing-acc",
+		CredentialKey: "cred-x",
+		Status:        "active",
+	}); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("UpdateAccount missing err = %v, want ErrNotFound", err)
+	}
+
+	if _, err := s.UpdateAccount(ctx, state.Account{
+		ID:            "",
+		CredentialKey: "cred-x",
+	}); !errors.Is(err, state.ErrInvalidArgument) {
+		t.Fatalf("UpdateAccount empty ID err = %v, want ErrInvalidArgument", err)
+	}
+
+	if _, err := s.UpdateAccount(ctx, state.Account{
+		ID:            created.ID,
+		CredentialKey: "   ",
+	}); !errors.Is(err, state.ErrInvalidArgument) {
+		t.Fatalf("UpdateAccount empty CredentialKey err = %v, want ErrInvalidArgument", err)
+	}
+}

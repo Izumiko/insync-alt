@@ -26,6 +26,7 @@ const (
 	StateScanning = "scanning"
 	StateSyncing  = "syncing"
 	StatePaused   = "paused"
+	StateOffline  = "offline"
 	StateDegraded = "degraded"
 	StateConflict = "conflict"
 )

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -39,16 +40,17 @@ type StoreFactory func(ctx context.Context, account state.Account, mapping state
 
 // Options configures a Coordinator instance.
 type Options struct {
-	Store             *state.Store
-	StoreFactory      StoreFactory
-	ProgressBus       *ProgressBus
-	Backoff           BackoffPolicy
-	WorkerCount       int
-	DebounceWindow    time.Duration
-	ReconcileInterval time.Duration
-	Hostname          string
-	CaseInsensitiveFS *bool
-	Now               func() time.Time
+	Store                 *state.Store
+	StoreFactory          StoreFactory
+	ProgressBus           *ProgressBus
+	Backoff               BackoffPolicy
+	WorkerCount           int
+	DebounceWindow        time.Duration
+	ReconcileInterval     time.Duration
+	Hostname              string
+	CaseInsensitiveFS     *bool
+	Now                   func() time.Time
+	TolerateStartupErrors bool
 }
 
 type cmdKind uint8
@@ -71,12 +73,21 @@ type mappingCmd struct {
 type mappingActor struct {
 	coord          *Coordinator
 	mappingID      string
+	remoteMu       sync.Mutex
 	remote         backend.RemoteStore
 	watch          *watcher.Watcher
 	unsyncWarnings map[string]string
+	initialState   string
+	initialErr     string
 
 	triggerCh chan struct{}
 	cmdCh     chan mappingCmd
+
+	actorCtx       context.Context
+	actorCancel    context.CancelFunc
+	wg             sync.WaitGroup
+	watchCloseOnce sync.Once
+	watchCloseErr  error
 
 	passMu     sync.Mutex
 	passCancel context.CancelFunc
@@ -86,16 +97,17 @@ type mappingActor struct {
 // Coordinator orchestrates local watchers, remote change listeners, periodic reconcilers,
 // conflict resolution, backoff/recovery, and state tracking across all mappings.
 type Coordinator struct {
-	store             *state.Store
-	storeFactory      StoreFactory
-	bus               *ProgressBus
-	backoff           BackoffPolicy
-	workerCount       int
-	debounceWindow    time.Duration
-	reconcileInterval time.Duration
-	hostname          string
-	caseInsensitiveFS bool
-	now               func() time.Time
+	store                 *state.Store
+	storeFactory          StoreFactory
+	bus                   *ProgressBus
+	backoff               BackoffPolicy
+	workerCount           int
+	debounceWindow        time.Duration
+	reconcileInterval     time.Duration
+	hostname              string
+	caseInsensitiveFS     bool
+	now                   func() time.Time
+	tolerateStartupErrors bool
 
 	mu          sync.RWMutex
 	started     bool
@@ -103,11 +115,12 @@ type Coordinator struct {
 	stopCh      chan struct{}
 	stopDone    chan struct{}
 	stopErr     error
+	runCtx      context.Context
 	cancel      context.CancelFunc
 	batchWriter *state.BatchWriter
 	actors      map[string]*mappingActor
+	draining    map[*mappingActor]struct{}
 	states      map[string]string
-	wg          sync.WaitGroup
 }
 
 // NewCoordinator validates Options and constructs a Coordinator ready for Start.
@@ -153,19 +166,21 @@ func NewCoordinator(opts Options) (*Coordinator, error) {
 	}
 
 	return &Coordinator{
-		store:             opts.Store,
-		storeFactory:      opts.StoreFactory,
-		bus:               bus,
-		backoff:           opts.Backoff,
-		workerCount:       workerCount,
-		debounceWindow:    debounce,
-		reconcileInterval: reconcileInterval,
-		hostname:          hostname,
-		caseInsensitiveFS: caseInsensitive,
-		now:               nowFn,
-		actors:            make(map[string]*mappingActor),
-		states:            make(map[string]string),
-		stopCh:            make(chan struct{}),
+		store:                 opts.Store,
+		storeFactory:          opts.StoreFactory,
+		bus:                   bus,
+		backoff:               opts.Backoff,
+		workerCount:           workerCount,
+		debounceWindow:        debounce,
+		reconcileInterval:     reconcileInterval,
+		hostname:              hostname,
+		caseInsensitiveFS:     caseInsensitive,
+		now:                   nowFn,
+		tolerateStartupErrors: opts.TolerateStartupErrors,
+		actors:                make(map[string]*mappingActor),
+		draining:              make(map[*mappingActor]struct{}),
+		states:                make(map[string]string),
+		stopCh:                make(chan struct{}),
 	}, nil
 }
 
@@ -211,13 +226,12 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	batchWriter := state.NewBatchWriter(c.store, 1000, 100*time.Millisecond)
 
 	actors := make([]*mappingActor, 0, len(mappings))
+	pausedByID := make(map[string]bool, len(mappings))
 	var pendingActivities []state.ActivityEvent
 	cleanupPartial := func() {
 		cancel()
 		for _, a := range actors {
-			if a.watch != nil {
-				_ = a.watch.Close()
-			}
+			_ = a.cancelAndCloseWatch()
 		}
 		_ = batchWriter.Close()
 	}
@@ -230,75 +244,25 @@ func (c *Coordinator) Start(ctx context.Context) error {
 			return fmt.Errorf("engine: mapping %q references missing account %q", m.ID, m.AccountID)
 		}
 
-		leftoverSwaps, err := sweepStagingTempFiles(m.LocalRoot)
+		actor, evs, err := c.buildActor(ctx, runCtx, acct, m)
 		if err != nil {
 			cleanupPartial()
 			c.mu.Unlock()
-			return fmt.Errorf("engine: sweep staging files in %q: %w", m.LocalRoot, err)
+			return err
 		}
-		for _, swapName := range leftoverSwaps {
-			ev := state.ActivityEvent{
-				MappingID: m.ID,
-				RelPath:   swapName,
-				Kind:      "warning",
-				Message:   fmt.Sprintf("leftover swap staging entry %q preserved for manual recovery", swapName),
-				CreatedAt: c.now().UTC(),
-			}
-			if appErr := c.store.AppendActivity(ctx, ev); appErr != nil {
-				cleanupPartial()
-				c.mu.Unlock()
-				return fmt.Errorf("engine: record swap staging warning for %q: %w", swapName, appErr)
-			}
-			pendingActivities = append(pendingActivities, ev)
-		}
-
-		remote, err := c.storeFactory(runCtx, acct, m)
-		if err != nil {
-			cleanupPartial()
-			c.mu.Unlock()
-			return fmt.Errorf("engine: create remote store for mapping %q: %w", m.ID, err)
-		}
-
-		matcher, err := c.buildIgnoreMatcher(ctx, m.ID)
-		if err != nil {
-			cleanupPartial()
-			c.mu.Unlock()
-			return fmt.Errorf("engine: build ignore matcher for mapping %q: %w", m.ID, err)
-		}
-
-		w, err := watcher.New(m.LocalRoot, matcher, c.debounceWindow)
-		if err != nil {
-			cleanupPartial()
-			c.mu.Unlock()
-			return fmt.Errorf("engine: create watcher for mapping %q: %w", m.ID, err)
-		}
-		if err := w.Start(runCtx); err != nil {
-			_ = w.Close()
-			cleanupPartial()
-			c.mu.Unlock()
-			return fmt.Errorf("engine: start watcher for mapping %q: %w", m.ID, err)
-		}
-
-		actor := &mappingActor{
-			coord:          c,
-			mappingID:      m.ID,
-			remote:         remote,
-			watch:          w,
-			unsyncWarnings: make(map[string]string),
-			triggerCh:      make(chan struct{}, 1),
-			cmdCh:          make(chan mappingCmd, 16),
-		}
-		actor.paused.Store(m.Paused)
+		pendingActivities = append(pendingActivities, evs...)
 		actors = append(actors, actor)
+		pausedByID[m.ID] = m.Paused
 		c.actors[m.ID] = actor
-		if m.Paused {
-			c.states[m.ID] = StatePaused
-		} else {
-			c.states[m.ID] = StateScanning
-		}
+		c.states[m.ID] = c.initialActorState(actor, m.Paused)
 	}
 
+	// Reserve WaitGroup slots before releasing c.mu so Stop/RemoveMapping cannot race with wg.Add.
+	for _, actor := range actors {
+		actor.wg.Add(2)
+	}
 	c.started = true
+	c.runCtx = runCtx
 	c.cancel = cancel
 	c.batchWriter = batchWriter
 	c.mu.Unlock()
@@ -308,17 +272,300 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	}
 
 	for _, actor := range actors {
-		if !actor.paused.Load() {
-			c.bus.PublishState(actor.mappingID, StateScanning, "")
-			actor.enqueueTrigger()
-		} else {
-			c.bus.PublishState(actor.mappingID, StatePaused, "")
-		}
-		c.wg.Add(2)
-		go actor.runLoop(runCtx)
-		go actor.pumpEvents(runCtx)
+		c.startActor(actor, pausedByID[actor.mappingID])
 	}
 	return nil
+}
+
+func (c *Coordinator) buildActor(
+	dbCtx context.Context,
+	runCtx context.Context,
+	acct state.Account,
+	m state.Mapping,
+) (*mappingActor, []state.ActivityEvent, error) {
+	leftoverSwaps, err := sweepStagingTempFiles(m.LocalRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("engine: sweep staging files in %q: %w", m.LocalRoot, err)
+	}
+	var pendingActivities []state.ActivityEvent
+	for _, swapName := range leftoverSwaps {
+		ev := state.ActivityEvent{
+			MappingID: m.ID,
+			RelPath:   swapName,
+			Kind:      "warning",
+			Message:   fmt.Sprintf("leftover swap staging entry %q preserved for manual recovery", swapName),
+			CreatedAt: c.now().UTC(),
+		}
+		if appErr := c.store.AppendActivity(dbCtx, ev); appErr != nil {
+			return nil, nil, fmt.Errorf("engine: record swap staging warning for %q: %w", swapName, appErr)
+		}
+		pendingActivities = append(pendingActivities, ev)
+	}
+
+	actorCtx, actorCancel := context.WithCancel(runCtx)
+	var initialState, initialErr string
+	remote, err := c.storeFactory(actorCtx, acct, m)
+	if err != nil {
+		if !c.tolerateStartupErrors {
+			actorCancel()
+			return nil, nil, fmt.Errorf("engine: create remote store for mapping %q: %w", m.ID, err)
+		}
+		remote = nil
+		initialState = classifyErrorState(err)
+		initialErr = err.Error()
+		now := c.now().UTC()
+		prev, getErr := c.store.GetMappingSyncState(dbCtx, m.ID)
+		failures := 1
+		var lastSuccess time.Time
+		if getErr == nil {
+			failures = prev.ConsecutiveFailures + 1
+			lastSuccess = prev.LastSuccessAt
+		}
+		_ = c.store.UpsertMappingSyncState(dbCtx, state.MappingSyncState{
+			MappingID:           m.ID,
+			LastMode:            "startup",
+			LastSuccessAt:       lastSuccess,
+			ConsecutiveFailures: failures,
+			LastError:           initialErr,
+			UpdatedAt:           now,
+		})
+		if !m.Paused {
+			c.persistRestingMappingStatus(dbCtx, m, initialState)
+		}
+	}
+
+	matcher, err := c.buildIgnoreMatcher(dbCtx, m.ID)
+	if err != nil {
+		actorCancel()
+		return nil, nil, fmt.Errorf("engine: build ignore matcher for mapping %q: %w", m.ID, err)
+	}
+
+	w, err := watcher.New(m.LocalRoot, matcher, c.debounceWindow)
+	if err != nil {
+		actorCancel()
+		return nil, nil, fmt.Errorf("engine: create watcher for mapping %q: %w", m.ID, err)
+	}
+	if err := w.Start(actorCtx); err != nil {
+		_ = w.Close()
+		actorCancel()
+		return nil, nil, fmt.Errorf("engine: start watcher for mapping %q: %w", m.ID, err)
+	}
+
+	actor := &mappingActor{
+		coord:          c,
+		mappingID:      m.ID,
+		remote:         remote,
+		watch:          w,
+		unsyncWarnings: make(map[string]string),
+		initialState:   initialState,
+		initialErr:     initialErr,
+		triggerCh:      make(chan struct{}, 1),
+		cmdCh:          make(chan mappingCmd, 16),
+		actorCtx:       actorCtx,
+		actorCancel:    actorCancel,
+	}
+	actor.paused.Store(m.Paused)
+	return actor, pendingActivities, nil
+}
+
+func (c *Coordinator) initialActorState(actor *mappingActor, paused bool) string {
+	if paused {
+		return StatePaused
+	}
+	if actor.getRemote() == nil && actor.initialState != "" {
+		return actor.initialState
+	}
+	return StateScanning
+}
+
+func (c *Coordinator) startActor(actor *mappingActor, paused bool) {
+	if actor.actorCtx.Err() == nil {
+		if paused {
+			c.bus.PublishState(actor.mappingID, StatePaused, "")
+		} else if actor.getRemote() == nil && actor.initialState != "" {
+			c.bus.PublishState(actor.mappingID, actor.initialState, actor.initialErr)
+		} else {
+			c.bus.PublishState(actor.mappingID, StateScanning, "")
+			actor.enqueueTrigger()
+		}
+	}
+	go actor.runLoop(actor.actorCtx)
+	go actor.pumpEvents(actor.actorCtx)
+}
+
+// AddMapping builds and starts a live actor for mappingID on a running Coordinator.
+func (c *Coordinator) AddMapping(ctx context.Context, mappingID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.mu.RLock()
+	if !c.started || c.stopped {
+		c.mu.RUnlock()
+		return errors.New("engine: coordinator not running")
+	}
+	if _, exists := c.actors[mappingID]; exists {
+		c.mu.RUnlock()
+		return fmt.Errorf("engine: mapping %q already active", mappingID)
+	}
+	runCtx := c.runCtx
+	c.mu.RUnlock()
+
+	m, err := c.store.GetMapping(ctx, mappingID)
+	if err != nil {
+		return err
+	}
+	acct, err := c.store.GetAccount(ctx, m.AccountID)
+	if err != nil {
+		return err
+	}
+
+	actor, pendingActivities, err := c.buildActor(ctx, runCtx, acct, m)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if !c.started || c.stopped {
+		c.mu.Unlock()
+		_ = actor.cancelAndCloseWatch()
+		return errors.New("engine: coordinator not running")
+	}
+	if _, exists := c.actors[m.ID]; exists {
+		c.mu.Unlock()
+		_ = actor.cancelAndCloseWatch()
+		return fmt.Errorf("engine: mapping %q already active", m.ID)
+	}
+	// Reserve WaitGroup slots before releasing c.mu so Stop/RemoveMapping cannot race with wg.Add.
+	actor.wg.Add(2)
+	c.actors[m.ID] = actor
+	c.states[m.ID] = c.initialActorState(actor, m.Paused)
+	c.mu.Unlock()
+
+	for _, ev := range pendingActivities {
+		c.bus.PublishActivity(ev)
+	}
+	c.startActor(actor, m.Paused)
+	return nil
+}
+
+// RemoveMapping stops the actor and watcher for mappingID, clears active transfers on ProgressBus,
+// and flushes BatchWriter so subsequent database deletes do not race with queued writes.
+// It is idempotent when mappingID is not active.
+func (c *Coordinator) RemoveMapping(ctx context.Context, mappingID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.mu.Lock()
+	if !c.started || c.stopped {
+		c.mu.Unlock()
+		return errors.New("engine: coordinator not running")
+	}
+	actor, ok := c.actors[mappingID]
+	if !ok {
+		c.mu.Unlock()
+		return nil
+	}
+	delete(c.actors, mappingID)
+	delete(c.states, mappingID)
+	c.draining[actor] = struct{}{}
+	bw := c.batchWriter
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		delete(c.draining, actor)
+		c.mu.Unlock()
+	}()
+
+	watchErr := actor.stop()
+	c.bus.ClearMappingTransfers(mappingID)
+	var flushErr error
+	if bw != nil {
+		flushErr = bw.Flush(ctx)
+	}
+	return errors.Join(watchErr, flushErr)
+}
+
+// ReloadMapping restarts the actor for mappingID from current Store state.
+// If mappingID no longer exists in Store, it is left removed.
+func (c *Coordinator) ReloadMapping(ctx context.Context, mappingID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.RemoveMapping(ctx, mappingID); err != nil {
+		return err
+	}
+	if _, err := c.store.GetMapping(ctx, mappingID); err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return c.AddMapping(ctx, mappingID)
+}
+
+// ReloadAllMappings reconciles live actors against all mappings currently persisted in Store.
+func (c *Coordinator) ReloadAllMappings(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.mu.RLock()
+	running := c.started && !c.stopped
+	c.mu.RUnlock()
+	if !running {
+		return errors.New("engine: coordinator not running")
+	}
+
+	mappings, err := c.store.ListMappings(ctx)
+	if err != nil {
+		return err
+	}
+	desired := make(map[string]struct{}, len(mappings))
+	for _, m := range mappings {
+		desired[m.ID] = struct{}{}
+	}
+
+	var errs []error
+	for _, id := range c.mappingIDs() {
+		if _, keep := desired[id]; !keep {
+			if err := c.RemoveMapping(ctx, id); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	for _, m := range mappings {
+		if err := c.ReloadMapping(ctx, m.ID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// NotifyMappingChanged enqueues a non-blocking reconciliation trigger for mappingID if active and unpaused.
+func (c *Coordinator) NotifyMappingChanged(mappingID string) {
+	c.mu.RLock()
+	actor := c.actors[mappingID]
+	running := c.started && !c.stopped
+	c.mu.RUnlock()
+	if running && actor != nil && !actor.paused.Load() {
+		actor.enqueueTrigger()
+	}
+}
+
+// States returns a shallow copy of current runtime states across all active mappings.
+func (c *Coordinator) States() map[string]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string]string, len(c.states))
+	for id, st := range c.states {
+		out[id] = st
+	}
+	return out
+}
+
+// ProgressBus returns the Coordinator's in-memory ProgressBus.
+func (c *Coordinator) ProgressBus() *ProgressBus {
+	return c.bus
 }
 
 // Stop cancels all background workers, closes filesystem watchers, and flushes/closes BatchWriter.
@@ -351,13 +598,16 @@ func (c *Coordinator) Stop(ctx context.Context) error {
 	close(c.stopCh)
 	stopDone := make(chan struct{})
 	c.stopDone = stopDone
-	started := c.started
 	cancel := c.cancel
 	bw := c.batchWriter
-	actors := make([]*mappingActor, 0, len(c.actors))
+	actors := make([]*mappingActor, 0, len(c.actors)+len(c.draining))
 	for _, a := range c.actors {
 		actors = append(actors, a)
 	}
+	for a := range c.draining {
+		actors = append(actors, a)
+	}
+	clear(c.actors)
 	c.mu.Unlock()
 
 	if cancel != nil {
@@ -365,19 +615,16 @@ func (c *Coordinator) Stop(ctx context.Context) error {
 	}
 	var watchErrs []error
 	for _, a := range actors {
-		a.cancelActivePass()
-		if a.watch != nil {
-			if err := a.watch.Close(); err != nil {
-				watchErrs = append(watchErrs, err)
-			}
+		if err := a.cancelAndCloseWatch(); err != nil {
+			watchErrs = append(watchErrs, err)
 		}
 	}
 	watchErr := errors.Join(watchErrs...)
 
 	go func() {
 		defer close(stopDone)
-		if started {
-			c.wg.Wait()
+		for _, a := range actors {
+			a.wg.Wait()
 		}
 		var batchErr error
 		if bw != nil {
@@ -542,6 +789,8 @@ func (c *Coordinator) sendActorCmd(ctx context.Context, mappingID string, cmd ma
 	cmd.done = make(chan error, 1)
 	select {
 	case actor.cmdCh <- cmd:
+	case <-actor.actorCtx.Done():
+		return fmt.Errorf("engine: mapping %q stopped", mappingID)
 	case <-c.stopCh:
 		return errors.New("engine: coordinator stopped")
 	case <-ctx.Done():
@@ -550,6 +799,8 @@ func (c *Coordinator) sendActorCmd(ctx context.Context, mappingID string, cmd ma
 	select {
 	case err := <-cmd.done:
 		return err
+	case <-actor.actorCtx.Done():
+		return fmt.Errorf("engine: mapping %q stopped", mappingID)
 	case <-c.stopCh:
 		return errors.New("engine: coordinator stopped")
 	case <-ctx.Done():
@@ -626,12 +877,69 @@ func (a *mappingActor) cancelActivePass() {
 	}
 }
 
+func (a *mappingActor) getRemote() backend.RemoteStore {
+	a.remoteMu.Lock()
+	defer a.remoteMu.Unlock()
+	return a.remote
+}
+
+func (a *mappingActor) ensureRemote(ctx context.Context) (backend.RemoteStore, error) {
+	a.remoteMu.Lock()
+	if a.remote != nil {
+		r := a.remote
+		a.remoteMu.Unlock()
+		return r, nil
+	}
+	a.remoteMu.Unlock()
+
+	m, err := a.coord.store.GetMapping(ctx, a.mappingID)
+	if err != nil {
+		return nil, err
+	}
+	acct, err := a.coord.store.GetAccount(ctx, m.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	r, err := a.coord.storeFactory(a.actorCtx, acct, m)
+	if err != nil {
+		return nil, err
+	}
+
+	a.remoteMu.Lock()
+	if a.remote == nil {
+		a.remote = r
+	} else {
+		r = a.remote
+	}
+	a.remoteMu.Unlock()
+	return r, nil
+}
+
+func (a *mappingActor) cancelAndCloseWatch() error {
+	if a.actorCancel != nil {
+		a.actorCancel()
+	}
+	a.cancelActivePass()
+	a.watchCloseOnce.Do(func() {
+		if a.watch != nil {
+			a.watchCloseErr = a.watch.Close()
+		}
+	})
+	return a.watchCloseErr
+}
+
+func (a *mappingActor) stop() error {
+	err := a.cancelAndCloseWatch()
+	a.wg.Wait()
+	return err
+}
+
 func (a *mappingActor) pumpEvents(runCtx context.Context) {
-	defer a.coord.wg.Done()
+	defer a.wg.Done()
 
 	var remoteChanges <-chan backend.ChangeEvent
-	if a.remote.Capabilities().SupportsChangeNotify {
-		if ch, err := a.remote.WatchChanges(runCtx); err == nil && ch != nil {
+	if r := a.getRemote(); r != nil && r.Capabilities().SupportsChangeNotify {
+		if ch, err := r.WatchChanges(runCtx); err == nil && ch != nil {
 			remoteChanges = ch
 		}
 	}
@@ -712,8 +1020,8 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 			a.enqueueTrigger()
 		case <-pollCh:
 			a.enqueueTrigger()
-			if a.remote.Capabilities().SupportsChangeNotify && remoteChanges == nil {
-				if ch, err := a.remote.WatchChanges(runCtx); err == nil && ch != nil {
+			if r := a.getRemote(); r != nil && r.Capabilities().SupportsChangeNotify && remoteChanges == nil {
+				if ch, err := r.WatchChanges(runCtx); err == nil && ch != nil {
 					remoteChanges = ch
 					stopPoll()
 				}
@@ -726,7 +1034,7 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 }
 
 func (a *mappingActor) runLoop(runCtx context.Context) {
-	defer a.coord.wg.Done()
+	defer a.wg.Done()
 
 	for {
 		// Prioritize explicit commands over background triggers.
@@ -846,6 +1154,11 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 
 	a.coord.setMappingState(a.mappingID, StateScanning, "")
 
+	remote, err := a.ensureRemote(passCtx)
+	if err != nil {
+		return a.failPass(runCtx, m, triggerMode, err)
+	}
+
 	policy, err := a.coord.resolveConflictPolicy(passCtx, m)
 	if err != nil {
 		return a.failPass(runCtx, m, triggerMode, err)
@@ -896,7 +1209,7 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 	var rawRemote []backend.RemoteEntry
 	if err := withRetry(passCtx, a.coord.backoff, func() error {
 		var listErr error
-		rawRemote, listErr = a.remote.List(passCtx, remoteRoot)
+		rawRemote, listErr = remote.List(passCtx, remoteRoot)
 		if remoteRoot != "" && errors.Is(listErr, backend.ErrNotFound) {
 			rawRemote = nil
 			return nil
@@ -951,7 +1264,7 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 		}
 	}
 
-	sess := newExecutionSession(a.coord.execDeps(matcher), m, a.remote, baseEntries, a.unsyncWarnings)
+	sess := newExecutionSession(a.coord.execDeps(matcher), m, remote, baseEntries, a.unsyncWarnings)
 	needsRescan, err := sess.execute(passCtx, planRes.Actions)
 	if err != nil {
 		return a.failPass(runCtx, m, triggerMode, err)
@@ -1011,8 +1324,9 @@ func (a *mappingActor) failPass(runCtx context.Context, m state.Mapping, trigger
 		LastError:           err.Error(),
 		UpdatedAt:           now,
 	})
-	a.coord.persistRestingMappingStatus(runCtx, m, StateDegraded)
-	a.coord.setMappingState(a.mappingID, StateDegraded, err.Error())
+	st := classifyErrorState(err)
+	a.coord.persistRestingMappingStatus(runCtx, m, st)
+	a.coord.setMappingState(a.mappingID, st, err.Error())
 
 	ev := state.ActivityEvent{
 		MappingID: m.ID,
@@ -1052,7 +1366,11 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 	if err != nil {
 		return err
 	}
-	sess := newExecutionSession(a.coord.execDeps(matcher), m, a.remote, baseEntries, a.unsyncWarnings)
+	remote, err := a.ensureRemote(ctx)
+	if err != nil {
+		return err
+	}
+	sess := newExecutionSession(a.coord.execDeps(matcher), m, remote, baseEntries, a.unsyncWarnings)
 	defer func() {
 		if flushErr := a.coord.batchWriter.Flush(context.Background()); flushErr != nil {
 			retErr = errors.Join(retErr, flushErr)
@@ -1060,7 +1378,7 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 		a.coord.bus.ClearMappingTransfers(m.ID)
 	}()
 
-	if err := a.executeConflictResolution(ctx, sess, m, c, resolution); err != nil {
+	if err := a.executeConflictResolution(ctx, sess, remote, m, c, resolution); err != nil {
 		return err
 	}
 	if err := a.coord.batchWriter.Flush(ctx); err != nil {
@@ -1102,6 +1420,7 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 func (a *mappingActor) executeConflictResolution(
 	ctx context.Context,
 	sess *executionSession,
+	remote backend.RemoteStore,
 	m state.Mapping,
 	c state.Conflict,
 	resolution string,
@@ -1122,7 +1441,7 @@ func (a *mappingActor) executeConflictResolution(
 	var remEntry backend.RemoteEntry
 	hasRemote := false
 	if err := withRetry(ctx, a.coord.backoff, func() error {
-		st, stErr := a.remote.Stat(ctx, remRel)
+		st, stErr := remote.Stat(ctx, remRel)
 		if errors.Is(stErr, backend.ErrNotFound) {
 			hasRemote = false
 			return nil
@@ -1167,7 +1486,7 @@ func (a *mappingActor) executeConflictResolution(
 		remCand := joinRemoteRel(remoteRoot, candidate)
 		var notFound bool
 		err := withRetry(ctx, a.coord.backoff, func() error {
-			_, sErr := a.remote.Stat(ctx, remCand)
+			_, sErr := remote.Stat(ctx, remCand)
 			if errors.Is(sErr, backend.ErrNotFound) {
 				notFound = true
 				return nil
@@ -1182,13 +1501,13 @@ func (a *mappingActor) executeConflictResolution(
 			return true
 		}
 
-		if a.coord.caseInsensitiveFS && a.remote.Capabilities().CaseSensitive {
+		if a.coord.caseInsensitiveFS && remote.Capabilities().CaseSensitive {
 			if !remoteNormOnce {
 				remoteNormOnce = true
 				var listed []backend.RemoteEntry
 				listErr := withRetry(ctx, a.coord.backoff, func() error {
 					var lErr error
-					listed, lErr = a.remote.List(ctx, remoteListRoot)
+					listed, lErr = remote.List(ctx, remoteListRoot)
 					if remoteListRoot != "" && errors.Is(lErr, backend.ErrNotFound) {
 						listed = nil
 						return nil
@@ -1246,7 +1565,7 @@ func (a *mappingActor) executeConflictResolution(
 
 	case "keep_remote":
 		if c.Kind == planner.ConflictPathCaseCollision {
-			return a.resolveKeepRemoteCaseCollision(ctx, sess, remoteRoot, c, hasRemote, remEntry)
+			return a.resolveKeepRemoteCaseCollision(ctx, sess, remote, remoteRoot, c, hasRemote, remEntry)
 		}
 		if !hasRemote {
 			if hasLocal {
@@ -1372,13 +1691,14 @@ func (a *mappingActor) executeConflictResolution(
 func (a *mappingActor) resolveKeepRemoteCaseCollision(
 	ctx context.Context,
 	sess *executionSession,
+	remote backend.RemoteStore,
 	remoteRoot string,
 	c state.Conflict,
 	hasRemote bool,
 	remEntry backend.RemoteEntry,
 ) error {
 	if !hasRemote {
-		if err := a.clearCollidingRemoteCasings(ctx, sess, remoteRoot, c); err != nil {
+		if err := a.clearCollidingRemoteCasings(ctx, sess, remote, remoteRoot, c); err != nil {
 			return err
 		}
 		p, err := resolveExistingCaseInsensitivePath(sess.mapping.LocalRoot, c.RelPath)
@@ -1475,7 +1795,7 @@ func (a *mappingActor) resolveKeepRemoteCaseCollision(
 		tmpPath = ""
 	}
 
-	if err := a.clearCollidingRemoteCasings(ctx, sess, remoteRoot, c); err != nil {
+	if err := a.clearCollidingRemoteCasings(ctx, sess, remote, remoteRoot, c); err != nil {
 		restoreBackup()
 		return err
 	}
@@ -1577,11 +1897,11 @@ func (a *mappingActor) replaceLocalTypeForKeepRemote(
 	return nil
 }
 
-func (a *mappingActor) clearCollidingRemoteCasings(ctx context.Context, sess *executionSession, remoteRoot string, c state.Conflict) error {
+func (a *mappingActor) clearCollidingRemoteCasings(ctx context.Context, sess *executionSession, remote backend.RemoteStore, remoteRoot string, c state.Conflict) error {
 	var all []backend.RemoteEntry
 	if err := withRetry(ctx, a.coord.backoff, func() error {
 		var err error
-		all, err = a.remote.List(ctx, remoteRoot)
+		all, err = remote.List(ctx, remoteRoot)
 		if remoteRoot != "" && errors.Is(err, backend.ErrNotFound) {
 			all = nil
 			return nil
@@ -1616,6 +1936,28 @@ func (c *Coordinator) execDeps(matcher *ignore.Matcher) executorDeps {
 		caseInsensitiveFS: c.caseInsensitiveFS,
 		now:               c.now,
 	}
+}
+
+func classifyErrorState(err error) string {
+	if isNetworkOfflineError(err) {
+		return StateOffline
+	}
+	return StateDegraded
+}
+
+func isNetworkOfflineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Op == "dial" || opErr.Op == "lookup"
+	}
+	return false
 }
 
 func hasMutationActions(actions []planner.Action) bool {

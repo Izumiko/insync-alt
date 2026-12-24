@@ -323,12 +323,81 @@ func (s *Store) CreateAccount(ctx context.Context, a Account) (Account, error) {
 	return a, nil
 }
 
+const accountSelectColumns = `
+	id, provider, display_name, credential_key, status, created_at_ns, updated_at_ns`
+
+func scanAccount(sc rowScanner) (Account, error) {
+	var a Account
+	var createdNS, updatedNS int64
+	if err := sc.Scan(&a.ID, &a.Provider, &a.DisplayName, &a.CredentialKey, &a.Status, &createdNS, &updatedNS); err != nil {
+		return Account{}, err
+	}
+	a.CreatedAt = fromUnixNano(createdNS)
+	a.UpdatedAt = fromUnixNano(updatedNS)
+	return a, nil
+}
+
+// GetAccount returns an account by ID or ErrNotFound.
+func (s *Store) GetAccount(ctx context.Context, id string) (Account, error) {
+	row := s.reader.QueryRowContext(ctx, `SELECT`+accountSelectColumns+` FROM accounts WHERE id = ?;`, id)
+	a, err := scanAccount(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	return a, err
+}
+
+// UpdateAccount updates mutable account fields while preserving provider and created_at.
+func (s *Store) UpdateAccount(ctx context.Context, a Account) (Account, error) {
+	if strings.TrimSpace(a.ID) == "" {
+		return Account{}, fmt.Errorf("%w: account id cannot be empty", ErrInvalidArgument)
+	}
+	if strings.TrimSpace(a.CredentialKey) == "" {
+		return Account{}, fmt.Errorf("%w: credential_key cannot be empty", ErrInvalidArgument)
+	}
+	if a.Status == "" {
+		a.Status = "active"
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return Account{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var provider string
+	var createdNS int64
+	if err := tx.QueryRowContext(ctx, `SELECT provider, created_at_ns FROM accounts WHERE id = ?;`, a.ID).Scan(&provider, &createdNS); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Account{}, ErrNotFound
+		}
+		return Account{}, err
+	}
+	a.Provider = provider
+	a.CreatedAt = fromUnixNano(createdNS)
+	a.UpdatedAt = time.Now().UTC()
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE accounts SET
+			display_name = ?,
+			credential_key = ?,
+			status = ?,
+			updated_at_ns = ?
+		WHERE id = ?;`,
+		a.DisplayName, a.CredentialKey, a.Status, toUnixNano(a.UpdatedAt), a.ID,
+	)
+	if err != nil {
+		return Account{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Account{}, err
+	}
+	return a, nil
+}
+
 // ListAccounts returns all configured accounts ordered by creation time and ID.
 func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, provider, display_name, credential_key, status, created_at_ns, updated_at_ns
-		FROM accounts
-		ORDER BY created_at_ns ASC, id ASC;`)
+	rows, err := s.reader.QueryContext(ctx, `SELECT`+accountSelectColumns+` FROM accounts ORDER BY created_at_ns ASC, id ASC;`)
 	if err != nil {
 		return nil, err
 	}
@@ -336,13 +405,10 @@ func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
 
 	var out []Account
 	for rows.Next() {
-		var a Account
-		var createdNS, updatedNS int64
-		if err := rows.Scan(&a.ID, &a.Provider, &a.DisplayName, &a.CredentialKey, &a.Status, &createdNS, &updatedNS); err != nil {
+		a, err := scanAccount(rows)
+		if err != nil {
 			return nil, err
 		}
-		a.CreatedAt = fromUnixNano(createdNS)
-		a.UpdatedAt = fromUnixNano(updatedNS)
 		out = append(out, a)
 	}
 	return out, rows.Err()
