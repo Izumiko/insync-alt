@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -664,7 +665,15 @@ func TestSyncctlUsageAndSecretSafetyErrors(t *testing.T) {
 		{name: "unknown flag", args: []string{"status", "--nope"}},
 		{name: "invalid timeout", args: []string{"--timeout", "notaduration", "status"}},
 		{name: "missing endpoint value", args: []string{"--endpoint"}},
+		{name: "empty endpoint flag", args: []string{"--endpoint", "", "status"}},
+		{name: "empty endpoint equals", args: []string{"--endpoint=", "status"}},
+		{name: "whitespace endpoint flag", args: []string{"--endpoint", "   ", "status"}},
 		{name: "conflicting pass flags", args: []string{"account", "add-webdav", "--url", "https://example.com", "--pass", "p", "--pass-env", "TEST_ECHO_PASS"}},
+		{name: "conflicting pass with empty pass-env", args: []string{"account", "add-webdav", "--url", "https://example.com", "--pass", "p", "--pass-env", ""}},
+		{name: "empty pass-env", args: []string{"account", "add-webdav", "--url", "https://example.com", "--pass-env", ""}},
+		{name: "empty bearer-env", args: []string{"account", "add-webdav", "--url", "https://example.com", "--bearer-env", ""}},
+		{name: "empty client-secret-env", args: []string{"account", "start-oauth", "--provider", "drive", "--client-secret-env", ""}},
+		{name: "whitespace reauth pass-env", args: []string{"account", "reauth", "--id", "a1", "--pass-env", "  "}},
 		{name: "unset pass env", args: []string{"account", "add-webdav", "--url", "https://example.com", "--pass-env", "DEFINITELY_UNSET_ENV_XYZ"}},
 		{name: "negative watch count", args: []string{"watch", "--count", "-1"}},
 		{name: "mapping update no fields", args: []string{"mapping", "update", "--id", "m1"}},
@@ -737,4 +746,142 @@ func TestSyncctlUsageAndSecretSafetyErrors(t *testing.T) {
 	if strings.Contains(stdout.String()+stderr.String(), leakedSecret) {
 		t.Fatalf("secret was not scrubbed from stderr/stdout: stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
+
+	// Verify explicit empty flags emit descriptive stderr errors.
+	var eOut, eErr bytes.Buffer
+	if code := Run(context.Background(), []string{"--endpoint=", "status"}, &eOut, &eErr); code != 2 || !strings.Contains(eErr.String(), "--endpoint cannot be empty") {
+		t.Fatalf("empty endpoint = (%d, %q, %q)", code, eOut.String(), eErr.String())
+	}
+	eOut.Reset()
+	eErr.Reset()
+	if code := Run(context.Background(), []string{"account", "add-webdav", "--url", "https://example.com", "--pass-env", ""}, &eOut, &eErr); code != 2 || !strings.Contains(eErr.String(), "--pass-env cannot be empty") {
+		t.Fatalf("empty pass-env = (%d, %q, %q)", code, eOut.String(), eErr.String())
+	}
+
+	// Verify callback URL extraction and URL-encoded secret scrubbing on complete-oauth & add-webdav.
+	t.Run("scrub oauth callback and url-encoded secrets", func(t *testing.T) {
+		ep := filepath.Join(t.TempDir(), "oauth-echo.sock")
+		if os.PathSeparator == '\\' {
+			ep = `\\.\pipe\insync-alt-cli-oauth-echo-` + uuid.NewString()
+		}
+		l, err := ipc.Listen(ep)
+		if err != nil {
+			t.Fatalf("ipc.Listen: %v", err)
+		}
+		defer l.Close()
+
+		rawCode := "MY_RAW_CODE+/=987"
+		rawState := "MY_STATE&foo=bar"
+		specialPass := "p@ss word/+=secret&1"
+		callbackURL := "http://127.0.0.1:53682/?code=" + url.QueryEscape(rawCode) + "&state=" + url.QueryEscape(rawState)
+
+		go func() {
+			for i := 0; i < 2; i++ {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				codec := ipc.NewCodec(conn)
+				raw, err := codec.ReadRawFrame()
+				if err == nil {
+					var req ipc.Request
+					if json.Unmarshal(raw, &req) == nil {
+						msg := "echo raw=" + rawCode + " enc=" + url.QueryEscape(rawCode) + " state=" + rawState
+						if req.Method == ipc.MethodAccountAddWebDAV {
+							msg = "echo pass_enc=" + url.QueryEscape(specialPass)
+						}
+						_ = codec.WriteJSON(ipc.Response{
+							JSONRPC: ipc.JSONRPCVersion,
+							ID:      req.ID,
+							Error:   &ipc.RPCError{Code: ipc.CodeInternalError, Message: msg},
+						})
+					}
+				}
+				_ = conn.Close()
+			}
+		}()
+
+		var outBuf, errBuf bytes.Buffer
+		code := Run(context.Background(), []string{
+			"account", "complete-oauth",
+			"--session", "sess-1",
+			"--code", callbackURL,
+			"--endpoint", ep,
+		}, &outBuf, &errBuf)
+		if code != 1 {
+			t.Fatalf("complete-oauth exit = %d, want 1", code)
+		}
+		errStr := errBuf.String()
+		if !strings.Contains(errStr, "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] in stderr, got %q", errStr)
+		}
+		for _, forbidden := range []string{rawCode, url.QueryEscape(rawCode), rawState, url.QueryEscape(rawState), callbackURL} {
+			if strings.Contains(outBuf.String()+errStr, forbidden) {
+				t.Fatalf("OAuth secret %q leaked: stdout=%q stderr=%q", forbidden, outBuf.String(), errStr)
+			}
+		}
+
+		t.Setenv("TEST_SPECIAL_PASS", specialPass)
+		outBuf.Reset()
+		errBuf.Reset()
+		code = Run(context.Background(), []string{
+			"account", "add-webdav",
+			"--url", "https://example.com/dav",
+			"--pass-env", "TEST_SPECIAL_PASS",
+			"--endpoint", ep,
+		}, &outBuf, &errBuf)
+		if code != 1 {
+			t.Fatalf("add-webdav exit = %d, want 1", code)
+		}
+		if !strings.Contains(errBuf.String(), "[REDACTED]") ||
+			strings.Contains(outBuf.String()+errBuf.String(), url.QueryEscape(specialPass)) ||
+			strings.Contains(outBuf.String()+errBuf.String(), specialPass) {
+			t.Fatalf("URL-encoded password leaked or not redacted: stdout=%q stderr=%q", outBuf.String(), errBuf.String())
+		}
+	})
+
+	// Verify watch --count 0 exits 1 with stderr error when server disconnects unexpectedly.
+	t.Run("watch unexpected disconnect exits 1", func(t *testing.T) {
+		ep := filepath.Join(t.TempDir(), "watch-drop.sock")
+		if os.PathSeparator == '\\' {
+			ep = `\\.\pipe\insync-alt-cli-watch-drop-` + uuid.NewString()
+		}
+		l, err := ipc.Listen(ep)
+		if err != nil {
+			t.Fatalf("ipc.Listen: %v", err)
+		}
+		defer l.Close()
+
+		go func() {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			codec := ipc.NewCodec(conn)
+			raw, err := codec.ReadRawFrame()
+			if err == nil {
+				var req ipc.Request
+				if json.Unmarshal(raw, &req) == nil {
+					resBytes, _ := json.Marshal(ipc.SubscribeResult{Subscribed: true, Events: []string{ipc.EventStateChanged}})
+					_ = codec.WriteJSON(ipc.Response{
+						JSONRPC: ipc.JSONRPCVersion,
+						ID:      req.ID,
+						Result:  resBytes,
+					})
+				}
+			}
+			_ = conn.Close()
+		}()
+
+		var outBuf, errBuf bytes.Buffer
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		code := Run(ctx, []string{"watch", "--count", "0", "--endpoint", ep}, &outBuf, &errBuf)
+		if code != 1 {
+			t.Fatalf("watch disconnect exit = %d, want 1 (stdout=%q stderr=%q)", code, outBuf.String(), errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "closed unexpectedly") {
+			t.Fatalf("watch disconnect stderr missing message: %q", errBuf.String())
+		}
+	})
 }

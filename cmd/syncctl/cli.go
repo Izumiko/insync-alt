@@ -7,7 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -122,9 +124,16 @@ func parseGlobalFlags(args []string) (globalOptions, []string, error) {
 				return opts, nil, errors.New("--endpoint requires a value")
 			}
 			i++
+			if strings.TrimSpace(args[i]) == "" {
+				return opts, nil, errors.New("--endpoint cannot be empty")
+			}
 			opts.endpoint = args[i]
 		case strings.HasPrefix(arg, "--endpoint=") || strings.HasPrefix(arg, "-endpoint="):
-			_, opts.endpoint, _ = strings.Cut(arg, "=")
+			_, rawVal, _ := strings.Cut(arg, "=")
+			if strings.TrimSpace(rawVal) == "" {
+				return opts, nil, errors.New("--endpoint cannot be empty")
+			}
+			opts.endpoint = rawVal
 
 		case arg == "--timeout" || arg == "-timeout":
 			if i+1 >= len(args) {
@@ -185,12 +194,56 @@ func callRPC(ctx context.Context, opts globalOptions, method string, params any,
 }
 
 func scrubSecrets(msg string, secrets ...string) string {
-	for _, s := range secrets {
-		if s != "" {
-			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+	seen := make(map[string]struct{}, len(secrets)*2)
+	var expanded []string
+	add := func(v string) {
+		if v == "" {
+			return
 		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		expanded = append(expanded, v)
+	}
+	for _, s := range secrets {
+		if s == "" {
+			continue
+		}
+		add(s)
+		add(url.QueryEscape(s))
+	}
+	sort.Slice(expanded, func(i, j int) bool {
+		return len(expanded[i]) > len(expanded[j])
+	})
+	for _, s := range expanded {
+		msg = strings.ReplaceAll(msg, s, "[REDACTED]")
 	}
 	return msg
+}
+
+func extractOAuthSecrets(codeOrCallbackURL string) []string {
+	raw := strings.TrimSpace(codeOrCallbackURL)
+	if raw == "" {
+		return nil
+	}
+	out := []string{codeOrCallbackURL}
+	addQuery := func(q url.Values) {
+		if code := q.Get("code"); code != "" {
+			out = append(out, code)
+		}
+		if st := q.Get("state"); st != "" {
+			out = append(out, st)
+		}
+	}
+	if parsed, err := url.Parse(raw); err == nil && parsed.RawQuery != "" {
+		addQuery(parsed.Query())
+	} else if !strings.Contains(raw, "://") && (strings.Contains(raw, "code=") || strings.Contains(raw, "state=")) {
+		if q, err := url.ParseQuery(strings.TrimPrefix(raw, "?")); err == nil {
+			addQuery(q)
+		}
+	}
+	return out
 }
 
 func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
@@ -238,12 +291,15 @@ func resolveSingleID(args []string, flagVal, flagName, label string) (string, er
 	return "", fmt.Errorf("%s is required", flagName)
 }
 
-func resolveSecret(directVal string, directSet bool, envName, directFlag, envFlag string) (string, error) {
-	envName = strings.TrimSpace(envName)
-	if directSet && envName != "" {
+func resolveSecret(directVal string, directSet bool, envName string, envSet bool, directFlag, envFlag string) (string, error) {
+	if directSet && envSet {
 		return "", fmt.Errorf("cannot specify both %s and %s", directFlag, envFlag)
 	}
-	if envName != "" {
+	if envSet {
+		envName = strings.TrimSpace(envName)
+		if envName == "" {
+			return "", fmt.Errorf("%s cannot be empty", envFlag)
+		}
 		v, ok := os.LookupEnv(envName)
 		if !ok {
 			return "", fmt.Errorf("environment variable %s is not set", envName)
@@ -414,7 +470,11 @@ func runWatch(ctx context.Context, opts globalOptions, args []string, stdout, st
 		case notif, ok := <-client.Events():
 			if !ok {
 				if count > 0 && seen < count {
-					fmt.Fprintln(stderr, "syncctl watch: event stream closed")
+					fmt.Fprintln(stderr, "syncctl watch: event stream closed before receiving requested count")
+					return exitError
+				}
+				if streamCtx.Err() == nil {
+					fmt.Fprintln(stderr, "syncctl watch: event stream closed unexpectedly")
 					return exitError
 				}
 				return exitOK
@@ -534,7 +594,7 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 			return exitUsage
 		}
 		visited := visitedFlags(fs)
-		secret, err := resolveSecret(params.ClientSecret, visited["client-secret"], secretEnv, "--client-secret", "--client-secret-env")
+		secret, err := resolveSecret(params.ClientSecret, visited["client-secret"], secretEnv, visited["client-secret-env"], "--client-secret", "--client-secret-env")
 		if err != nil {
 			fmt.Fprintf(stderr, "syncctl account start-oauth: %v\n", err)
 			return exitUsage
@@ -566,7 +626,7 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 			return exitUsage
 		}
 		var res ipc.CompleteOAuthResult
-		if code := callRPC(ctx, opts, ipc.MethodAccountCompleteOAuth, params, &res, stderr, params.CodeOrCallbackURL); code != exitOK {
+		if code := callRPC(ctx, opts, ipc.MethodAccountCompleteOAuth, params, &res, stderr, extractOAuthSecrets(params.CodeOrCallbackURL)...); code != exitOK {
 			return code
 		}
 		if opts.jsonOutput {
@@ -599,12 +659,12 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 			return exitUsage
 		}
 		visited := visitedFlags(fs)
-		pass, err := resolveSecret(params.Password, visited["pass"], passEnv, "--pass", "--pass-env")
+		pass, err := resolveSecret(params.Password, visited["pass"], passEnv, visited["pass-env"], "--pass", "--pass-env")
 		if err != nil {
 			fmt.Fprintf(stderr, "syncctl account add-webdav: %v\n", err)
 			return exitUsage
 		}
-		bearer, err := resolveSecret(params.BearerToken, visited["bearer"], bearerEnv, "--bearer", "--bearer-env")
+		bearer, err := resolveSecret(params.BearerToken, visited["bearer"], bearerEnv, visited["bearer-env"], "--bearer", "--bearer-env")
 		if err != nil {
 			fmt.Fprintf(stderr, "syncctl account add-webdav: %v\n", err)
 			return exitUsage
@@ -653,17 +713,17 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 		}
 		params.AccountID = id
 		visited := visitedFlags(fs)
-		secret, err := resolveSecret(params.ClientSecret, visited["client-secret"], secretEnv, "--client-secret", "--client-secret-env")
+		secret, err := resolveSecret(params.ClientSecret, visited["client-secret"], secretEnv, visited["client-secret-env"], "--client-secret", "--client-secret-env")
 		if err != nil {
 			fmt.Fprintf(stderr, "syncctl account reauth: %v\n", err)
 			return exitUsage
 		}
-		pass, err := resolveSecret(params.Password, visited["pass"], passEnv, "--pass", "--pass-env")
+		pass, err := resolveSecret(params.Password, visited["pass"], passEnv, visited["pass-env"], "--pass", "--pass-env")
 		if err != nil {
 			fmt.Fprintf(stderr, "syncctl account reauth: %v\n", err)
 			return exitUsage
 		}
-		bearer, err := resolveSecret(params.BearerToken, visited["bearer"], bearerEnv, "--bearer", "--bearer-env")
+		bearer, err := resolveSecret(params.BearerToken, visited["bearer"], bearerEnv, visited["bearer-env"], "--bearer", "--bearer-env")
 		if err != nil {
 			fmt.Fprintf(stderr, "syncctl account reauth: %v\n", err)
 			return exitUsage
