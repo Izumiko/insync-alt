@@ -1619,3 +1619,180 @@ func TestPlan_FixRound2Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestPlan_FixRound3Regressions(t *testing.T) {
+	t0 := baseTime()
+	t1 := t0.Add(10 * time.Second)
+
+	t.Run("descending blocked local dir move chain dirZ -> dirB -> dirC emits zero MoveRemote", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("dirB", "db", "rdb", t0),
+				makeBaseDir("dirZ", "dz", "rdz", t0),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dirB", "dz", t0),
+				makeLocalDir("dirC", "db", t0),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dirB", "rdb", t0, "edb"),
+				makeRemoteDir("dirC", "rdc-unrelated", t1, "edc"),
+				makeRemoteDir("dirZ", "rdz", t0, "edz"),
+			},
+		})
+
+		assertNoActionKind(t, res.Actions, planner.MoveRemote)
+	})
+
+	t.Run("descending blocked remote dir move chain dirZ -> dirB -> dirC emits zero MoveLocal", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("dirB", "db", "rdb", t0),
+				makeBaseDir("dirZ", "dz", "rdz", t0),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dirB", "db", t0),
+				makeLocalDir("dirC", "dc-unrelated", t1),
+				makeLocalDir("dirZ", "dz", t0),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dirB", "rdz", t0, "edz-m"),
+				makeRemoteDir("dirC", "rdb", t0, "edb-m"),
+			},
+		})
+
+		assertNoActionKind(t, res.Actions, planner.MoveLocal)
+	})
+
+	t.Run("multi-hop dirM -> dirZ -> dirB -> dirC with occupied dirC or pending dirB emits zero MoveRemote", func(t *testing.T) {
+		resOccupied := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("dirB", "db", "rdb", t0),
+				makeBaseDir("dirM", "dm", "rdm", t0),
+				makeBaseDir("dirZ", "dz", "rdz", t0),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dirB", "dz", t0),
+				makeLocalDir("dirC", "db", t0),
+				makeLocalDir("dirZ", "dm", t0),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dirB", "rdb", t0, "edb"),
+				makeRemoteDir("dirC", "rdc-unrelated", t1, "edc"),
+				makeRemoteDir("dirM", "rdm", t0, "edm"),
+				makeRemoteDir("dirZ", "rdz", t0, "edz"),
+			},
+		})
+		assertNoActionKind(t, resOccupied.Actions, planner.MoveRemote)
+
+		resPending := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("dirB", "db", "rdb", t0),
+				makeBaseDir("dirM", "dm", "rdm", t0),
+				makeBaseDir("dirZ", "dz", "rdz", t0),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("dirB", "dz", t0),
+				makeLocalDir("dirC", "db", t0),
+				makeLocalDir("dirZ", "dm", t0),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("dirB", "rdb", t0, "edb"),
+				makeRemoteDir("dirM", "rdm", t0, "edm"),
+				makeRemoteDir("dirZ", "rdz", t0, "edz"),
+			},
+			PendingConflicts: []state.Conflict{
+				{
+					ID:        "c-dirb",
+					MappingID: "map-1",
+					RelPath:   "dirB",
+					NormKey:   "dirb",
+					Kind:      planner.ConflictLocalEditRemoteEdit,
+					Status:    state.ConflictPending,
+				},
+			},
+		})
+		assertNoActionKind(t, resPending.Actions, planner.MoveRemote)
+	})
+
+	t.Run("pending conflict on locally-deleted a.txt prevents moves from treating a.txt as freed by DeleteRemote", func(t *testing.T) {
+		resDirect := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("a.txt", "fa", "ra", 10, t0, "ha", "ea"),
+				makeBaseFile("b.txt", "fb", "rb", 12, t0, "hb", "eb"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("a.txt", "fb", 12, t0, ""),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("a.txt", "ra", 10, t0, "ha", "ea"),
+				makeRemoteFile("b.txt", "rb", 12, t0, "hb", "eb"),
+			},
+			PendingConflicts: []state.Conflict{
+				{
+					ID:        "c-a",
+					MappingID: "map-1",
+					RelPath:   "a.txt",
+					NormKey:   "a.txt",
+					Kind:      planner.ConflictLocalDeleteRemoteEdit,
+					Status:    state.ConflictPending,
+				},
+			},
+		})
+		assertNoActionKind(t, resDirect.Actions, planner.MoveRemote, planner.DeleteRemote)
+
+		// Also verify Step 3b nested move out of a moved dir cannot move onto pending locally-deleted a.txt.
+		resNested := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeTwoWay},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("a.txt", "fa", "ra", 10, t0, "ha", "ea"),
+				makeBaseDir("docs", "dd", "rdd", t0),
+				makeBaseFile("docs/b.txt", "fb", "rb", 12, t0, "hb", "eb"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("a.txt", "fb", 12, t0, ""),
+				makeLocalDir("archive", "dd", t0),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("a.txt", "ra", 10, t0, "ha", "ea"),
+				makeRemoteDir("docs", "rdd", t0, "edd"),
+				makeRemoteFile("docs/b.txt", "rb", 12, t0, "hb", "eb"),
+			},
+			PendingConflicts: []state.Conflict{
+				{
+					ID:        "c-a",
+					MappingID: "map-1",
+					RelPath:   "a.txt",
+					NormKey:   "a.txt",
+					Kind:      planner.ConflictLocalDeleteRemoteEdit,
+					Status:    state.ConflictPending,
+				},
+			},
+		})
+		for _, a := range resNested.Actions {
+			if a.Kind == planner.MoveRemote && a.TargetRelPath == "a.txt" {
+				t.Fatalf("must not emit MoveRemote targeting pending a.txt, got %+v", resNested.Actions)
+			}
+			if a.Kind == planner.DeleteRemote && a.RelPath == "a.txt" {
+				t.Fatalf("must not emit DeleteRemote on pending a.txt, got %+v", resNested.Actions)
+			}
+		}
+	})
+}

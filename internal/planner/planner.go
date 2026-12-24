@@ -733,6 +733,10 @@ func reconcileTrees(
 	consumedBase := make(map[string]bool)
 	consumedLocal := make(map[string]bool)
 	consumedRemote := make(map[string]bool)
+	// freedRemote / freedLocal record paths that are genuinely vacated by a planned move, delete,
+	// or non-colliding rename—never paths skipped on pending conflicts or held in RecordConflict.
+	freedRemote := make(map[string]bool)
+	freedLocal := make(map[string]bool)
 
 	var actions []Action
 	survivingLocal := make(map[string]bool)
@@ -894,13 +898,13 @@ func reconcileTrees(
 					if rDest, ok := remoteByKey[pathKey(c.toRel, caseInsensitiveFS)]; ok {
 						destRel = rDest.RelPath
 						destOccupied = true
-						destConsumed = consumedRemote[rDest.RelPath]
+						destConsumed = freedRemote[rDest.RelPath]
 					}
 				} else {
 					if lDest, ok := localByKey[pathKey(c.toRel, caseInsensitiveFS)]; ok {
 						destRel = lDest.RelPath
 						destOccupied = true
-						destConsumed = consumedLocal[lDest.RelPath]
+						destConsumed = freedLocal[lDest.RelPath]
 					}
 				}
 				if !destOccupied || destRel == c.fromRel || destConsumed {
@@ -936,6 +940,7 @@ func reconcileTrees(
 				consumedBase[c.base.RelPath] = true
 				consumedLocal[c.toRel] = true
 				consumedRemote[c.fromRel] = true
+				freedRemote[c.fromRel] = true
 				survivingLocal[c.toRel] = true
 				survivingRemote[c.toRel] = true
 				continue
@@ -946,6 +951,7 @@ func reconcileTrees(
 			consumedBase[c.base.RelPath] = true
 			consumedLocal[c.toRel] = true
 			consumedRemote[c.fromRel] = true
+			freedRemote[c.fromRel] = true
 			survivingLocal[c.toRel] = true
 			survivingRemote[c.toRel] = true
 
@@ -966,6 +972,7 @@ func reconcileTrees(
 				consumedBase[c.base.RelPath] = true
 				consumedLocal[c.fromRel] = true
 				consumedRemote[c.toRel] = true
+				freedLocal[c.fromRel] = true
 				survivingLocal[c.toRel] = true
 				survivingRemote[c.toRel] = true
 				continue
@@ -976,6 +983,7 @@ func reconcileTrees(
 			consumedBase[c.base.RelPath] = true
 			consumedLocal[c.fromRel] = true
 			consumedRemote[c.toRel] = true
+			freedLocal[c.fromRel] = true
 			survivingLocal[c.toRel] = true
 			survivingRemote[c.toRel] = true
 
@@ -1058,6 +1066,7 @@ func reconcileTrees(
 				consumedBase[b.RelPath] = true
 				consumedLocal[lAtNew.RelPath] = true
 				consumedRemote[rAtOld.RelPath] = true
+				freedRemote[rAtOld.RelPath] = true
 				survivingLocal[lAtNew.RelPath] = true
 				survivingRemote[lAtNew.RelPath] = true
 
@@ -1074,12 +1083,17 @@ func reconcileTrees(
 
 			// Local moved this child elsewhere (e.g. nested dir a/b -> x/y or out of moved parent).
 			if lMoved, ok := isLocalMovedFromBase(b); ok && !consumedLocal[lMoved.RelPath] {
+				if pending.hasPending(b.RelPath, caseInsensitiveFS) || pending.hasPending(lMoved.RelPath, caseInsensitiveFS) {
+					continue
+				}
 				rDest, destOccupied := remoteByKey[pathKey(lMoved.RelPath, caseInsensitiveFS)]
-				destFree := !destOccupied || consumedRemote[rDest.RelPath] || isRemoteDestFreed(rDest, mode, backupDeleteRemote, baseByKey, localByKey, remoteByKey, consumedRemote, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase)
+				destFree := !destOccupied || freedRemote[rDest.RelPath] || isRemoteDestFreed(rDest, mode, backupDeleteRemote, baseByKey, localByKey, remoteByKey, freedRemote, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase)
 				if destFree {
 					consumedBase[b.RelPath] = true
 					consumedLocal[lMoved.RelPath] = true
 					consumedRemote[rAtOld.RelPath] = true
+					freedRemote[rAtOld.RelPath] = true
+					freedRemote[mappedRemoteTarget] = true
 					survivingLocal[lMoved.RelPath] = true
 					survivingRemote[lMoved.RelPath] = true
 
@@ -1144,6 +1158,7 @@ func reconcileTrees(
 				consumedBase[b.RelPath] = true
 				consumedLocal[lAtOld.RelPath] = true
 				consumedRemote[rAtNew.RelPath] = true
+				freedLocal[lAtOld.RelPath] = true
 				survivingLocal[rAtNew.RelPath] = true
 				survivingRemote[rAtNew.RelPath] = true
 
@@ -1159,12 +1174,17 @@ func reconcileTrees(
 			}
 
 			if rMoved, ok := isRemoteMovedFromBase(b); ok && !consumedRemote[rMoved.RelPath] {
+				if pending.hasPending(b.RelPath, caseInsensitiveFS) || pending.hasPending(rMoved.RelPath, caseInsensitiveFS) {
+					continue
+				}
 				lDest, destOccupied := localByKey[pathKey(rMoved.RelPath, caseInsensitiveFS)]
-				destFree := !destOccupied || consumedLocal[lDest.RelPath] || isLocalDestFreed(lDest, baseByKey, localByKey, remoteByKey, consumedLocal, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase)
+				destFree := !destOccupied || freedLocal[lDest.RelPath] || isLocalDestFreed(lDest, baseByKey, localByKey, remoteByKey, freedLocal, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase)
 				if destFree {
 					consumedBase[b.RelPath] = true
 					consumedLocal[lAtOld.RelPath] = true
 					consumedRemote[rMoved.RelPath] = true
+					freedLocal[lAtOld.RelPath] = true
+					freedLocal[mappedLocalTarget] = true
 					survivingLocal[rMoved.RelPath] = true
 					survivingRemote[rMoved.RelPath] = true
 
@@ -1256,8 +1276,8 @@ func reconcileTrees(
 
 			// Check whether destination path is already occupied on Remote by an entry that is NOT freed.
 			rAtDest, destOccupied := remoteByKey[pathKey(lMoved.RelPath, caseInsensitiveFS)]
-			if destOccupied && !consumedRemote[rAtDest.RelPath] && rAtDest.RelPath != b.RelPath {
-				if !isRemoteDestFreed(rAtDest, mode, backupDeleteRemote, baseByKey, localByKey, remoteByKey, consumedRemote, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase) {
+			if destOccupied && !freedRemote[rAtDest.RelPath] && rAtDest.RelPath != b.RelPath {
+				if !isRemoteDestFreed(rAtDest, mode, backupDeleteRemote, baseByKey, localByKey, remoteByKey, freedRemote, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase) {
 					// Destination conflict: handle cleanly without overwriting Remote's unrelated file.
 					consumedBase[b.RelPath] = true
 					consumedLocal[lMoved.RelPath] = true
@@ -1276,6 +1296,7 @@ func reconcileTrees(
 						))
 					} else if sameFileContent(lMoved, rAtDest) && (!hasROld || !hasRemoteChanged(b, rAtOld, false)) {
 						if hasROld {
+							freedRemote[rAtOld.RelPath] = true
 							actions = append(actions, Action{
 								Kind:    DeleteRemote,
 								RelPath: rAtOld.RelPath,
@@ -1330,6 +1351,7 @@ func reconcileTrees(
 			survivingRemote[lMoved.RelPath] = true
 
 			if b.Kind == state.EntryKindDir {
+				freedRemote[rAtOld.RelPath] = true
 				plannedMoves = append(plannedMoves, pendingMoveEntry{
 					kind:    MoveRemote,
 					fromRel: rAtOld.RelPath,
@@ -1352,6 +1374,9 @@ func reconcileTrees(
 				)
 				// In backup auto_rename, upload to new local path after renaming remote old path.
 				for i := range acts {
+					if acts[i].Kind == AutoRenameRemoteConflict {
+						freedRemote[rAtOld.RelPath] = true
+					}
 					if acts[i].Kind == Upload {
 						acts[i].RelPath = lMoved.RelPath
 					}
@@ -1360,6 +1385,7 @@ func reconcileTrees(
 				continue
 			}
 
+			freedRemote[rAtOld.RelPath] = true
 			plannedMoves = append(plannedMoves, pendingMoveEntry{
 				kind:    MoveRemote,
 				fromRel: rAtOld.RelPath,
@@ -1394,8 +1420,8 @@ func reconcileTrees(
 			}
 
 			lAtDest, destOccupied := localByKey[pathKey(rMoved.RelPath, caseInsensitiveFS)]
-			if destOccupied && !consumedLocal[lAtDest.RelPath] && lAtDest.RelPath != b.RelPath {
-				if !isLocalDestFreed(lAtDest, baseByKey, localByKey, remoteByKey, consumedLocal, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase) {
+			if destOccupied && !freedLocal[lAtDest.RelPath] && lAtDest.RelPath != b.RelPath {
+				if !isLocalDestFreed(lAtDest, baseByKey, localByKey, remoteByKey, freedLocal, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase) {
 					consumedBase[b.RelPath] = true
 					consumedRemote[rMoved.RelPath] = true
 					if hasLOld {
@@ -1407,6 +1433,7 @@ func reconcileTrees(
 
 					if sameFileContent(lAtDest, rMoved) && (!hasLOld || !hasLocalChanged(b, lAtOld)) {
 						if hasLOld {
+							freedLocal[lAtOld.RelPath] = true
 							actions = append(actions, Action{
 								Kind:    DeleteLocal,
 								RelPath: lAtOld.RelPath,
@@ -1442,6 +1469,7 @@ func reconcileTrees(
 				// Local deleted old path while remote moved it.
 				rc := hasRemoteChanged(b, rMoved, true)
 				if !rc {
+					freedRemote[rMoved.RelPath] = true
 					actions = append(actions, Action{
 						Kind:    DeleteRemote,
 						RelPath: rMoved.RelPath,
@@ -1461,6 +1489,7 @@ func reconcileTrees(
 			}
 
 			consumedLocal[lAtOld.RelPath] = true
+			freedLocal[lAtOld.RelPath] = true
 			survivingLocal[rMoved.RelPath] = true
 
 			if b.Kind == state.EntryKindDir {
@@ -1539,6 +1568,7 @@ func reconcileTrees(
 		}
 		if mode == state.ModeBackup {
 			survivingRemote[lMoved.RelPath] = true
+			freedRemote[rMoved.RelPath] = true
 			plannedMoves = append(plannedMoves, pendingMoveEntry{
 				kind:    MoveRemote,
 				fromRel: rMoved.RelPath,
@@ -1754,7 +1784,7 @@ func isRemoteDestFreed(
 	baseByKey map[string]state.Entry,
 	localByKey map[string]watcher.LocalEntry,
 	remoteByKey map[string]backend.RemoteEntry,
-	consumedRemote map[string]bool,
+	freedRemote map[string]bool,
 	pending *pendingConflictIndex,
 	caseInsensitive bool,
 	isLocalMoved func(state.Entry) (watcher.LocalEntry, bool),
@@ -1763,7 +1793,7 @@ func isRemoteDestFreed(
 	cur := rAtDest
 	visited := make(map[string]bool)
 	for {
-		if consumedRemote[cur.RelPath] {
+		if freedRemote[cur.RelPath] {
 			return true
 		}
 		bBase, inBase := baseByKey[pathKey(cur.RelPath, caseInsensitive)]
@@ -1782,14 +1812,17 @@ func isRemoteDestFreed(
 			}
 			visited[bBase.RelPath] = true
 			rNext, nextOccupied := remoteByKey[pathKey(lNext.RelPath, caseInsensitive)]
-			if !nextOccupied || rNext.RelPath == cur.RelPath || consumedRemote[rNext.RelPath] {
+			if !nextOccupied || rNext.RelPath == cur.RelPath || freedRemote[rNext.RelPath] {
 				return true
 			}
 			cur = rNext
 			continue
 		}
-		// If bBase was deleted/overwritten locally, DeleteRemote frees it only if BackupDeleteRemote allows
-		// and the remote copy was not independently edited.
+		// If bBase was deleted/overwritten locally, DeleteRemote frees it only if no pending conflict
+		// blocks deletion, BackupDeleteRemote allows it, and the remote copy was not independently edited.
+		if pending.hasPending(cur.RelPath, caseInsensitive) {
+			return false
+		}
 		if mode == state.ModeBackup && !backupDeleteRemote {
 			return false
 		}
@@ -1808,7 +1841,7 @@ func isLocalDestFreed(
 	baseByKey map[string]state.Entry,
 	localByKey map[string]watcher.LocalEntry,
 	remoteByKey map[string]backend.RemoteEntry,
-	consumedLocal map[string]bool,
+	freedLocal map[string]bool,
 	pending *pendingConflictIndex,
 	caseInsensitive bool,
 	isLocalMoved func(state.Entry) (watcher.LocalEntry, bool),
@@ -1817,7 +1850,7 @@ func isLocalDestFreed(
 	cur := lAtDest
 	visited := make(map[string]bool)
 	for {
-		if consumedLocal[cur.RelPath] {
+		if freedLocal[cur.RelPath] {
 			return true
 		}
 		bBase, inBase := baseByKey[pathKey(cur.RelPath, caseInsensitive)]
@@ -1836,11 +1869,14 @@ func isLocalDestFreed(
 			}
 			visited[bBase.RelPath] = true
 			lNext, nextOccupied := localByKey[pathKey(rNext.RelPath, caseInsensitive)]
-			if !nextOccupied || lNext.RelPath == cur.RelPath || consumedLocal[lNext.RelPath] {
+			if !nextOccupied || lNext.RelPath == cur.RelPath || freedLocal[lNext.RelPath] {
 				return true
 			}
 			cur = lNext
 			continue
+		}
+		if pending.hasPending(cur.RelPath, caseInsensitive) {
+			return false
 		}
 		if rAtDest, hasR := remoteByKey[pathKey(cur.RelPath, caseInsensitive)]; hasR && bBase.RemoteID != "" && rAtDest.RemoteID == bBase.RemoteID {
 			return false
