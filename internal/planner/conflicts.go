@@ -157,6 +157,28 @@ func (a *conflictNameAllocator) nextCloudConflictName(relPath string) string {
 	return target
 }
 
+func (a *conflictNameAllocator) nextSwapTempPath() string {
+	for i := 1; ; i++ {
+		cand := fmt.Sprintf(".insync-alt.tmp.swap-%d", i)
+		if !a.exists(cand) {
+			a.reserve(cand)
+			return cand
+		}
+	}
+}
+
+func isStagingTempRelPath(relPath string) bool {
+	if relPath == "" {
+		return false
+	}
+	for _, seg := range strings.Split(relPath, "/") {
+		if pathutil.IsStagingTempName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveRemoteCaseCollisions detects remote entries sharing a NormKey on a case-insensitive
 // local filesystem, electing one canonical entry and handling secondary colliding entries.
 func resolveRemoteCaseCollisions(

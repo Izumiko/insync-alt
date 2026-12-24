@@ -637,6 +637,18 @@ func needsBaseMetadataRefresh(base state.Entry, local watcher.LocalEntry, remote
 	return false
 }
 
+type pendingMoveEntry struct {
+	kind    ActionKind
+	fromRel string
+	toRel   string
+	isDir   bool
+	base    state.Entry
+	local   watcher.LocalEntry
+	remote  backend.RemoteEntry
+	lc      bool
+	rc      bool
+}
+
 func reconcileTrees(
 	mode string,
 	policy string,
@@ -690,6 +702,31 @@ func reconcileTrees(
 	for id, cnt := range remoteIDCounts {
 		if cnt != 1 {
 			delete(remoteByID, id)
+		}
+	}
+
+	baseLocalIDCounts := make(map[string]int, len(base))
+	baseByLocalID := make(map[string]state.Entry, len(base))
+	baseRemoteIDCounts := make(map[string]int, len(base))
+	baseByRemoteID := make(map[string]state.Entry, len(base))
+	for _, b := range base {
+		if b.LocalFileID != "" {
+			baseLocalIDCounts[b.LocalFileID]++
+			baseByLocalID[b.LocalFileID] = b
+		}
+		if b.RemoteID != "" {
+			baseRemoteIDCounts[b.RemoteID]++
+			baseByRemoteID[b.RemoteID] = b
+		}
+	}
+	for id, cnt := range baseLocalIDCounts {
+		if cnt != 1 {
+			delete(baseByLocalID, id)
+		}
+	}
+	for id, cnt := range baseRemoteIDCounts {
+		if cnt != 1 {
+			delete(baseByRemoteID, id)
 		}
 	}
 
@@ -772,7 +809,54 @@ func reconcileTrees(
 		return bestTarget, bestLen >= 0
 	}
 
-	// Step 3a: Correlate directory moves first.
+	isRemoteDirMoveCandidateFreed := func(rDest backend.RemoteEntry, movingFromRel string) bool {
+		bDest, inBase := baseByKey[pathKey(rDest.RelPath, caseInsensitiveFS)]
+		if !inBase || bDest.Kind != state.EntryKindDir || bDest.RelPath == movingFromRel {
+			return false
+		}
+		if rDest.RemoteID != "" && bDest.RemoteID != "" && rDest.RemoteID != bDest.RemoteID {
+			return false
+		}
+		if pending.hasPending(bDest.RelPath, caseInsensitiveFS) {
+			return false
+		}
+		lDestMoved, lm := isLocalMovedFromBase(bDest)
+		if !lm {
+			return false
+		}
+		if pending.hasPending(lDestMoved.RelPath, caseInsensitiveFS) {
+			return false
+		}
+		_, rm := isRemoteMovedFromBase(bDest)
+		return !rm
+	}
+
+	isLocalDirMoveCandidateFreed := func(lDest watcher.LocalEntry, movingFromRel string) bool {
+		bDest, inBase := baseByKey[pathKey(lDest.RelPath, caseInsensitiveFS)]
+		if !inBase || bDest.Kind != state.EntryKindDir || bDest.RelPath == movingFromRel {
+			return false
+		}
+		if lDest.LocalFileID != "" && bDest.LocalFileID != "" && lDest.LocalFileID != bDest.LocalFileID {
+			return false
+		}
+		if pending.hasPending(bDest.RelPath, caseInsensitiveFS) {
+			return false
+		}
+		rDestMoved, rm := isRemoteMovedFromBase(bDest)
+		if !rm {
+			return false
+		}
+		if pending.hasPending(rDestMoved.RelPath, caseInsensitiveFS) {
+			return false
+		}
+		_, lm := isLocalMovedFromBase(bDest)
+		return !lm
+	}
+
+	var dirMoves []pendingMoveEntry
+
+	// Step 3a: Correlate top-level directory moves first; nested moves into/out of moved parents
+	// are deferred to Step 3b so they execute after the parent move using post-move paths.
 	for _, b := range baseByDepth {
 		if b.Kind != state.EntryKindDir || consumedBase[b.RelPath] {
 			continue
@@ -783,7 +867,7 @@ func reconcileTrees(
 			continue
 		}
 
-		// Local-only dir move -> MoveRemote if destination on Remote is free.
+		// Local-only dir move -> MoveRemote if destination on Remote is free or freed by another dir move.
 		if hasLM && !hasRM {
 			if pending.hasPending(b.RelPath, caseInsensitiveFS) || pending.hasPending(lMoved.RelPath, caseInsensitiveFS) {
 				continue
@@ -792,17 +876,20 @@ func reconcileTrees(
 			if !hasROld || rAtOld.RemoteID != b.RemoteID {
 				continue
 			}
-			// Check if lMoved.RelPath already matches a child move inside a parent dir move.
-			if mappedTarget, under := isUnderDirMoves(b.RelPath, remoteDirMoves); under && mappedTarget == lMoved.RelPath {
-				consumedBase[b.RelPath] = true
-				consumedLocal[lMoved.RelPath] = true
-				consumedRemote[rAtOld.RelPath] = true
-				survivingLocal[lMoved.RelPath] = true
-				survivingRemote[lMoved.RelPath] = true
+			if mappedTarget, under := isUnderDirMoves(b.RelPath, remoteDirMoves); under {
+				if mappedTarget == lMoved.RelPath {
+					consumedBase[b.RelPath] = true
+					consumedLocal[lMoved.RelPath] = true
+					consumedRemote[rAtOld.RelPath] = true
+					survivingLocal[lMoved.RelPath] = true
+					survivingRemote[lMoved.RelPath] = true
+				}
 				continue
 			}
 			if rDest, destOccupied := remoteByKey[pathKey(lMoved.RelPath, caseInsensitiveFS)]; destOccupied && rDest.RelPath != b.RelPath {
-				continue
+				if !consumedRemote[rDest.RelPath] && !isRemoteDirMoveCandidateFreed(rDest, b.RelPath) {
+					continue
+				}
 			}
 
 			consumedBase[b.RelPath] = true
@@ -812,19 +899,19 @@ func reconcileTrees(
 			survivingRemote[lMoved.RelPath] = true
 
 			remoteDirMoves = append(remoteDirMoves, dirMoveMapping{fromRel: rAtOld.RelPath, toRel: lMoved.RelPath})
-			actions = append(actions, Action{
-				Kind:          MoveRemote,
-				RelPath:       rAtOld.RelPath,
-				TargetRelPath: lMoved.RelPath,
-				IsDir:         true,
-				Local:         copyLocal(lMoved),
-				Remote:        copyRemote(rAtOld),
-				Base:          copyBase(b),
+			dirMoves = append(dirMoves, pendingMoveEntry{
+				kind:    MoveRemote,
+				fromRel: rAtOld.RelPath,
+				toRel:   lMoved.RelPath,
+				isDir:   true,
+				base:    b,
+				local:   lMoved,
+				remote:  rAtOld,
 			})
 			continue
 		}
 
-		// Remote-only dir move -> MoveLocal if destination on Local is free.
+		// Remote-only dir move -> MoveLocal if destination on Local is free or freed by another dir move.
 		if hasRM && !hasLM {
 			if pending.hasPending(b.RelPath, caseInsensitiveFS) || pending.hasPending(rMoved.RelPath, caseInsensitiveFS) {
 				continue
@@ -833,16 +920,20 @@ func reconcileTrees(
 			if !hasLOld || lAtOld.LocalFileID != b.LocalFileID {
 				continue
 			}
-			if mappedTarget, under := isUnderDirMoves(b.RelPath, localDirMoves); under && mappedTarget == rMoved.RelPath {
-				consumedBase[b.RelPath] = true
-				consumedLocal[lAtOld.RelPath] = true
-				consumedRemote[rMoved.RelPath] = true
-				survivingLocal[rMoved.RelPath] = true
-				survivingRemote[rMoved.RelPath] = true
+			if mappedTarget, under := isUnderDirMoves(b.RelPath, localDirMoves); under {
+				if mappedTarget == rMoved.RelPath {
+					consumedBase[b.RelPath] = true
+					consumedLocal[lAtOld.RelPath] = true
+					consumedRemote[rMoved.RelPath] = true
+					survivingLocal[rMoved.RelPath] = true
+					survivingRemote[rMoved.RelPath] = true
+				}
 				continue
 			}
 			if lDest, destOccupied := localByKey[pathKey(rMoved.RelPath, caseInsensitiveFS)]; destOccupied && lDest.RelPath != b.RelPath {
-				continue
+				if !consumedLocal[lDest.RelPath] && !isLocalDirMoveCandidateFreed(lDest, b.RelPath) {
+					continue
+				}
 			}
 
 			consumedBase[b.RelPath] = true
@@ -852,19 +943,25 @@ func reconcileTrees(
 			survivingRemote[rMoved.RelPath] = true
 
 			localDirMoves = append(localDirMoves, dirMoveMapping{fromRel: lAtOld.RelPath, toRel: rMoved.RelPath})
-			actions = append(actions, Action{
-				Kind:          MoveLocal,
-				RelPath:       lAtOld.RelPath,
-				TargetRelPath: rMoved.RelPath,
-				IsDir:         true,
-				Local:         copyLocal(lAtOld),
-				Remote:        copyRemote(rMoved),
-				Base:          copyBase(b),
+			dirMoves = append(dirMoves, pendingMoveEntry{
+				kind:    MoveLocal,
+				fromRel: lAtOld.RelPath,
+				toRel:   rMoved.RelPath,
+				isDir:   true,
+				base:    b,
+				local:   lAtOld,
+				remote:  rMoved,
 			})
 		}
 	}
 
-	// Step 3b: Handle descendants of moved directories (including files moved along with their parent).
+	actions = append(actions, resolvePendingMoves(
+		dirMoves, mode, policy, pending, alloc, caseInsensitiveFS,
+	)...)
+
+	var nestedMoves []pendingMoveEntry
+
+	// Step 3b: Handle descendants of moved directories (including nested dir moves and atomic-save edits).
 	for _, b := range baseByDepth {
 		if consumedBase[b.RelPath] {
 			continue
@@ -878,9 +975,20 @@ func reconcileTrees(
 		if underRemoteMove {
 			rAtOld, hasROld := remoteByKey[pathKey(b.RelPath, caseInsensitiveFS)]
 			lAtNew, hasLNew := localByKey[pathKey(mappedRemoteTarget, caseInsensitiveFS)]
+			localMatchesChild := hasLNew && !consumedLocal[lAtNew.RelPath] && lAtNew.IsDir == (b.Kind == state.EntryKindDir)
+			if localMatchesChild && b.LocalFileID != "" && lAtNew.LocalFileID != b.LocalFileID {
+				if b.Kind != state.EntryKindFile {
+					localMatchesChild = false
+				} else if _, oldMovedElsewhere := localByID[b.LocalFileID]; oldMovedElsewhere {
+					localMatchesChild = false
+				} else if otherB, boundOther := baseByLocalID[lAtNew.LocalFileID]; boundOther && otherB.RelPath != b.RelPath {
+					localMatchesChild = false
+				}
+			}
+
 			if !hasROld {
 				// Remote deleted child before/while local moved parent dir.
-				if hasLNew && (b.LocalFileID == "" || lAtNew.LocalFileID == b.LocalFileID) && lAtNew.IsDir == (b.Kind == state.EntryKindDir) {
+				if localMatchesChild {
 					consumedBase[b.RelPath] = true
 					consumedLocal[lAtNew.RelPath] = true
 					if pending.hasPending(b.RelPath, caseInsensitiveFS) || pending.hasPending(lAtNew.RelPath, caseInsensitiveFS) {
@@ -908,8 +1016,8 @@ func reconcileTrees(
 				}
 				continue
 			}
-			// Check if local entry moved along to mappedRemoteTarget.
-			if hasLNew && (b.LocalFileID == "" || lAtNew.LocalFileID == b.LocalFileID) && lAtNew.IsDir == (b.Kind == state.EntryKindDir) {
+
+			if localMatchesChild {
 				consumedBase[b.RelPath] = true
 				consumedLocal[lAtNew.RelPath] = true
 				consumedRemote[rAtOld.RelPath] = true
@@ -926,31 +1034,32 @@ func reconcileTrees(
 				}
 				continue
 			}
-			// If local moved this child elsewhere via LocalFileID, emit child MoveRemote from mappedRemoteTarget -> lMoved.RelPath.
-			if lMoved, ok := isLocalMovedFromBase(b); ok {
-				if _, destOccupied := remoteByKey[pathKey(lMoved.RelPath, caseInsensitiveFS)]; !destOccupied {
+
+			// Local moved this child elsewhere (e.g. nested dir a/b -> x/y or out of moved parent).
+			if lMoved, ok := isLocalMovedFromBase(b); ok && !consumedLocal[lMoved.RelPath] {
+				rDest, destOccupied := remoteByKey[pathKey(lMoved.RelPath, caseInsensitiveFS)]
+				destFree := !destOccupied || consumedRemote[rDest.RelPath] || isRemoteDestFreed(rDest, mode, backupDeleteRemote, baseByKey, localByKey, caseInsensitiveFS, isLocalMovedFromBase)
+				if destFree {
 					consumedBase[b.RelPath] = true
 					consumedLocal[lMoved.RelPath] = true
 					consumedRemote[rAtOld.RelPath] = true
 					survivingLocal[lMoved.RelPath] = true
 					survivingRemote[lMoved.RelPath] = true
 
-					actions = append(actions, Action{
-						Kind:          MoveRemote,
-						RelPath:       mappedRemoteTarget,
-						TargetRelPath: lMoved.RelPath,
-						IsDir:         lMoved.IsDir,
-						Local:         copyLocal(lMoved),
-						Remote:        copyRemote(rAtOld),
-						Base:          copyBase(b),
-					})
-					if !lMoved.IsDir {
-						lc := hasLocalChanged(b, lMoved)
-						rc := hasRemoteChanged(b, rAtOld, false)
-						actions = append(actions, planMatchedFileDiff(
-							mode, policy, lMoved.RelPath, b, lMoved, rAtOld, lc, rc, pending, alloc, caseInsensitiveFS,
-						)...)
+					if lMoved.IsDir {
+						remoteDirMoves = append(remoteDirMoves, dirMoveMapping{fromRel: b.RelPath, toRel: lMoved.RelPath})
 					}
+					nestedMoves = append(nestedMoves, pendingMoveEntry{
+						kind:    MoveRemote,
+						fromRel: mappedRemoteTarget,
+						toRel:   lMoved.RelPath,
+						isDir:   lMoved.IsDir,
+						base:    b,
+						local:   lMoved,
+						remote:  rAtOld,
+						lc:      !lMoved.IsDir && hasLocalChanged(b, lMoved),
+						rc:      !lMoved.IsDir && hasRemoteChanged(b, rAtOld, false),
+					})
 					continue
 				}
 			}
@@ -959,9 +1068,20 @@ func reconcileTrees(
 		if underLocalMove {
 			lAtOld, hasLOld := localByKey[pathKey(b.RelPath, caseInsensitiveFS)]
 			rAtNew, hasRNew := remoteByKey[pathKey(mappedLocalTarget, caseInsensitiveFS)]
+			remoteMatchesChild := hasRNew && !consumedRemote[rAtNew.RelPath] && rAtNew.IsDir == (b.Kind == state.EntryKindDir)
+			if remoteMatchesChild && b.RemoteID != "" && rAtNew.RemoteID != b.RemoteID {
+				if b.Kind != state.EntryKindFile {
+					remoteMatchesChild = false
+				} else if _, oldMovedElsewhere := remoteByID[b.RemoteID]; oldMovedElsewhere {
+					remoteMatchesChild = false
+				} else if otherB, boundOther := baseByRemoteID[rAtNew.RemoteID]; boundOther && otherB.RelPath != b.RelPath {
+					remoteMatchesChild = false
+				}
+			}
+
 			if !hasLOld {
 				// Local deleted child before/while remote moved parent dir.
-				if hasRNew && (b.RemoteID == "" || rAtNew.RemoteID == b.RemoteID) && rAtNew.IsDir == (b.Kind == state.EntryKindDir) {
+				if remoteMatchesChild {
 					consumedBase[b.RelPath] = true
 					consumedRemote[rAtNew.RelPath] = true
 					if pending.hasPending(b.RelPath, caseInsensitiveFS) || pending.hasPending(rAtNew.RelPath, caseInsensitiveFS) {
@@ -982,7 +1102,8 @@ func reconcileTrees(
 				}
 				continue
 			}
-			if hasRNew && (b.RemoteID == "" || rAtNew.RemoteID == b.RemoteID) && rAtNew.IsDir == (b.Kind == state.EntryKindDir) {
+
+			if remoteMatchesChild {
 				consumedBase[b.RelPath] = true
 				consumedLocal[lAtOld.RelPath] = true
 				consumedRemote[rAtNew.RelPath] = true
@@ -999,46 +1120,74 @@ func reconcileTrees(
 				}
 				continue
 			}
-			if rMoved, ok := isRemoteMovedFromBase(b); ok {
-				if _, destOccupied := localByKey[pathKey(rMoved.RelPath, caseInsensitiveFS)]; !destOccupied {
+
+			if rMoved, ok := isRemoteMovedFromBase(b); ok && !consumedRemote[rMoved.RelPath] {
+				lDest, destOccupied := localByKey[pathKey(rMoved.RelPath, caseInsensitiveFS)]
+				destFree := !destOccupied || consumedLocal[lDest.RelPath] || isLocalDestFreed(lDest, baseByKey, remoteByKey, caseInsensitiveFS, isRemoteMovedFromBase)
+				if destFree {
 					consumedBase[b.RelPath] = true
 					consumedLocal[lAtOld.RelPath] = true
 					consumedRemote[rMoved.RelPath] = true
 					survivingLocal[rMoved.RelPath] = true
 					survivingRemote[rMoved.RelPath] = true
 
-					actions = append(actions, Action{
-						Kind:          MoveLocal,
-						RelPath:       mappedLocalTarget,
-						TargetRelPath: rMoved.RelPath,
-						IsDir:         rMoved.IsDir,
-						Local:         copyLocal(lAtOld),
-						Remote:        copyRemote(rMoved),
-						Base:          copyBase(b),
-					})
-					if !rMoved.IsDir {
-						lc := hasLocalChanged(b, lAtOld)
-						rc := hasRemoteChanged(b, rMoved, true)
-						actions = append(actions, planMatchedFileDiff(
-							mode, policy, rMoved.RelPath, b, lAtOld, rMoved, lc, rc, pending, alloc, caseInsensitiveFS,
-						)...)
+					if rMoved.IsDir {
+						localDirMoves = append(localDirMoves, dirMoveMapping{fromRel: b.RelPath, toRel: rMoved.RelPath})
 					}
+					nestedMoves = append(nestedMoves, pendingMoveEntry{
+						kind:    MoveLocal,
+						fromRel: mappedLocalTarget,
+						toRel:   rMoved.RelPath,
+						isDir:   rMoved.IsDir,
+						base:    b,
+						local:   lAtOld,
+						remote:  rMoved,
+						lc:      !rMoved.IsDir && hasLocalChanged(b, lAtOld),
+						rc:      !rMoved.IsDir && hasRemoteChanged(b, rMoved, true),
+					})
 					continue
 				}
 			}
 		}
 	}
 
-	// Step 3c: Correlate file moves (and any remaining dir moves).
+	actions = append(actions, resolvePendingMoves(
+		nestedMoves, mode, policy, pending, alloc, caseInsensitiveFS,
+	)...)
+
+	// Step 3c: Correlate remaining file and directory moves (shallowest first to guard auto-rename cascades).
 	// Also note if any collided Remote entry held a Base.RemoteID so we don't mistakenly treat Base as deleted.
-	for _, b := range base {
+	for _, b := range baseByDepth {
 		if b.RemoteID != "" && collidedRemoteExact[b.RelPath] {
 			consumedBase[b.RelPath] = true
 		}
 	}
 
-	var plannedFileMoves []Action
-	for _, b := range base {
+	autoRenamedLocalDirs := make(map[string]bool)
+	autoRenamedRemoteDirs := make(map[string]bool)
+	recordStepActions := func(acts []Action) {
+		for _, a := range acts {
+			if a.Kind == AutoRenameLocalConflict {
+				if isUnderDirSet(a.RelPath, autoRenamedLocalDirs) {
+					continue
+				}
+				if a.IsDir {
+					autoRenamedLocalDirs[a.RelPath] = true
+				}
+			} else if a.Kind == AutoRenameRemoteConflict {
+				if isUnderDirSet(a.RelPath, autoRenamedRemoteDirs) {
+					continue
+				}
+				if a.IsDir {
+					autoRenamedRemoteDirs[a.RelPath] = true
+				}
+			}
+			actions = append(actions, a)
+		}
+	}
+
+	var plannedMoves []pendingMoveEntry
+	for _, b := range baseByDepth {
 		if consumedBase[b.RelPath] {
 			continue
 		}
@@ -1083,11 +1232,11 @@ func reconcileTrees(
 					survivingRemote[rAtDest.RelPath] = true
 
 					if mode == state.ModeBackup {
-						actions = append(actions, emitBackupConflict(
+						recordStepActions(emitBackupConflict(
 							lMoved.RelPath, ConflictLocalEditRemoteEdit,
 							"moved local item collides with existing remote item",
 							policy, alloc, copyBase(b), copyLocal(lMoved), copyRemote(rAtDest),
-						)...)
+						))
 					} else if sameFileContent(lMoved, rAtDest) && (!hasROld || !hasRemoteChanged(b, rAtOld, false)) {
 						if hasROld {
 							actions = append(actions, Action{
@@ -1107,11 +1256,11 @@ func reconcileTrees(
 							Base:    copyBase(b),
 						})
 					} else {
-						actions = append(actions, emitTwoWayConflict(
+						recordStepActions(emitTwoWayConflict(
 							lMoved.RelPath, ConflictLocalEditRemoteEdit,
 							"moved local item collides with existing remote item",
 							policy, alloc, copyBase(b), copyLocal(lMoved), copyRemote(rAtDest),
-						)...)
+						))
 					}
 					continue
 				}
@@ -1131,11 +1280,11 @@ func reconcileTrees(
 						actions = append(actions, Action{Kind: Upload, RelPath: lMoved.RelPath, Local: copyLocal(lMoved), Base: copyBase(b)})
 					}
 				} else {
-					actions = append(actions, emitTwoWayConflict(
+					recordStepActions(emitTwoWayConflict(
 						lMoved.RelPath, ConflictLocalEditRemoteDelete,
 						"local item was moved while remote deleted original path",
 						policy, alloc, copyBase(b), copyLocal(lMoved), nil,
-					)...)
+					))
 				}
 				continue
 			}
@@ -1144,67 +1293,46 @@ func reconcileTrees(
 			survivingRemote[lMoved.RelPath] = true
 
 			if b.Kind == state.EntryKindDir {
-				plannedFileMoves = append(plannedFileMoves, Action{
-					Kind:          MoveRemote,
-					RelPath:       rAtOld.RelPath,
-					TargetRelPath: lMoved.RelPath,
-					IsDir:         true,
-					Local:         copyLocal(lMoved),
-					Remote:        copyRemote(rAtOld),
-					Base:          copyBase(b),
+				plannedMoves = append(plannedMoves, pendingMoveEntry{
+					kind:    MoveRemote,
+					fromRel: rAtOld.RelPath,
+					toRel:   lMoved.RelPath,
+					isDir:   true,
+					base:    b,
+					local:   lMoved,
+					remote:  rAtOld,
 				})
 				continue
 			}
 
 			lc := hasLocalChanged(b, lMoved)
 			rc := hasRemoteChanged(b, rAtOld, false)
-			if mode == state.ModeBackup {
-				if rc && !sameFileContent(lMoved, rAtOld) {
-					acts := emitBackupConflict(
-						rAtOld.RelPath, ConflictLocalEditRemoteEdit,
-						"external remote edit conflicts with moved local file",
-						policy, alloc, copyBase(b), copyLocal(lMoved), copyRemote(rAtOld),
-					)
-					// In backup auto_rename, upload to new local path after renaming remote old path.
-					for i := range acts {
-						if acts[i].Kind == Upload {
-							acts[i].RelPath = lMoved.RelPath
-						}
-					}
-					actions = append(actions, acts...)
-				} else {
-					plannedFileMoves = append(plannedFileMoves, Action{
-						Kind:          MoveRemote,
-						RelPath:       rAtOld.RelPath,
-						TargetRelPath: lMoved.RelPath,
-						Local:         copyLocal(lMoved),
-						Remote:        copyRemote(rAtOld),
-						Base:          copyBase(b),
-					})
-					if lc {
-						actions = append(actions, Action{
-							Kind:    Upload,
-							RelPath: lMoved.RelPath,
-							Local:   copyLocal(lMoved),
-							Remote:  copyRemote(rAtOld),
-							Base:    copyBase(b),
-						})
+			if mode == state.ModeBackup && rc && !sameFileContent(lMoved, rAtOld) {
+				acts := emitBackupConflict(
+					rAtOld.RelPath, ConflictLocalEditRemoteEdit,
+					"external remote edit conflicts with moved local file",
+					policy, alloc, copyBase(b), copyLocal(lMoved), copyRemote(rAtOld),
+				)
+				// In backup auto_rename, upload to new local path after renaming remote old path.
+				for i := range acts {
+					if acts[i].Kind == Upload {
+						acts[i].RelPath = lMoved.RelPath
 					}
 				}
+				recordStepActions(acts)
 				continue
 			}
 
-			plannedFileMoves = append(plannedFileMoves, Action{
-				Kind:          MoveRemote,
-				RelPath:       rAtOld.RelPath,
-				TargetRelPath: lMoved.RelPath,
-				Local:         copyLocal(lMoved),
-				Remote:        copyRemote(rAtOld),
-				Base:          copyBase(b),
+			plannedMoves = append(plannedMoves, pendingMoveEntry{
+				kind:    MoveRemote,
+				fromRel: rAtOld.RelPath,
+				toRel:   lMoved.RelPath,
+				base:    b,
+				local:   lMoved,
+				remote:  rAtOld,
+				lc:      lc,
+				rc:      rc,
 			})
-			actions = append(actions, planMatchedFileDiff(
-				mode, policy, lMoved.RelPath, b, lMoved, rAtOld, lc, rc, pending, alloc, caseInsensitiveFS,
-			)...)
 			continue
 		}
 
@@ -1259,11 +1387,11 @@ func reconcileTrees(
 							Base:    copyBase(b),
 						})
 					} else {
-						actions = append(actions, emitTwoWayConflict(
+						recordStepActions(emitTwoWayConflict(
 							rMoved.RelPath, ConflictLocalEditRemoteEdit,
 							"moved remote item collides with existing local item",
 							policy, alloc, copyBase(b), copyLocal(lAtDest), copyRemote(rMoved),
-						)...)
+						))
 					}
 					continue
 				}
@@ -1286,11 +1414,11 @@ func reconcileTrees(
 					})
 				} else {
 					survivingLocal[rMoved.RelPath] = true
-					actions = append(actions, emitTwoWayConflict(
+					recordStepActions(emitTwoWayConflict(
 						rMoved.RelPath, ConflictLocalDeleteRemoteEdit,
 						"remote item was moved and edited while local deleted original path",
 						policy, alloc, copyBase(b), nil, copyRemote(rMoved),
-					)...)
+					))
 				}
 				continue
 			}
@@ -1299,31 +1427,30 @@ func reconcileTrees(
 			survivingLocal[rMoved.RelPath] = true
 
 			if b.Kind == state.EntryKindDir {
-				plannedFileMoves = append(plannedFileMoves, Action{
-					Kind:          MoveLocal,
-					RelPath:       lAtOld.RelPath,
-					TargetRelPath: rMoved.RelPath,
-					IsDir:         true,
-					Local:         copyLocal(lAtOld),
-					Remote:        copyRemote(rMoved),
-					Base:          copyBase(b),
+				plannedMoves = append(plannedMoves, pendingMoveEntry{
+					kind:    MoveLocal,
+					fromRel: lAtOld.RelPath,
+					toRel:   rMoved.RelPath,
+					isDir:   true,
+					base:    b,
+					local:   lAtOld,
+					remote:  rMoved,
 				})
 				continue
 			}
 
 			lc := hasLocalChanged(b, lAtOld)
 			rc := hasRemoteChanged(b, rMoved, true)
-			plannedFileMoves = append(plannedFileMoves, Action{
-				Kind:          MoveLocal,
-				RelPath:       lAtOld.RelPath,
-				TargetRelPath: rMoved.RelPath,
-				Local:         copyLocal(lAtOld),
-				Remote:        copyRemote(rMoved),
-				Base:          copyBase(b),
+			plannedMoves = append(plannedMoves, pendingMoveEntry{
+				kind:    MoveLocal,
+				fromRel: lAtOld.RelPath,
+				toRel:   rMoved.RelPath,
+				base:    b,
+				local:   lAtOld,
+				remote:  rMoved,
+				lc:      lc,
+				rc:      rc,
 			})
-			actions = append(actions, planMatchedFileDiff(
-				mode, policy, rMoved.RelPath, b, lAtOld, rMoved, lc, rc, pending, alloc, caseInsensitiveFS,
-			)...)
 			continue
 		}
 
@@ -1350,9 +1477,9 @@ func reconcileTrees(
 						Base:    copyBase(b),
 					})
 				} else {
-					actions = append(actions, planMatchedFileDiff(
+					recordStepActions(planMatchedFileDiff(
 						mode, policy, lMoved.RelPath, b, lMoved, rMoved, lc, rc, pending, alloc, caseInsensitiveFS,
-					)...)
+					))
 				}
 			} else {
 				actions = append(actions, Action{
@@ -1375,24 +1502,16 @@ func reconcileTrees(
 		}
 		if mode == state.ModeBackup {
 			survivingRemote[lMoved.RelPath] = true
-			plannedFileMoves = append(plannedFileMoves, Action{
-				Kind:          MoveRemote,
-				RelPath:       rMoved.RelPath,
-				TargetRelPath: lMoved.RelPath,
-				IsDir:         lMoved.IsDir,
-				Local:         copyLocal(lMoved),
-				Remote:        copyRemote(rMoved),
-				Base:          copyBase(b),
+			plannedMoves = append(plannedMoves, pendingMoveEntry{
+				kind:    MoveRemote,
+				fromRel: rMoved.RelPath,
+				toRel:   lMoved.RelPath,
+				isDir:   lMoved.IsDir,
+				base:    b,
+				local:   lMoved,
+				remote:  rMoved,
+				lc:      !lMoved.IsDir && hasLocalChanged(b, lMoved),
 			})
-			if !lMoved.IsDir && hasLocalChanged(b, lMoved) {
-				actions = append(actions, Action{
-					Kind:    Upload,
-					RelPath: lMoved.RelPath,
-					Local:   copyLocal(lMoved),
-					Remote:  copyRemote(rMoved),
-					Base:    copyBase(b),
-				})
-			}
 		} else if policy == state.PolicyQueue {
 			actions = append(actions, Action{
 				Kind:         RecordConflict,
@@ -1405,18 +1524,23 @@ func reconcileTrees(
 				Base:         copyBase(b),
 			})
 		} else {
-			target := alloc.nextLocalConflictName(lMoved.RelPath)
-			actions = append(actions, Action{
-				Kind:          AutoRenameLocalConflict,
-				RelPath:       lMoved.RelPath,
-				TargetRelPath: target,
-				IsDir:         lMoved.IsDir,
-				ConflictKind:  ConflictLocalEditRemoteEdit,
-				Reason:        fmt.Sprintf("divergent move: local %q vs remote %q", lMoved.RelPath, rMoved.RelPath),
-				Local:         copyLocal(lMoved),
-				Remote:        copyRemote(rMoved),
-				Base:          copyBase(b),
-			})
+			if !isUnderDirSet(lMoved.RelPath, autoRenamedLocalDirs) {
+				target := alloc.nextLocalConflictName(lMoved.RelPath)
+				if lMoved.IsDir {
+					autoRenamedLocalDirs[lMoved.RelPath] = true
+				}
+				actions = append(actions, Action{
+					Kind:          AutoRenameLocalConflict,
+					RelPath:       lMoved.RelPath,
+					TargetRelPath: target,
+					IsDir:         lMoved.IsDir,
+					ConflictKind:  ConflictLocalEditRemoteEdit,
+					Reason:        fmt.Sprintf("divergent move: local %q vs remote %q", lMoved.RelPath, rMoved.RelPath),
+					Local:         copyLocal(lMoved),
+					Remote:        copyRemote(rMoved),
+					Base:          copyBase(b),
+				})
+			}
 			if rMoved.IsDir {
 				actions = append(actions, Action{Kind: MkdirLocal, RelPath: rMoved.RelPath, IsDir: true, Remote: copyRemote(rMoved), Base: copyBase(b)})
 			} else {
@@ -1425,8 +1549,10 @@ func reconcileTrees(
 		}
 	}
 
-	// Break any pure move cycles (e.g. direct swap a <-> b) so executor never hits destination-exists.
-	actions = append(actions, resolveMoveCycles(plannedFileMoves)...)
+	// Resolve move cycles before emitting post-move diffs so swaps never duplicate transfers or overwrite edits.
+	recordStepActions(resolvePendingMoves(
+		plannedMoves, mode, policy, pending, alloc, caseInsensitiveFS,
+	))
 
 	// Step 3d: Match all remaining uncorrelated Base, Local, and Remote entries by pathKey.
 	type triple struct {
@@ -1504,7 +1630,7 @@ func reconcileTrees(
 
 	for _, k := range keys {
 		t := triplesByKey[k]
-		if isUnderDirSet(t.rel, blockedTypeConflictDirs) {
+		if isUnderDirSet(t.rel, blockedTypeConflictDirs) || isUnderDirSet(t.rel, autoRenamedLocalDirs) {
 			continue
 		}
 		if pending.hasPending(t.rel, caseInsensitiveFS) || pending.hasPendingAncestor(t.rel, caseInsensitiveFS) {
@@ -1539,7 +1665,7 @@ func reconcileTrees(
 				continue
 			}
 			markSurvivalFromAction(a, survivingLocal, survivingRemote)
-			actions = append(actions, a)
+			recordStepActions([]Action{a})
 		}
 	}
 
@@ -1548,8 +1674,15 @@ func reconcileTrees(
 	for _, d := range deferredDirDeletes {
 		if d.Kind == DeleteLocal {
 			if hasSurvivingDescendant(d.RelPath, survivingLocal, caseInsensitiveFS) {
-				// If children are actively syncing to remote (Upload), remote also needs parent dir;
-				// if children are only queued locally in conflict, keep local dir without MkdirRemote.
+				if hasSurvivingDescendant(d.RelPath, survivingRemote, caseInsensitiveFS) && d.Local != nil {
+					actions = append(actions, Action{
+						Kind:    MkdirRemote,
+						RelPath: d.RelPath,
+						IsDir:   true,
+						Local:   d.Local,
+						Base:    d.Base,
+					})
+				}
 				continue
 			}
 			actions = append(actions, d)
@@ -1630,41 +1763,52 @@ func isLocalDestFreed(
 	return !hasLocalChanged(bBase, lAtDest)
 }
 
-func resolveMoveCycles(moves []Action) []Action {
-	if len(moves) <= 1 {
-		return moves
+func resolvePendingMoves(
+	moves []pendingMoveEntry,
+	mode string,
+	policy string,
+	pending *pendingConflictIndex,
+	alloc *conflictNameAllocator,
+	caseInsensitive bool,
+) []Action {
+	if len(moves) == 0 {
+		return nil
 	}
-	// Detect direct or chained cycles per side (MoveLocal vs MoveRemote).
+
+	var out []Action
 	inCycle := make([]bool, len(moves))
-	checkSide := func(kind ActionKind) {
+
+	resolveSideCycles := func(kind ActionKind) {
 		bySrc := make(map[string]int)
 		for i, m := range moves {
-			if m.Kind == kind {
-				bySrc[m.RelPath] = i
+			if m.kind == kind {
+				bySrc[m.fromRel] = i
 			}
 		}
+		visitedGlobal := make([]bool, len(moves))
 		for i, m := range moves {
-			if m.Kind != kind || inCycle[i] {
+			if m.kind != kind || visitedGlobal[i] {
 				continue
 			}
-			visited := make(map[int]bool)
+			pathPos := make(map[int]int)
+			var path []int
 			cur := i
 			for {
-				if visited[cur] {
-					// Mark cycle members starting at cur.
-					mark := cur
-					for !inCycle[mark] {
-						inCycle[mark] = true
-						nextIdx, ok := bySrc[moves[mark].TargetRelPath]
-						if !ok {
-							break
-						}
-						mark = nextIdx
+				if pos, ok := pathPos[cur]; ok {
+					cycle := path[pos:]
+					for _, idx := range cycle {
+						inCycle[idx] = true
 					}
+					emitCycleActions(moves, cycle, mode, policy, pending, alloc, caseInsensitive, &out)
 					break
 				}
-				visited[cur] = true
-				nextIdx, ok := bySrc[moves[cur].TargetRelPath]
+				if visitedGlobal[cur] {
+					break
+				}
+				visitedGlobal[cur] = true
+				pathPos[cur] = len(path)
+				path = append(path, cur)
+				nextIdx, ok := bySrc[moves[cur].toRel]
 				if !ok {
 					break
 				}
@@ -1672,38 +1816,145 @@ func resolveMoveCycles(moves []Action) []Action {
 			}
 		}
 	}
-	checkSide(MoveLocal)
-	checkSide(MoveRemote)
+	resolveSideCycles(MoveLocal)
+	resolveSideCycles(MoveRemote)
 
-	out := make([]Action, 0, len(moves))
 	for i, m := range moves {
-		if !inCycle[i] {
-			out = append(out, m)
+		if inCycle[i] {
 			continue
 		}
-		if m.IsDir {
-			// Skip colliding dir swap moves cleanly rather than failing at execution.
-			continue
-		}
-		if m.Kind == MoveRemote && m.Local != nil {
-			out = append(out, Action{
-				Kind:    Upload,
-				RelPath: m.TargetRelPath,
-				Local:   m.Local,
-				Remote:  m.Remote,
-				Base:    m.Base,
-			})
-		} else if m.Kind == MoveLocal && m.Remote != nil {
-			out = append(out, Action{
-				Kind:    Download,
-				RelPath: m.TargetRelPath,
-				Local:   m.Local,
-				Remote:  m.Remote,
-				Base:    m.Base,
-			})
+		out = append(out, Action{
+			Kind:          m.kind,
+			RelPath:       m.fromRel,
+			TargetRelPath: m.toRel,
+			IsDir:         m.isDir,
+			Local:         copyLocal(m.local),
+			Remote:        copyRemote(m.remote),
+			Base:          copyBase(m.base),
+		})
+		if !m.isDir {
+			out = append(out, planMatchedFileDiff(
+				mode, policy, m.toRel, m.base, m.local, m.remote, m.lc, m.rc, pending, alloc, caseInsensitive,
+			)...)
 		}
 	}
 	return out
+}
+
+func emitCycleActions(
+	moves []pendingMoveEntry,
+	cycle []int,
+	mode string,
+	policy string,
+	pending *pendingConflictIndex,
+	alloc *conflictNameAllocator,
+	caseInsensitive bool,
+	out *[]Action,
+) {
+	if len(cycle) == 0 {
+		return
+	}
+	anyDir := false
+	anyLocalEdit := false
+	anyRemoteConflict := false
+	for _, idx := range cycle {
+		m := moves[idx]
+		if m.isDir {
+			anyDir = true
+		}
+		if m.lc {
+			anyLocalEdit = true
+		}
+		if m.rc && !sameFileContent(m.local, m.remote) {
+			anyRemoteConflict = true
+		}
+	}
+
+	kind := moves[cycle[0]].kind
+	// Pure file swap without conflicting edits on the opposite side resolves cleanly with a single transfer per target.
+	if !anyDir && kind == MoveRemote && !anyRemoteConflict {
+		for _, idx := range cycle {
+			m := moves[idx]
+			if !pending.hasPending(m.toRel, caseInsensitive) {
+				*out = append(*out, Action{
+					Kind:    Upload,
+					RelPath: m.toRel,
+					Local:   copyLocal(m.local),
+					Remote:  copyRemote(m.remote),
+					Base:    copyBase(m.base),
+				})
+			}
+		}
+		return
+	}
+	if !anyDir && kind == MoveLocal && !anyLocalEdit {
+		for _, idx := range cycle {
+			m := moves[idx]
+			if !pending.hasPending(m.toRel, caseInsensitive) {
+				*out = append(*out, Action{
+					Kind:    Download,
+					RelPath: m.toRel,
+					Local:   copyLocal(m.local),
+					Remote:  copyRemote(m.remote),
+					Base:    copyBase(m.base),
+				})
+			}
+		}
+		return
+	}
+
+	// Rotate cycle deterministically so the lowest fromRel pivots through a staging temp path.
+	startPos := 0
+	for p := 1; p < len(cycle); p++ {
+		if moves[cycle[p]].fromRel < moves[cycle[startPos]].fromRel {
+			startPos = p
+		}
+	}
+	ordered := make([]pendingMoveEntry, len(cycle))
+	for p := 0; p < len(cycle); p++ {
+		ordered[p] = moves[cycle[(startPos+p)%len(cycle)]]
+	}
+
+	pivot := ordered[0]
+	tmp := alloc.nextSwapTempPath()
+	*out = append(*out, Action{
+		Kind:          kind,
+		RelPath:       pivot.fromRel,
+		TargetRelPath: tmp,
+		IsDir:         pivot.isDir,
+		Local:         copyLocal(pivot.local),
+		Remote:        copyRemote(pivot.remote),
+		Base:          copyBase(pivot.base),
+	})
+	for p := len(ordered) - 1; p >= 1; p-- {
+		m := ordered[p]
+		*out = append(*out, Action{
+			Kind:          kind,
+			RelPath:       m.fromRel,
+			TargetRelPath: m.toRel,
+			IsDir:         m.isDir,
+			Local:         copyLocal(m.local),
+			Remote:        copyRemote(m.remote),
+			Base:          copyBase(m.base),
+		})
+	}
+	*out = append(*out, Action{
+		Kind:          kind,
+		RelPath:       tmp,
+		TargetRelPath: pivot.toRel,
+		IsDir:         pivot.isDir,
+		Local:         copyLocal(pivot.local),
+		Remote:        copyRemote(pivot.remote),
+		Base:          copyBase(pivot.base),
+	})
+
+	for _, m := range ordered {
+		if !m.isDir {
+			*out = append(*out, planMatchedFileDiff(
+				mode, policy, m.toRel, m.base, m.local, m.remote, m.lc, m.rc, pending, alloc, caseInsensitive,
+			)...)
+		}
+	}
 }
 
 func planMatchedFileDiff(
@@ -2298,25 +2549,27 @@ func sortActions(actions []Action) []Action {
 					}
 				}
 				if aj.Kind == MoveLocal {
-					// Move out of destination before moving into destination (b -> c before a -> b).
-					if ai.RelPath == aj.TargetRelPath {
+					// Staging move (P0 -> tmp) creates tmp before (tmp -> P1) consumes tmp.
+					if isStagingTempRelPath(ai.TargetRelPath) && aj.RelPath == ai.TargetRelPath {
 						addEdge(i, j)
 					}
-					// Child move out of a moved dir precedes the parent dir move.
-					if aj.IsDir && isStrictAncestor(aj.RelPath, ai.RelPath) {
+					// Move out of destination before moving into destination (b -> c before a -> b),
+					// except when aj is creating a staging temp path.
+					if ai.RelPath == aj.TargetRelPath && !isStagingTempRelPath(aj.TargetRelPath) {
 						addEdge(i, j)
 					}
 					// Parent dir move precedes child move from the moved subtree.
-					if ai.IsDir && isStrictAncestor(ai.TargetRelPath, aj.RelPath) {
+					if ai.IsDir && !isStagingTempRelPath(ai.TargetRelPath) && isStrictAncestor(ai.TargetRelPath, aj.RelPath) {
 						addEdge(i, j)
 					}
 				}
 				// MoveLocal precedes non-delete operations at its destination or inside a moved dir's destination.
 				if (aj.Kind == MkdirLocal || aj.Kind == Upload || aj.Kind == Download || aj.Kind == RecordConflict || aj.Kind == AutoRenameLocalConflict || aj.Kind == MarkSynced) &&
+					!isStagingTempRelPath(ai.TargetRelPath) &&
 					(aj.RelPath == ai.TargetRelPath || (ai.IsDir && isStrictAncestor(ai.TargetRelPath, aj.RelPath))) {
 					addEdge(i, j)
 				}
-				if ai.IsDir && aj.Kind == DeleteLocal && isStrictAncestor(ai.TargetRelPath, aj.RelPath) && !deletedLocalSet[ai.TargetRelPath] {
+				if ai.IsDir && !isStagingTempRelPath(ai.TargetRelPath) && aj.Kind == DeleteLocal && isStrictAncestor(ai.TargetRelPath, aj.RelPath) && !deletedLocalSet[ai.TargetRelPath] {
 					addEdge(i, j)
 				}
 			}
@@ -2327,21 +2580,22 @@ func sortActions(actions []Action) []Action {
 					}
 				}
 				if aj.Kind == MoveRemote {
-					if ai.RelPath == aj.TargetRelPath {
+					if isStagingTempRelPath(ai.TargetRelPath) && aj.RelPath == ai.TargetRelPath {
 						addEdge(i, j)
 					}
-					if aj.IsDir && isStrictAncestor(aj.RelPath, ai.RelPath) {
+					if ai.RelPath == aj.TargetRelPath && !isStagingTempRelPath(aj.TargetRelPath) {
 						addEdge(i, j)
 					}
-					if ai.IsDir && isStrictAncestor(ai.TargetRelPath, aj.RelPath) {
+					if ai.IsDir && !isStagingTempRelPath(ai.TargetRelPath) && isStrictAncestor(ai.TargetRelPath, aj.RelPath) {
 						addEdge(i, j)
 					}
 				}
 				if (aj.Kind == MkdirRemote || aj.Kind == Download || aj.Kind == Upload || aj.Kind == RecordConflict || aj.Kind == AutoRenameLocalConflict || aj.Kind == AutoRenameRemoteConflict || aj.Kind == MarkSynced) &&
+					!isStagingTempRelPath(ai.TargetRelPath) &&
 					(aj.RelPath == ai.TargetRelPath || (ai.IsDir && isStrictAncestor(ai.TargetRelPath, aj.RelPath))) {
 					addEdge(i, j)
 				}
-				if ai.IsDir && aj.Kind == DeleteRemote && isStrictAncestor(ai.TargetRelPath, aj.RelPath) && !deletedRemoteSet[ai.TargetRelPath] {
+				if ai.IsDir && !isStagingTempRelPath(ai.TargetRelPath) && aj.Kind == DeleteRemote && isStrictAncestor(ai.TargetRelPath, aj.RelPath) && !deletedRemoteSet[ai.TargetRelPath] {
 					addEdge(i, j)
 				}
 			}
