@@ -1242,3 +1242,729 @@ func TestEngine_SwapStagingMoves_CorruptDBRebuild_And_PauseAllPoll(t *testing.T)
 		})
 	})
 }
+
+func TestEngine_PreservesLeftoverSwapStagingAndEmitsWarning(t *testing.T) {
+	h := newTestHarness(t)
+	_, mp, drv := h.createAccountAndMapping("acc-swap-preserve", "map-swap-preserve", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+	writeLocalFile(t, mp.LocalRoot, ".insync-alt.tmp.stale", "disposable-download")
+	writeLocalFile(t, mp.LocalRoot, ".insync-alt.tmp.swap-1", "stranded-swap-file")
+	writeLocalFile(t, mp.LocalRoot, ".insync-alt.tmp.swap-2/nested.txt", "stranded-swap-dir")
+	writeLocalFile(t, mp.LocalRoot, "normal.txt", "ok")
+
+	ch, unsub := h.bus.Subscribe()
+	defer unsub()
+
+	coord := h.newCoordinator()
+	if err := coord.Start(h.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = coord.Stop(context.Background()) }()
+
+	waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+	if _, ok := readLocalFile(t, mp.LocalRoot, ".insync-alt.tmp.stale"); ok {
+		t.Fatal("expected disposable .insync-alt.tmp.stale to be swept")
+	}
+	if got, ok := readLocalFile(t, mp.LocalRoot, ".insync-alt.tmp.swap-1"); !ok || got != "stranded-swap-file" {
+		t.Fatalf("expected .insync-alt.tmp.swap-1 preserved, got %q (ok=%v)", got, ok)
+	}
+	if got, ok := readLocalFile(t, mp.LocalRoot, ".insync-alt.tmp.swap-2/nested.txt"); !ok || got != "stranded-swap-dir" {
+		t.Fatalf("expected .insync-alt.tmp.swap-2/nested.txt preserved, got %q (ok=%v)", got, ok)
+	}
+	for _, e := range drv.Snapshot() {
+		if strings.HasPrefix(e.RelPath, ".insync-alt.tmp.") {
+			t.Fatalf("staging entry %q must never be uploaded", e.RelPath)
+		}
+	}
+
+	acts, err := h.store.ListActivities(h.ctx, mp.ID, 50)
+	if err != nil {
+		t.Fatalf("ListActivities: %v", err)
+	}
+	sawSwap1, sawSwap2 := false, false
+	for _, a := range acts {
+		if a.Kind == "warning" && a.RelPath == ".insync-alt.tmp.swap-1" {
+			sawSwap1 = true
+		}
+		if a.Kind == "warning" && a.RelPath == ".insync-alt.tmp.swap-2" {
+			sawSwap2 = true
+		}
+	}
+	if !sawSwap1 || !sawSwap2 {
+		t.Fatalf("expected warning activities for both leftover swap entries, got: %+v", acts)
+	}
+
+	// Also confirm bus published the warnings.
+	var busSwap1, busSwap2 bool
+drainBus:
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == engine.EventActivityAdded && ev.Activity != nil && ev.Activity.Kind == "warning" {
+				if ev.Activity.RelPath == ".insync-alt.tmp.swap-1" {
+					busSwap1 = true
+				}
+				if ev.Activity.RelPath == ".insync-alt.tmp.swap-2" {
+					busSwap2 = true
+				}
+			}
+		default:
+			break drainBus
+		}
+	}
+	if !busSwap1 || !busSwap2 {
+		t.Fatalf("expected ProgressBus activity warnings for leftover swaps, got busSwap1=%v busSwap2=%v", busSwap1, busSwap2)
+	}
+}
+
+func TestEngine_FailedDownloadPreservesCollidingAliases(t *testing.T) {
+	t.Run("NFD alias preserved when download fails and empty NFD parent pruned on retry", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-nfd", "map-nfd-safe", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+		nfdRel := "Cafe\u0301/doc.txt"
+		nfcRel := "Caf\u00e9/doc.txt"
+		writeLocalFile(t, mp.LocalRoot, nfdRel, "v1-local")
+		if _, err := drv.SimulateEdit(nfcRel, []byte("v1-local"), time.Now().UTC()); err != nil {
+			t.Fatalf("SimulateEdit initial: %v", err)
+		}
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		// Inject persistent download failure, then update NFC remote file.
+		drv.InjectError("download", "*", backend.ErrPermissionDenied)
+		if _, err := drv.SimulateEdit(nfcRel, []byte("v2-remote"), time.Now().UTC().Add(time.Second)); err != nil {
+			t.Fatalf("SimulateEdit v2: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateDegraded, 10*time.Second)
+
+		// Local NFD file must NOT be deleted when download fails.
+		if got, ok := readLocalFile(t, mp.LocalRoot, nfdRel); !ok || got != "v1-local" {
+			t.Fatalf("expected NFD file %q preserved on download failure, got %q (ok=%v)", nfdRel, got, ok)
+		}
+
+		// Clear error and retry: NFC replaces NFD and empty NFD parent dir is removed (when distinct from NFC).
+		drv.ClearError("download", "*")
+		if err := coord.RetryAll(h.ctx); err != nil {
+			t.Fatalf("RetryAll: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if got, ok := readLocalFile(t, mp.LocalRoot, nfcRel); !ok || got != "v2-remote" {
+			t.Fatalf("expected NFC file %q = v2-remote, got %q (ok=%v)", nfcRel, got, ok)
+		}
+		if _, err := os.Lstat(filepath.Join(mp.LocalRoot, "Cafe\u0301")); !errors.Is(err, os.ErrNotExist) {
+			// Verify only if OS treats NFD and NFC dirs as distinct entries.
+			if entries, rdErr := os.ReadDir(mp.LocalRoot); rdErr == nil {
+				var nfdCount int
+				for _, de := range entries {
+					if de.Name() == "Cafe\u0301" {
+						nfdCount++
+					}
+				}
+				if nfdCount > 0 {
+					t.Fatalf("expected empty NFD dir Cafe\\u0301 to be pruned, entries=%+v", entries)
+				}
+			}
+		}
+	})
+
+	t.Run("keep_remote on path_case_collision preserves local colliding file when download fails", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-cc-safe", "map-cc-safe", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+		writeLocalFile(t, mp.LocalRoot, "Report.txt", "upper-local")
+		coord := h.newCoordinator(func(o *engine.Options) {
+			o.CaseInsensitiveFS = boolPtr(true)
+		})
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if err := coord.PauseMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("PauseMapping: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StatePaused, 5*time.Second)
+
+		if _, err := drv.SimulateEdit("report.txt", []byte("lower-remote"), time.Now().UTC().Add(time.Second)); err != nil {
+			t.Fatalf("SimulateEdit(report.txt): %v", err)
+		}
+		if err := coord.ResumeMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("ResumeMapping: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateConflict, 10*time.Second)
+
+		conflicts, err := h.store.ListConflicts(h.ctx, mp.ID, state.ConflictPending)
+		if err != nil || len(conflicts) != 1 {
+			t.Fatalf("expected 1 case-collision conflict, got %+v (err=%v)", conflicts, err)
+		}
+
+		// Fail Download: local Report.txt and remote casings must remain intact.
+		drv.InjectError("download", "report.txt", backend.ErrPermissionDenied)
+		if err := coord.ResolveConflict(h.ctx, conflicts[0].ID, "keep_remote"); err == nil {
+			t.Fatal("expected ResolveConflict(keep_remote) to fail on download error")
+		}
+		if got, ok := readLocalFile(t, mp.LocalRoot, "Report.txt"); !ok || got != "upper-local" {
+			t.Fatalf("expected Report.txt preserved on failed keep_remote, got %q (ok=%v)", got, ok)
+		}
+		if b, ok := readRemoteBytes(t, drv, "Report.txt"); !ok || string(b) != "upper-local" {
+			t.Fatalf("expected remote Report.txt preserved on failed keep_remote, got %q (ok=%v)", string(b), ok)
+		}
+
+		// Clear error and retry ResolveConflict(keep_remote): succeeds cleanly.
+		drv.ClearError("download", "report.txt")
+		if err := coord.ResolveConflict(h.ctx, conflicts[0].ID, "keep_remote"); err != nil {
+			t.Fatalf("ResolveConflict(keep_remote) retry: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+		if got, ok := readLocalFile(t, mp.LocalRoot, "report.txt"); !ok || got != "lower-remote" {
+			t.Fatalf("expected local report.txt = lower-remote, got %q (ok=%v)", got, ok)
+		}
+		if _, ok := readRemoteBytes(t, drv, "Report.txt"); ok {
+			t.Fatal("expected colliding remote Report.txt removed after keep_remote succeeded")
+		}
+	})
+}
+
+type failNthMoveStore struct {
+	backend.RemoteStore
+	mu       sync.Mutex
+	failAt   int
+	moveCall int
+	failErr  error
+}
+
+func (s *failNthMoveStore) Move(ctx context.Context, fromRelPath, toRelPath string) (backend.RemoteEntry, error) {
+	s.mu.Lock()
+	s.moveCall++
+	shouldFail := s.failAt > 0 && s.moveCall == s.failAt
+	err := s.failErr
+	s.mu.Unlock()
+	if shouldFail {
+		return backend.RemoteEntry{}, err
+	}
+	return s.RemoteStore.Move(ctx, fromRelPath, toRelPath)
+}
+
+func TestEngine_FailedSwapRollback_And_AutoRenameDownloadFirst(t *testing.T) {
+	t.Run("failed remote dir swap rolls back cleanly without stranding tmp or losing Base", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-swap-rb", "map-swap-rb", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+		wrapped := &failNthMoveStore{
+			RemoteStore: drv,
+			failAt:      3,
+			failErr:     backend.ErrPermissionDenied,
+		}
+		h.setRemoteStore(mp.ID, wrapped)
+
+		writeLocalFile(t, mp.LocalRoot, "dirA/f.txt", "alpha")
+		writeLocalFile(t, mp.LocalRoot, "dirB/g.txt", "beta")
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if err := coord.PauseMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("PauseMapping: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StatePaused, 5*time.Second)
+
+		// Local dirA <-> dirB swap triggers 3-step MoveRemote (step 3 fails).
+		tmpDir := filepath.Join(mp.LocalRoot, ".insync-alt.tmp.swaptest")
+		if err := os.Rename(filepath.Join(mp.LocalRoot, "dirA"), tmpDir); err != nil {
+			t.Fatalf("Rename dirA->tmp: %v", err)
+		}
+		if err := os.Rename(filepath.Join(mp.LocalRoot, "dirB"), filepath.Join(mp.LocalRoot, "dirA")); err != nil {
+			t.Fatalf("Rename dirB->dirA: %v", err)
+		}
+		if err := os.Rename(tmpDir, filepath.Join(mp.LocalRoot, "dirB")); err != nil {
+			t.Fatalf("Rename tmp->dirB: %v", err)
+		}
+
+		if err := coord.ResumeMapping(h.ctx, mp.ID); err == nil {
+			t.Fatal("expected ResumeMapping to return error when step 3 MoveRemote fails")
+		}
+		waitForState(t, coord, mp.ID, engine.StateDegraded, 10*time.Second)
+
+		// Remote must be rolled back to original dirA/f.txt & dirB/g.txt with zero swap temps.
+		for _, e := range drv.Snapshot() {
+			if strings.HasPrefix(e.RelPath, ".insync-alt.tmp.") {
+				t.Fatalf("stranded remote swap entry found after rollback: %+v", e)
+			}
+		}
+		if b, ok := readRemoteBytes(t, drv, "dirA/f.txt"); !ok || string(b) != "alpha" {
+			t.Fatalf("expected rolled-back remote dirA/f.txt = alpha, got %q (ok=%v)", string(b), ok)
+		}
+		if b, ok := readRemoteBytes(t, drv, "dirB/g.txt"); !ok || string(b) != "beta" {
+			t.Fatalf("expected rolled-back remote dirB/g.txt = beta, got %q (ok=%v)", string(b), ok)
+		}
+		for _, wantBase := range []string{"dirA", "dirA/f.txt", "dirB", "dirB/g.txt"} {
+			if _, err := h.store.GetEntry(h.ctx, mp.ID, wantBase); err != nil {
+				t.Fatalf("expected Base entry %q preserved after swap rollback, err=%v", wantBase, err)
+			}
+		}
+
+		// Disable fault and retry: swap now completes cleanly.
+		wrapped.mu.Lock()
+		wrapped.failAt = 0
+		wrapped.mu.Unlock()
+		if err := coord.RetryAll(h.ctx); err != nil {
+			t.Fatalf("RetryAll: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+		if b, ok := readRemoteBytes(t, drv, "dirA/g.txt"); !ok || string(b) != "beta" {
+			t.Fatalf("expected remote dirA/g.txt = beta after recovery, got %q (ok=%v)", string(b), ok)
+		}
+		if b, ok := readRemoteBytes(t, drv, "dirB/f.txt"); !ok || string(b) != "alpha" {
+			t.Fatalf("expected remote dirB/f.txt = alpha after recovery, got %q (ok=%v)", string(b), ok)
+		}
+	})
+
+	t.Run("auto_rename local_edit_remote_edit downloads remote first when upload fails", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-ar", "map-ar-atomic", state.ModeTwoWay, state.PolicyAutoRename, false, defaultCaps())
+
+		writeLocalFile(t, mp.LocalRoot, "doc.txt", "v1")
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if err := coord.PauseMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("PauseMapping: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StatePaused, 5*time.Second)
+
+		writeLocalFile(t, mp.LocalRoot, "doc.txt", "local-v2")
+		if _, err := drv.SimulateEdit("doc.txt", []byte("remote-v2"), time.Now().UTC().Add(time.Second)); err != nil {
+			t.Fatalf("SimulateEdit: %v", err)
+		}
+		drv.InjectError("upload", "*", backend.ErrPermissionDenied)
+
+		if err := coord.ResumeMapping(h.ctx, mp.ID); err == nil {
+			t.Fatal("expected ResumeMapping to return error when conflict-copy upload fails")
+		}
+		waitForState(t, coord, mp.ID, engine.StateDegraded, 10*time.Second)
+
+		// Even though conflict-copy upload failed, doc.txt MUST already hold remote-v2 and updated Base.
+		if loc, ok := readLocalFile(t, mp.LocalRoot, "doc.txt"); !ok || loc != "remote-v2" {
+			t.Fatalf("expected doc.txt locally updated to remote-v2, got %q (ok=%v)", loc, ok)
+		}
+		baseDoc, err := h.store.GetEntry(h.ctx, mp.ID, "doc.txt")
+		if err != nil || baseDoc.Size != int64(len("remote-v2")) {
+			t.Fatalf("expected Base[doc.txt] updated to remote-v2, got %+v (err=%v)", baseDoc, err)
+		}
+
+		// Clear upload error and retry: must converge with zero conflicts.
+		drv.ClearError("upload", "*")
+		if err := coord.RetryAll(h.ctx); err != nil {
+			t.Fatalf("RetryAll: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if conflicts, err := h.store.ListConflicts(h.ctx, mp.ID, ""); err != nil || len(conflicts) != 0 {
+			t.Fatalf("expected 0 spurious conflicts on retry, got %+v (err=%v)", conflicts, err)
+		}
+		var foundCopy bool
+		for _, e := range drv.Snapshot() {
+			if strings.HasPrefix(e.RelPath, "doc (conflict testhost ") {
+				b, ok := readRemoteBytes(t, drv, e.RelPath)
+				if ok && string(b) == "local-v2" {
+					foundCopy = true
+				}
+			}
+		}
+		if !foundCopy {
+			t.Fatalf("expected conflict copy uploaded on retry, snapshot=%+v", drv.Snapshot())
+		}
+	})
+}
+
+type closableWatchStore struct {
+	*mockdrive.MockDrive
+	mu         sync.Mutex
+	calls      int
+	watchCh    chan backend.ChangeEvent
+	errOnRetry bool
+}
+
+func (s *closableWatchStore) WatchChanges(ctx context.Context) (<-chan backend.ChangeEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.calls == 1 {
+		return s.watchCh, nil
+	}
+	if s.errOnRetry {
+		return nil, errors.New("watch closed")
+	}
+	return s.MockDrive.WatchChanges(ctx)
+}
+
+func TestEngine_WatchChangesCloseFallsBackToPolling(t *testing.T) {
+	h := newTestHarness(t)
+	localRoot := filepath.Join(h.t.TempDir(), "poll-fb")
+	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	acct, err := h.store.CreateAccount(h.ctx, state.Account{ID: "acc-fb", Provider: "mockdrive", CredentialKey: "k"})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	mp, err := h.store.CreateMapping(h.ctx, state.Mapping{
+		ID:              "map-poll-fb",
+		AccountID:       acct.ID,
+		LocalRoot:       localRoot,
+		Mode:            state.ModeTwoWay,
+		PollIntervalSec: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+
+	drv := mockdrive.New(defaultCaps())
+	watchCh := make(chan backend.ChangeEvent)
+	wrapped := &closableWatchStore{
+		MockDrive:  drv,
+		watchCh:    watchCh,
+		errOnRetry: true,
+	}
+	h.setRemoteStore(mp.ID, wrapped)
+
+	coord := h.newCoordinator()
+	if err := coord.Start(h.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = coord.Stop(context.Background()) }()
+	waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+	// Simulate remote WatchChanges stream dropping mid-session.
+	close(watchCh)
+	time.Sleep(150 * time.Millisecond)
+
+	if _, err := drv.SimulateEdit("after-close.txt", []byte("from-fallback-poll"), time.Now().UTC()); err != nil {
+		t.Fatalf("SimulateEdit: %v", err)
+	}
+
+	waitUntil(t, 5*time.Second, "fallback polling downloads remote edit after WatchChanges closed", func() bool {
+		loc, ok := readLocalFile(t, mp.LocalRoot, "after-close.txt")
+		return ok && loc == "from-fallback-poll"
+	})
+}
+
+type blockingListStore struct {
+	*mockdrive.MockDrive
+	enteredOnce sync.Once
+	enteredCh   chan struct{}
+	unblockCh   chan struct{}
+}
+
+func (s *blockingListStore) List(ctx context.Context, remoteRelRoot string) ([]backend.RemoteEntry, error) {
+	s.enteredOnce.Do(func() {
+		close(s.enteredCh)
+	})
+	// Intentionally ignore ctx to simulate a wedged backend call and exercise Stop(ctx) timeout.
+	<-s.unblockCh
+	return s.MockDrive.List(ctx, remoteRelRoot)
+}
+
+func TestEngine_StopHonorsContextDeadline(t *testing.T) {
+	h := newTestHarness(t)
+	_, mp, drv := h.createAccountAndMapping("acc-stop", "map-stop-ctx", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+	blocked := &blockingListStore{
+		MockDrive: drv,
+		enteredCh: make(chan struct{}),
+		unblockCh: make(chan struct{}),
+	}
+	h.setRemoteStore(mp.ID, blocked)
+
+	coord := h.newCoordinator()
+	if err := coord.Start(h.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		select {
+		case <-blocked.unblockCh:
+		default:
+			close(blocked.unblockCh)
+		}
+		_ = coord.Stop(context.Background())
+	}()
+
+	select {
+	case <-blocked.enteredCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for wedged List call")
+	}
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := coord.Stop(stopCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop(stopCtx) err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Stop(stopCtx) blocked too long: %s", elapsed)
+	}
+}
+
+func TestEngine_UploadDirTreeSkipsIgnoredAndTempFiles(t *testing.T) {
+	t.Run("auto_rename directory conflict skips ignored and staging temp files", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-ign-dir", "map-ign-dir", state.ModeTwoWay, state.PolicyAutoRename, false, defaultCaps())
+
+		if err := h.store.SetIgnoreRules(h.ctx, mp.ID, []state.IgnoreRule{
+			{Pattern: "ignored_sub/"},
+		}); err != nil {
+			t.Fatalf("SetIgnoreRules: %v", err)
+		}
+
+		// Concurrent unbaselined dir vs file creation forces AutoRenameLocalConflict -> uploadDirTree.
+		writeLocalFile(t, mp.LocalRoot, "bundle/keep.txt", "keep-me")
+		writeLocalFile(t, mp.LocalRoot, "bundle/.DS_Store", "finder")
+		writeLocalFile(t, mp.LocalRoot, "bundle/~$draft.docx", "lock")
+		writeLocalFile(t, mp.LocalRoot, "bundle/.insync-alt.tmp.999", "tmp")
+		writeLocalFile(t, mp.LocalRoot, "bundle/ignored_sub/secret.txt", "secret")
+		if _, err := drv.SimulateEdit("bundle", []byte("remote-file-replacing-dir"), time.Now().UTC()); err != nil {
+			t.Fatalf("SimulateEdit(bundle): %v", err)
+		}
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		var foundKeep bool
+		for _, e := range drv.Snapshot() {
+			if strings.HasPrefix(e.RelPath, "bundle (conflict testhost ") {
+				if strings.HasSuffix(e.RelPath, "/keep.txt") {
+					foundKeep = true
+				}
+				if strings.Contains(e.RelPath, ".DS_Store") ||
+					strings.Contains(e.RelPath, "~$draft.docx") ||
+					strings.Contains(e.RelPath, ".insync-alt.tmp.") ||
+					strings.Contains(e.RelPath, "ignored_sub") {
+					t.Fatalf("uploadDirTree uploaded ignored/temp entry: %q", e.RelPath)
+				}
+			}
+		}
+		if !foundKeep {
+			t.Fatalf("expected conflict dir keep.txt uploaded, snapshot=%+v", drv.Snapshot())
+		}
+	})
+
+	t.Run("resolveConflict keep_both directory skips ignored and staging temp files", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-ign-dir-q", "map-ign-dir-q", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+		if err := h.store.SetIgnoreRules(h.ctx, mp.ID, []state.IgnoreRule{
+			{Pattern: "ignored_sub/"},
+		}); err != nil {
+			t.Fatalf("SetIgnoreRules: %v", err)
+		}
+
+		writeLocalFile(t, mp.LocalRoot, "pkg/keep.txt", "keep-me")
+		writeLocalFile(t, mp.LocalRoot, "pkg/.DS_Store", "finder")
+		writeLocalFile(t, mp.LocalRoot, "pkg/~$draft.docx", "lock")
+		writeLocalFile(t, mp.LocalRoot, "pkg/.insync-alt.tmp.999", "tmp")
+		writeLocalFile(t, mp.LocalRoot, "pkg/ignored_sub/secret.txt", "secret")
+		if _, err := drv.SimulateEdit("pkg", []byte("remote-file"), time.Now().UTC()); err != nil {
+			t.Fatalf("SimulateEdit(pkg): %v", err)
+		}
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateConflict, 10*time.Second)
+
+		conflicts, err := h.store.ListConflicts(h.ctx, mp.ID, state.ConflictPending)
+		if err != nil || len(conflicts) != 1 {
+			t.Fatalf("expected 1 conflict, got %+v (err=%v)", conflicts, err)
+		}
+		if err := coord.ResolveConflict(h.ctx, conflicts[0].ID, "keep_both"); err != nil {
+			t.Fatalf("ResolveConflict(keep_both): %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		var foundKeep bool
+		for _, e := range drv.Snapshot() {
+			if strings.HasPrefix(e.RelPath, "pkg (conflict testhost ") {
+				if strings.HasSuffix(e.RelPath, "/keep.txt") {
+					foundKeep = true
+				}
+				if strings.Contains(e.RelPath, ".DS_Store") ||
+					strings.Contains(e.RelPath, "~$draft.docx") ||
+					strings.Contains(e.RelPath, ".insync-alt.tmp.") ||
+					strings.Contains(e.RelPath, "ignored_sub") {
+					t.Fatalf("uploadDirTree uploaded ignored/temp entry: %q", e.RelPath)
+				}
+			}
+		}
+		if !foundKeep {
+			t.Fatalf("expected conflict dir keep.txt uploaded, snapshot=%+v", drv.Snapshot())
+		}
+	})
+}
+
+type statInterceptStore struct {
+	*mockdrive.MockDrive
+	mu       sync.Mutex
+	statHook func(relPath string) error
+}
+
+func (s *statInterceptStore) Stat(ctx context.Context, remoteRelPath string) (backend.RemoteEntry, error) {
+	s.mu.Lock()
+	hook := s.statHook
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(remoteRelPath); err != nil {
+			return backend.RemoteEntry{}, err
+		}
+	}
+	return s.MockDrive.Stat(ctx, remoteRelPath)
+}
+
+func TestEngine_ExistsOnEither_PropagatesErrors_And_CaseFolds(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 23, 14, 5, 9, 0, time.UTC)
+
+	t.Run("propagates non-ErrNotFound Stat errors", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-ex-err", "map-ex-err", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+		wrapped := &statInterceptStore{MockDrive: drv}
+		h.setRemoteStore(mp.ID, wrapped)
+
+		writeLocalFile(t, mp.LocalRoot, "doc.txt", "base")
+		coord := h.newCoordinator(func(o *engine.Options) {
+			o.Now = func() time.Time { return fixedNow }
+		})
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if err := coord.PauseMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("PauseMapping: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StatePaused, 5*time.Second)
+
+		writeLocalFile(t, mp.LocalRoot, "doc.txt", "local-edit")
+		if _, err := drv.SimulateEdit("doc.txt", []byte("remote-edit"), fixedNow.Add(time.Second)); err != nil {
+			t.Fatalf("SimulateEdit: %v", err)
+		}
+		if err := coord.ResumeMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("ResumeMapping: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateConflict, 10*time.Second)
+
+		conflicts, err := h.store.ListConflicts(h.ctx, mp.ID, state.ConflictPending)
+		if err != nil || len(conflicts) != 1 {
+			t.Fatalf("expected 1 conflict, got %+v (err=%v)", conflicts, err)
+		}
+
+		wrapped.mu.Lock()
+		wrapped.statHook = func(relPath string) error {
+			if strings.Contains(relPath, "(conflict") {
+				return backend.ErrPermissionDenied
+			}
+			return nil
+		}
+		wrapped.mu.Unlock()
+
+		err = coord.ResolveConflict(h.ctx, conflicts[0].ID, "keep_both")
+		if !errors.Is(err, backend.ErrPermissionDenied) {
+			t.Fatalf("ResolveConflict(keep_both) err = %v, want ErrPermissionDenied", err)
+		}
+		if loc, ok := readLocalFile(t, mp.LocalRoot, "doc.txt"); !ok || loc != "local-edit" {
+			t.Fatalf("expected local doc.txt preserved after existsOnEither error, got %q (ok=%v)", loc, ok)
+		}
+		stillPending, err := h.store.ListConflicts(h.ctx, mp.ID, state.ConflictPending)
+		if err != nil || len(stillPending) != 1 {
+			t.Fatalf("expected conflict still pending after error, got %+v (err=%v)", stillPending, err)
+		}
+	})
+
+	t.Run("retries transient Stat error and appends _2 on case-folded remote collision", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-ex-cf", "map-ex-cf", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+		var statAttempts atomic.Int32
+		wrapped := &statInterceptStore{
+			MockDrive: drv,
+			statHook: func(relPath string) error {
+				if strings.Contains(relPath, "(conflict") && statAttempts.Add(1) == 1 {
+					return backend.ErrTransient
+				}
+				return nil
+			},
+		}
+		h.setRemoteStore(mp.ID, wrapped)
+
+		writeLocalFile(t, mp.LocalRoot, "doc.txt", "base")
+		coord := h.newCoordinator(func(o *engine.Options) {
+			o.CaseInsensitiveFS = boolPtr(true)
+			o.Now = func() time.Time { return fixedNow }
+		})
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if err := coord.PauseMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("PauseMapping: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StatePaused, 5*time.Second)
+
+		// Pre-create a different-casing conflict copy on CaseSensitive remote ("Doc (conflict ...).txt").
+		if _, err := drv.SimulateEdit("Doc (conflict testhost 2026-12-23 140509).txt", []byte("existing-upper-copy"), fixedNow); err != nil {
+			t.Fatalf("SimulateEdit existing upper copy: %v", err)
+		}
+		writeLocalFile(t, mp.LocalRoot, "doc.txt", "local-edit")
+		if _, err := drv.SimulateEdit("doc.txt", []byte("remote-edit"), fixedNow.Add(time.Second)); err != nil {
+			t.Fatalf("SimulateEdit doc.txt: %v", err)
+		}
+
+		if err := coord.ResumeMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("ResumeMapping: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateConflict, 10*time.Second)
+
+		conflicts, err := h.store.ListConflicts(h.ctx, mp.ID, state.ConflictPending)
+		if err != nil || len(conflicts) != 1 {
+			t.Fatalf("expected 1 conflict, got %+v (err=%v)", conflicts, err)
+		}
+
+		if err := coord.ResolveConflict(h.ctx, conflicts[0].ID, "keep_both"); err != nil {
+			t.Fatalf("ResolveConflict(keep_both): %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if statAttempts.Load() < 2 {
+			t.Fatalf("expected transient Stat error retry, attempts=%d", statAttempts.Load())
+		}
+		wantSuffixed := "doc (conflict testhost 2026-12-23 140509)_2.txt"
+		if b, ok := readRemoteBytes(t, drv, wantSuffixed); !ok || string(b) != "local-edit" {
+			t.Fatalf("expected case-folded collision copy %q on remote, got %q (ok=%v, snap=%+v)", wantSuffixed, string(b), ok, drv.Snapshot())
+		}
+	})
+}

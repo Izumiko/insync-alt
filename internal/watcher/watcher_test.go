@@ -1091,3 +1091,185 @@ func TestWatcher_PendingRenameVanishAndSubdirDelete(t *testing.T) {
 		}
 	})
 }
+
+func TestWatcher_ContinuousWriteFlood_AllowsCloseAndFlushesOverdue(t *testing.T) {
+	root := t.TempDir()
+	debounce := 80 * time.Millisecond
+	w, err := New(root, nil, debounce)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := w.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// Create settled.txt once; it must settle and flush even while churn.txt is flooded continuously.
+	settledPath := filepath.Join(root, "settled.txt")
+	if err := os.WriteFile(settledPath, []byte("stable-payload"), 0o644); err != nil {
+		t.Fatalf("WriteFile(settled.txt): %v", err)
+	}
+
+	churnPath := filepath.Join(root, "churn.txt")
+	stopFlood := make(chan struct{})
+	floodDone := make(chan struct{})
+	go func() {
+		defer close(floodDone)
+		for i := 0; ; i++ {
+			select {
+			case <-stopFlood:
+				return
+			default:
+			}
+			_ = os.WriteFile(churnPath, []byte{byte(i)}, 0o644)
+			// Also inject raw fsnotify events to guarantee zero select idle gaps in run().
+			w.fswMu.Lock()
+			if !w.fswClosed && len(w.fswEventsQ) < w.maxFSWQueue {
+				w.fswEventsQ = append(w.fswEventsQ, fsnotify.Event{Name: churnPath, Op: fsnotify.Write})
+			}
+			w.fswMu.Unlock()
+			w.signalFSW()
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	defer func() {
+		close(stopFlood)
+		<-floodDone
+	}()
+
+	ev, _ := waitForMatchingEvent(t, w.Events(), 3*time.Second, func(e Event) bool {
+		return e.RelPath == "settled.txt"
+	})
+	if ev.Kind != EventCreate && ev.Kind != EventModify {
+		t.Fatalf("unexpected settled.txt event kind: %+v", ev)
+	}
+
+	// Close() must return promptly even under continuous event churn.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- w.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() starved under continuous event flood")
+	}
+}
+
+func TestWatcher_QueueOverflowEmitsScanWarningAndHonorsContextCancel(t *testing.T) {
+	t.Run("queue overflow emits ScanWarning", func(t *testing.T) {
+		root := t.TempDir()
+		w, err := New(root, nil, 50*time.Millisecond)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		w.maxFSWQueue = 2
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		w.startFSWPump()
+		if err := w.walkAndWatch(ctx, w.absRoot, "", false, time.Time{}); err != nil {
+			_ = w.Close()
+			t.Fatalf("walkAndWatch: %v", err)
+		}
+
+		// Push more events than maxFSWQueue before run() begins draining.
+		dummy := filepath.Join(root, "burst.txt")
+		for i := 0; i < 10; i++ {
+			select {
+			case w.fsw.Events <- fsnotify.Event{Name: dummy, Op: fsnotify.Write}:
+			case <-time.After(time.Second):
+				_ = w.Close()
+				t.Fatal("timed out sending to fsnotify.Events")
+			}
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			w.fswMu.Lock()
+			ov := w.fswEventsOverflow
+			w.fswMu.Unlock()
+			if ov {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		w.mu.Lock()
+		w.started = true
+		w.wg.Add(1)
+		w.mu.Unlock()
+		go w.run(ctx)
+		defer func() { _ = w.Close() }()
+
+		select {
+		case warn, ok := <-w.Warnings():
+			if !ok {
+				t.Fatal("Warnings channel closed without overflow warning")
+			}
+			if !strings.Contains(warn.Reason, "overflow") {
+				t.Fatalf("unexpected warning reason %q, want overflow", warn.Reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for overflow ScanWarning")
+		}
+	})
+
+	t.Run("context cancel stops run promptly under churn", func(t *testing.T) {
+		root := t.TempDir()
+		w, err := New(root, nil, 50*time.Millisecond)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := w.Start(ctx); err != nil {
+			cancel()
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		churnPath := filepath.Join(root, "cancel_churn.txt")
+		stopFlood := make(chan struct{})
+		floodDone := make(chan struct{})
+		go func() {
+			defer close(floodDone)
+			for {
+				select {
+				case <-stopFlood:
+					return
+				default:
+				}
+				w.fswMu.Lock()
+				if !w.fswClosed && len(w.fswEventsQ) < w.maxFSWQueue {
+					w.fswEventsQ = append(w.fswEventsQ, fsnotify.Event{Name: churnPath, Op: fsnotify.Write})
+				}
+				w.fswMu.Unlock()
+				w.signalFSW()
+				time.Sleep(time.Millisecond)
+			}
+		}()
+		defer func() {
+			close(stopFlood)
+			<-floodDone
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+
+		select {
+		case _, ok := <-w.Events():
+			if ok {
+				for range w.Events() {
+				}
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("watcher.run() did not exit promptly after ctx cancel under churn")
+		}
+	})
+}

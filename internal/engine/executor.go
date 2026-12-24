@@ -36,10 +36,25 @@ type executorDeps struct {
 	batch             *state.BatchWriter
 	bus               *ProgressBus
 	backoff           BackoffPolicy
+	matcher           *ignore.Matcher
 	workerCount       int
 	hostname          string
 	caseInsensitiveFS bool
 	now               func() time.Time
+}
+
+type stagedBaseTree struct {
+	origRoot string
+	entries  []state.Entry
+}
+
+type swapMoveRecord struct {
+	isLocal    bool
+	fromRel    string
+	toRel      string
+	isDir      bool
+	prevFrom   []state.Entry
+	upsertedTo []string
 }
 
 type executionSession struct {
@@ -48,11 +63,15 @@ type executionSession struct {
 	remoteRoot string
 	remote     backend.RemoteStore
 
-	mu              sync.Mutex
-	baseMap         map[string]state.Entry
-	stagedBaseTrees map[string][]state.Entry
-	needsRescan     bool
-	unsyncWarnings  map[string]string
+	mu                  sync.Mutex
+	baseMap             map[string]state.Entry
+	stagedBaseTrees     map[string]stagedBaseTree
+	deferredSwapDeletes map[string]struct{}
+	swapJournal         []swapMoveRecord
+	committedDownloads  map[string]backend.RemoteEntry
+	committedMkdirs     map[string]bool
+	needsRescan         bool
+	unsyncWarnings      map[string]string
 }
 
 func newExecutionSession(
@@ -70,20 +89,31 @@ func newExecutionSession(
 		unsyncWarnings = make(map[string]string)
 	}
 	return &executionSession{
-		deps:            deps,
-		mapping:         mapping,
-		remoteRoot:      normalizeRemoteRoot(mapping.RemoteRoot),
-		remote:          remote,
-		baseMap:         baseMap,
-		stagedBaseTrees: make(map[string][]state.Entry),
-		unsyncWarnings:  unsyncWarnings,
+		deps:                deps,
+		mapping:             mapping,
+		remoteRoot:          normalizeRemoteRoot(mapping.RemoteRoot),
+		remote:              remote,
+		baseMap:             baseMap,
+		stagedBaseTrees:     make(map[string]stagedBaseTree),
+		deferredSwapDeletes: make(map[string]struct{}),
+		committedDownloads:  make(map[string]backend.RemoteEntry),
+		committedMkdirs:     make(map[string]bool),
+		unsyncWarnings:      unsyncWarnings,
 	}
 }
 
-func (s *executionSession) execute(ctx context.Context, actions []planner.Action) (bool, error) {
+func (s *executionSession) execute(ctx context.Context, actions []planner.Action) (needsRescan bool, err error) {
 	defer func() {
-		_ = s.deps.batch.Flush(context.Background())
+		if err != nil && s.hasActiveSwap() {
+			if rbErr := s.rollbackSwap(); rbErr != nil {
+				err = errors.Join(err, rbErr)
+			}
+		}
+		if flushErr := s.deps.batch.Flush(context.Background()); flushErr != nil {
+			err = errors.Join(err, fmt.Errorf("flush batch: %w", flushErr))
+		}
 		s.deps.bus.ClearMappingTransfers(s.mapping.ID)
+		needsRescan = s.needsRescan
 	}()
 
 	var transferBatch []planner.Action
@@ -214,6 +244,14 @@ func (s *executionSession) markNeedsRescan() {
 
 func (s *executionSession) executeMkdirLocal(ctx context.Context, act planner.Action) error {
 	dirAbs := localAbsPath(s.mapping.LocalRoot, act.RelPath)
+	s.mu.Lock()
+	alreadyDone := s.committedMkdirs[act.RelPath]
+	s.mu.Unlock()
+	if alreadyDone {
+		if info, err := os.Stat(dirAbs); err == nil && info.IsDir() {
+			return nil
+		}
+	}
 	if err := os.MkdirAll(dirAbs, 0o755); err != nil {
 		return fmt.Errorf("mkdir local %q: %w", act.RelPath, err)
 	}
@@ -391,26 +429,55 @@ func (s *executionSession) executeUpload(ctx context.Context, relPath string) er
 }
 
 func (s *executionSession) executeDownload(ctx context.Context, remoteRelPath, localRelPath string, hint *backend.RemoteEntry) error {
-	remPath := joinRemoteRel(s.remoteRoot, remoteRelPath)
 	dstPath := localAbsPath(s.mapping.LocalRoot, localRelPath)
-	defer s.deps.bus.CompleteTransfer(s.mapping.ID, localRelPath)
+	if remoteRelPath == localRelPath {
+		s.mu.Lock()
+		committed, ok := s.committedDownloads[localRelPath]
+		s.mu.Unlock()
+		if ok && (hint == nil || (committed.RemoteID == hint.RemoteID && committed.ETag == hint.ETag)) {
+			if _, statErr := os.Lstat(dstPath); statErr == nil {
+				return nil
+			}
+		}
+	}
 
-	var (
-		remEntry       backend.RemoteEntry
-		downloadedHash string
-		bytesWritten   int64
-	)
+	tmpPath, remEntry, downloadedHash, bytesWritten, err := s.downloadToVerifiedTemp(ctx, remoteRelPath, localRelPath, hint)
+	if err != nil {
+		return fmt.Errorf("download %q -> %q: %w", remoteRelPath, localRelPath, err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	err := withRetry(ctx, s.deps.backoff, func() error {
-		tmpPath := filepath.Join(s.mapping.LocalRoot, ".insync-alt.tmp."+uuid.NewString())
+	if err := s.commitDownloadedTemp(tmpPath, dstPath, localRelPath); err != nil {
+		return fmt.Errorf("download %q -> %q: %w", remoteRelPath, localRelPath, err)
+	}
+	cleanupTmp = false
+	return s.upsertDownloadedBase(ctx, localRelPath, dstPath, remEntry, downloadedHash, bytesWritten)
+}
+
+func (s *executionSession) downloadToVerifiedTemp(
+	ctx context.Context,
+	remoteRelPath string,
+	progressRelPath string,
+	hint *backend.RemoteEntry,
+) (tmpPath string, remEntry backend.RemoteEntry, downloadedHash string, bytesWritten int64, err error) {
+	remPath := joinRemoteRel(s.remoteRoot, remoteRelPath)
+	defer s.deps.bus.CompleteTransfer(s.mapping.ID, progressRelPath)
+
+	err = withRetry(ctx, s.deps.backoff, func() error {
+		candTmp := filepath.Join(s.mapping.LocalRoot, ".insync-alt.tmp."+uuid.NewString())
 		cleanupTmp := true
 		defer func() {
 			if cleanupTmp {
-				_ = os.Remove(tmpPath)
+				_ = os.Remove(candTmp)
 			}
 		}()
 
-		f, openErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		f, openErr := os.OpenFile(candTmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if openErr != nil {
 			return openErr
 		}
@@ -423,7 +490,7 @@ func (s *executionSession) executeDownload(ctx context.Context, remoteRelPath, l
 			}
 			s.deps.bus.PublishProgress(TransferItemProgress{
 				MappingID:        s.mapping.ID,
-				RelPath:          localRelPath,
+				RelPath:          progressRelPath,
 				Direction:        "download",
 				BytesTransferred: written,
 				TotalBytes:       total,
@@ -447,27 +514,63 @@ func (s *executionSession) executeDownload(ctx context.Context, remoteRelPath, l
 			return fmt.Errorf("download sha256 mismatch for %q: %w", remoteRelPath, backend.ErrTransient)
 		}
 
-		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-			return err
-		}
-
-		// If an NFD alias exists on disk at a different raw byte path, remove it once tmp is verified.
-		if existing, exErr := resolveExistingLocalPath(s.mapping.LocalRoot, localRelPath); exErr == nil && existing != dstPath {
-			_ = os.Remove(existing)
-		}
-		if err := os.Rename(tmpPath, dstPath); err != nil {
-			return err
-		}
 		cleanupTmp = false
+		tmpPath = candTmp
 		remEntry = meta
 		downloadedHash = sum
 		bytesWritten = cw.n
 		return nil
 	})
-	if err != nil {
-		return fmt.Errorf("download %q -> %q: %w", remoteRelPath, localRelPath, err)
+	return tmpPath, remEntry, downloadedHash, bytesWritten, err
+}
+
+func (s *executionSession) commitDownloadedTemp(tmpPath, dstPath, localRelPath string) error {
+	existing, exErr := resolveExistingLocalPath(s.mapping.LocalRoot, localRelPath)
+	if exErr != nil && !errors.Is(exErr, os.ErrNotExist) {
+		return exErr
 	}
 
+	var backupPath string
+	if exErr == nil && existing != dstPath {
+		backupPath = filepath.Join(s.mapping.LocalRoot, ".insync-alt.tmp."+uuid.NewString())
+		if err := os.Rename(existing, backupPath); err != nil {
+			return err
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		if backupPath != "" {
+			_ = os.Rename(backupPath, existing)
+		}
+		return err
+	}
+
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		if backupPath != "" {
+			_ = os.Rename(backupPath, existing)
+		}
+		return err
+	}
+
+	if backupPath != "" {
+		if err := os.Remove(backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := removeEmptyAliasParents(s.mapping.LocalRoot, existing, dstPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *executionSession) upsertDownloadedBase(
+	ctx context.Context,
+	localRelPath string,
+	dstPath string,
+	remEntry backend.RemoteEntry,
+	downloadedHash string,
+	bytesWritten int64,
+) error {
 	info, err := os.Stat(dstPath)
 	if err != nil {
 		return fmt.Errorf("stat downloaded %q: %w", localRelPath, err)
@@ -499,6 +602,40 @@ func (s *executionSession) executeDownload(ctx context.Context, remoteRelPath, l
 	return s.upsertBase(ctx, entry)
 }
 
+func removeEmptyAliasParents(localRoot, existingPath, dstPath string) error {
+	cleanRoot := filepath.Clean(localRoot)
+	curEx := filepath.Dir(filepath.Clean(existingPath))
+	curDst := filepath.Dir(filepath.Clean(dstPath))
+	for curEx != cleanRoot && strings.HasPrefix(curEx, cleanRoot+string(filepath.Separator)) {
+		if curEx == curDst {
+			break
+		}
+		if infoEx, e1 := os.Lstat(curEx); e1 == nil {
+			if infoDst, e2 := os.Lstat(curDst); e2 == nil && os.SameFile(infoEx, infoDst) {
+				break
+			}
+		}
+		entries, err := os.ReadDir(curEx)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				curEx = filepath.Dir(curEx)
+				curDst = filepath.Dir(curDst)
+				continue
+			}
+			return err
+		}
+		if len(entries) != 0 {
+			break
+		}
+		if err := os.Remove(curEx); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		curEx = filepath.Dir(curEx)
+		curDst = filepath.Dir(curDst)
+	}
+	return nil
+}
+
 func (s *executionSession) executeMoveLocal(ctx context.Context, act planner.Action) error {
 	fromStaging := isStagingRelPath(act.RelPath)
 	toStaging := isStagingRelPath(act.TargetRelPath)
@@ -508,13 +645,20 @@ func (s *executionSession) executeMoveLocal(ctx context.Context, act planner.Act
 		return fmt.Errorf("resolve local move source %q: %w", act.RelPath, err)
 	}
 	dstAbs := localAbsPath(s.mapping.LocalRoot, act.TargetRelPath)
+	if toStaging {
+		if _, statErr := os.Lstat(dstAbs); statErr == nil {
+			return fmt.Errorf("swap staging path %q already exists", act.TargetRelPath)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("stat swap staging path %q: %w", act.TargetRelPath, statErr)
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
 		return fmt.Errorf("mkdir local move parent %q: %w", act.TargetRelPath, err)
 	}
 
 	var staged []state.Entry
-	if act.IsDir && toStaging {
-		staged = s.snapshotBaseSubtree(act.RelPath)
+	if !fromStaging {
+		staged = s.snapshotBaseEntries(act.RelPath, act.IsDir)
 	}
 
 	if err := os.Rename(srcAbs, dstAbs); err != nil {
@@ -522,17 +666,37 @@ func (s *executionSession) executeMoveLocal(ctx context.Context, act planner.Act
 	}
 
 	if toStaging {
-		if act.IsDir {
-			s.mu.Lock()
-			s.stagedBaseTrees[act.TargetRelPath] = staged
-			s.mu.Unlock()
-			for _, oldEntry := range staged {
-				if err := s.deleteBase(ctx, oldEntry.RelPath); err != nil {
-					return err
-				}
-			}
+		s.mu.Lock()
+		s.stagedBaseTrees[act.TargetRelPath] = stagedBaseTree{
+			origRoot: act.RelPath,
+			entries:  staged,
 		}
+		s.swapJournal = append(s.swapJournal, swapMoveRecord{
+			isLocal:  true,
+			fromRel:  act.RelPath,
+			toRel:    act.TargetRelPath,
+			isDir:    act.IsDir,
+			prevFrom: staged,
+		})
+		s.mu.Unlock()
+		s.deferDeleteBaseEntries(staged)
 		return nil
+	}
+
+	swapActive := s.hasActiveStagedSwap()
+	var journalIdx int
+	if swapActive {
+		var prevFrom []state.Entry
+		if !fromStaging {
+			prevFrom = staged
+		}
+		journalIdx = s.appendSwapRecord(swapMoveRecord{
+			isLocal:  true,
+			fromRel:  act.RelPath,
+			toRel:    act.TargetRelPath,
+			isDir:    act.IsDir,
+			prevFrom: prevFrom,
+		})
 	}
 
 	info, err := os.Stat(dstAbs)
@@ -545,12 +709,33 @@ func (s *executionSession) executeMoveLocal(ctx context.Context, act planner.Act
 	}
 
 	if act.IsDir {
-		return s.migrateMovedDirBase(ctx, act, fromStaging, true, fid, info.ModTime())
+		upserted, err := s.migrateMovedDirBase(ctx, act, fromStaging, true, fid, info.ModTime(), swapActive)
+		if swapActive && len(upserted) > 0 {
+			s.appendSwapUpserts(journalIdx, upserted)
+		}
+		if err != nil {
+			return err
+		}
+		if fromStaging {
+			return s.finishStagedSource(ctx, act.RelPath)
+		}
+		return nil
 	}
 
 	if !fromStaging && act.RelPath != act.TargetRelPath {
-		if err := s.deleteBase(ctx, act.RelPath); err != nil {
+		if swapActive {
+			s.deferDeleteBaseEntries(staged)
+		} else if err := s.deleteBase(ctx, act.RelPath); err != nil {
 			return err
+		}
+	}
+
+	var stagedTree stagedBaseTree
+	if fromStaging {
+		stagedTree, _ = s.peekStagedBaseTree(act.RelPath)
+		if act.Base == nil && len(stagedTree.entries) > 0 {
+			cp := stagedTree.entries[0]
+			act.Base = &cp
 		}
 	}
 
@@ -558,7 +743,16 @@ func (s *executionSession) executeMoveLocal(ctx context.Context, act planner.Act
 	entry.LocalFileID = fid
 	entry.Size = info.Size()
 	entry.LocalMtimeNS = toUnixNano(info.ModTime())
-	return s.upsertBase(ctx, entry)
+	if err := s.upsertBase(ctx, entry); err != nil {
+		return err
+	}
+	if swapActive {
+		s.appendSwapUpserts(journalIdx, []string{entry.RelPath})
+	}
+	if fromStaging {
+		return s.finishStagedSource(ctx, act.RelPath)
+	}
+	return nil
 }
 
 func (s *executionSession) executeMoveRemote(ctx context.Context, act planner.Action) error {
@@ -568,8 +762,8 @@ func (s *executionSession) executeMoveRemote(ctx context.Context, act planner.Ac
 	remTo := joinRemoteRel(s.remoteRoot, act.TargetRelPath)
 
 	var staged []state.Entry
-	if act.IsDir && toStaging {
-		staged = s.snapshotBaseSubtree(act.RelPath)
+	if !fromStaging {
+		staged = s.snapshotBaseEntries(act.RelPath, act.IsDir)
 	}
 
 	remEntry, err := s.moveRemoteWithFallback(ctx, remFrom, remTo, act.IsDir)
@@ -578,32 +772,69 @@ func (s *executionSession) executeMoveRemote(ctx context.Context, act planner.Ac
 	}
 
 	if toStaging {
-		if act.IsDir {
-			s.mu.Lock()
-			s.stagedBaseTrees[act.TargetRelPath] = staged
-			s.mu.Unlock()
-			for _, oldEntry := range staged {
-				if err := s.deleteBase(ctx, oldEntry.RelPath); err != nil {
-					return err
-				}
-			}
+		s.mu.Lock()
+		s.stagedBaseTrees[act.TargetRelPath] = stagedBaseTree{
+			origRoot: act.RelPath,
+			entries:  staged,
 		}
+		s.swapJournal = append(s.swapJournal, swapMoveRecord{
+			isLocal:  false,
+			fromRel:  act.RelPath,
+			toRel:    act.TargetRelPath,
+			isDir:    act.IsDir,
+			prevFrom: staged,
+		})
+		s.mu.Unlock()
+		s.deferDeleteBaseEntries(staged)
 		return nil
 	}
 
+	swapActive := s.hasActiveStagedSwap()
+	var journalIdx int
+	if swapActive {
+		var prevFrom []state.Entry
+		if !fromStaging {
+			prevFrom = staged
+		}
+		journalIdx = s.appendSwapRecord(swapMoveRecord{
+			isLocal:  false,
+			fromRel:  act.RelPath,
+			toRel:    act.TargetRelPath,
+			isDir:    act.IsDir,
+			prevFrom: prevFrom,
+		})
+	}
+
 	if act.IsDir {
-		if err := s.migrateMovedDirBase(ctx, act, fromStaging, false, remEntry.RemoteID, remEntry.ModTime); err != nil {
+		upserted, err := s.migrateMovedDirBase(ctx, act, fromStaging, false, remEntry.RemoteID, remEntry.ModTime, swapActive)
+		if swapActive && len(upserted) > 0 {
+			s.appendSwapUpserts(journalIdx, upserted)
+		}
+		if err != nil {
 			return err
 		}
 		if !s.remote.Capabilities().SupportsHash {
 			s.refreshMovedRemoteDirETags(ctx, act.TargetRelPath, remTo)
 		}
+		if fromStaging {
+			return s.finishStagedSource(ctx, act.RelPath)
+		}
 		return nil
 	}
 
 	if !fromStaging && act.RelPath != act.TargetRelPath {
-		if err := s.deleteBase(ctx, act.RelPath); err != nil {
+		if swapActive {
+			s.deferDeleteBaseEntries(staged)
+		} else if err := s.deleteBase(ctx, act.RelPath); err != nil {
 			return err
+		}
+	}
+
+	if fromStaging {
+		stagedTree, _ := s.peekStagedBaseTree(act.RelPath)
+		if act.Base == nil && len(stagedTree.entries) > 0 {
+			cp := stagedTree.entries[0]
+			act.Base = &cp
 		}
 	}
 
@@ -614,7 +845,16 @@ func (s *executionSession) executeMoveRemote(ctx context.Context, act planner.Ac
 	if remEntry.ContentHash != "" {
 		entry.ContentHash = remEntry.ContentHash
 	}
-	return s.upsertBase(ctx, entry)
+	if err := s.upsertBase(ctx, entry); err != nil {
+		return err
+	}
+	if swapActive {
+		s.appendSwapUpserts(journalIdx, []string{entry.RelPath})
+	}
+	if fromStaging {
+		return s.finishStagedSource(ctx, act.RelPath)
+	}
+	return nil
 }
 
 func (s *executionSession) moveRemoteWithFallback(ctx context.Context, remFrom, remTo string, isDir bool) (backend.RemoteEntry, error) {
@@ -731,11 +971,63 @@ func (s *executionSession) executeAutoRenameLocalConflict(ctx context.Context, a
 		return fmt.Errorf("resolve auto-rename local source %q: %w", act.RelPath, err)
 	}
 	dstAbs := localAbsPath(s.mapping.LocalRoot, act.TargetRelPath)
-	if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(srcAbs, dstAbs); err != nil {
-		return fmt.Errorf("rename local conflict %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
+
+	remoteAtSamePath := act.Remote != nil &&
+		(act.Remote.RelPath == act.RelPath || act.Remote.RelPath == joinRemoteRel(s.remoteRoot, act.RelPath))
+	if act.ConflictKind == planner.ConflictLocalEditRemoteEdit && remoteAtSamePath {
+		if !act.Remote.IsDir {
+			tmpPath, remEntry, dlHash, bytesWritten, dlErr := s.downloadToVerifiedTemp(ctx, act.RelPath, act.RelPath, act.Remote)
+			if dlErr != nil {
+				return fmt.Errorf("download remote %q before auto-rename: %w", act.RelPath, dlErr)
+			}
+			cleanupTmp := true
+			defer func() {
+				if cleanupTmp {
+					_ = os.Remove(tmpPath)
+				}
+			}()
+
+			if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
+				return err
+			}
+			if err := os.Rename(srcAbs, dstAbs); err != nil {
+				return fmt.Errorf("rename local conflict %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
+			}
+			dstRelAbs := localAbsPath(s.mapping.LocalRoot, act.RelPath)
+			if err := s.commitDownloadedTemp(tmpPath, dstRelAbs, act.RelPath); err != nil {
+				_ = os.Rename(dstAbs, srcAbs)
+				return fmt.Errorf("commit remote %q after auto-rename: %w", act.RelPath, err)
+			}
+			cleanupTmp = false
+			if err := s.upsertDownloadedBase(ctx, act.RelPath, dstRelAbs, remEntry, dlHash, bytesWritten); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			s.committedDownloads[act.RelPath] = remEntry
+			s.mu.Unlock()
+		} else {
+			if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
+				return err
+			}
+			if err := os.Rename(srcAbs, dstAbs); err != nil {
+				return fmt.Errorf("rename local conflict %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
+			}
+			if err := s.executeMkdirLocal(ctx, planner.Action{RelPath: act.RelPath, IsDir: true, Remote: act.Remote}); err != nil {
+				_ = os.Remove(localAbsPath(s.mapping.LocalRoot, act.RelPath))
+				_ = os.Rename(dstAbs, srcAbs)
+				return err
+			}
+			s.mu.Lock()
+			s.committedMkdirs[act.RelPath] = true
+			s.mu.Unlock()
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
+			return err
+		}
+		if err := os.Rename(srcAbs, dstAbs); err != nil {
+			return fmt.Errorf("rename local conflict %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
+		}
 	}
 
 	if act.IsDir {
@@ -912,7 +1204,7 @@ func (s *executionSession) uploadDirTree(ctx context.Context, rootRel string) er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if d.Type()&fs.ModeSymlink != 0 || d.Type()&fs.ModeIrregular != 0 {
+		if isSpecialOrSymlink(d.Type()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -926,6 +1218,12 @@ func (s *executionSession) uploadDirTree(ctx context.Context, rootRel string) er
 		if err != nil {
 			return nil
 		}
+		if isIgnoredRel(s.deps.matcher, rel, d.IsDir()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
 			return s.executeMkdirRemote(ctx, planner.Action{RelPath: rel, IsDir: true})
 		}
@@ -935,6 +1233,182 @@ func (s *executionSession) uploadDirTree(ctx context.Context, rootRel string) er
 		}
 		return err
 	})
+}
+
+func (s *executionSession) snapshotBaseEntries(rootRel string, isDir bool) []state.Entry {
+	if isDir {
+		return s.snapshotBaseSubtree(rootRel)
+	}
+	if e, ok := s.getBase(rootRel); ok {
+		return []state.Entry{e}
+	}
+	return nil
+}
+
+func (s *executionSession) hasActiveSwap() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.stagedBaseTrees) > 0 || len(s.swapJournal) > 0
+}
+
+func (s *executionSession) hasActiveStagedSwap() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.stagedBaseTrees) > 0
+}
+
+func (s *executionSession) peekStagedBaseTree(stagingRel string) (stagedBaseTree, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.stagedBaseTrees[stagingRel]
+	return st, ok
+}
+
+func (s *executionSession) appendSwapRecord(rec swapMoveRecord) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.swapJournal = append(s.swapJournal, rec)
+	return len(s.swapJournal) - 1
+}
+
+func (s *executionSession) appendSwapUpserts(idx int, paths []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if idx >= 0 && idx < len(s.swapJournal) {
+		s.swapJournal[idx].upsertedTo = append(s.swapJournal[idx].upsertedTo, paths...)
+	}
+}
+
+func (s *executionSession) deferDeleteBaseEntries(entries []state.Entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range entries {
+		delete(s.baseMap, e.RelPath)
+		s.deferredSwapDeletes[e.RelPath] = struct{}{}
+	}
+}
+
+func (s *executionSession) finishStagedSource(ctx context.Context, stagingRel string) error {
+	s.mu.Lock()
+	delete(s.stagedBaseTrees, stagingRel)
+	remaining := len(s.stagedBaseTrees)
+	var toDelete []string
+	if remaining == 0 {
+		for rel := range s.deferredSwapDeletes {
+			if _, exists := s.baseMap[rel]; !exists {
+				toDelete = append(toDelete, rel)
+			}
+		}
+		clear(s.deferredSwapDeletes)
+		s.swapJournal = nil
+	}
+	s.mu.Unlock()
+
+	slices.Sort(toDelete)
+	for _, rel := range toDelete {
+		if err := s.deps.batch.EnqueueDelete(ctx, s.mapping.ID, rel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *executionSession) rollbackSwap() error {
+	s.mu.Lock()
+	journal := slices.Clone(s.swapJournal)
+	s.swapJournal = nil
+	clear(s.stagedBaseTrees)
+	clear(s.deferredSwapDeletes)
+	s.mu.Unlock()
+
+	if len(journal) == 0 {
+		return nil
+	}
+
+	bgCtx := context.Background()
+	var rbErrs []error
+
+	for i := len(journal) - 1; i >= 0; i-- {
+		rec := journal[i]
+		if rec.isLocal {
+			toAbs := localAbsPath(s.mapping.LocalRoot, rec.toRel)
+			fromAbs := localAbsPath(s.mapping.LocalRoot, rec.fromRel)
+			if err := os.MkdirAll(filepath.Dir(fromAbs), 0o755); err != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback mkdir %q: %w", rec.fromRel, err))
+				continue
+			}
+			if err := os.Rename(toAbs, fromAbs); err != nil && !errors.Is(err, os.ErrNotExist) {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback local move %q -> %q: %w", rec.toRel, rec.fromRel, err))
+				continue
+			}
+		} else {
+			rbCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+			err := s.rollbackRemoteMove(rbCtx, joinRemoteRel(s.remoteRoot, rec.toRel), joinRemoteRel(s.remoteRoot, rec.fromRel), rec.isDir)
+			cancel()
+			if err != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback remote move %q -> %q: %w", rec.toRel, rec.fromRel, err))
+				continue
+			}
+		}
+
+		for _, up := range rec.upsertedTo {
+			if err := s.deleteBase(bgCtx, up); err != nil {
+				rbErrs = append(rbErrs, err)
+			}
+		}
+		for _, prev := range rec.prevFrom {
+			if err := s.upsertBase(bgCtx, prev); err != nil {
+				rbErrs = append(rbErrs, err)
+			}
+		}
+	}
+
+	return errors.Join(rbErrs...)
+}
+
+func (s *executionSession) rollbackRemoteMove(ctx context.Context, remFrom, remTo string, isDir bool) error {
+	if s.remote.Capabilities().SupportsServerMove {
+		_, err := s.remote.Move(ctx, remFrom, remTo)
+		if errors.Is(err, backend.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if isDir {
+		return errors.New("server move unsupported for directory rollback")
+	}
+
+	tmpPath := filepath.Join(s.mapping.LocalRoot, ".insync-alt.tmp."+uuid.NewString())
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	dlMeta, err := s.remote.Download(ctx, remFrom, f, nil)
+	if err != nil {
+		if errors.Is(err, backend.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := s.remote.Upload(ctx, remTo, f, info.Size(), dlMeta.ModTime, nil); err != nil {
+		return err
+	}
+	delErr := s.remote.Delete(ctx, remFrom)
+	if errors.Is(delErr, backend.ErrNotFound) {
+		return nil
+	}
+	return delErr
 }
 
 func (s *executionSession) snapshotBaseSubtree(rootRel string) []state.Entry {
@@ -960,22 +1434,29 @@ func (s *executionSession) migrateMovedDirBase(
 	localMoved bool,
 	destRootID string,
 	destRootMtime time.Time,
-) error {
+	deferDeletes bool,
+) ([]string, error) {
 	var subtree []state.Entry
+	oldRoot := act.RelPath
 	if fromStaging {
-		s.mu.Lock()
-		subtree = s.stagedBaseTrees[act.RelPath]
-		delete(s.stagedBaseTrees, act.RelPath)
-		s.mu.Unlock()
+		st, _ := s.peekStagedBaseTree(act.RelPath)
+		subtree = st.entries
+		if st.origRoot != "" {
+			oldRoot = st.origRoot
+		}
 	} else {
 		subtree = s.snapshotBaseSubtree(act.RelPath)
 	}
 
 	now := s.deps.now().UTC()
 	if !fromStaging && act.RelPath != act.TargetRelPath {
-		for _, oldEntry := range subtree {
-			if err := s.deleteBase(ctx, oldEntry.RelPath); err != nil {
-				return err
+		if deferDeletes {
+			s.deferDeleteBaseEntries(subtree)
+		} else {
+			for _, oldEntry := range subtree {
+				if err := s.deleteBase(ctx, oldEntry.RelPath); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -989,24 +1470,19 @@ func (s *executionSession) migrateMovedDirBase(
 			rootEntry.RemoteID = destRootID
 			rootEntry.RemoteMtimeNS = toUnixNano(destRootMtime)
 		}
-		return s.upsertBase(ctx, rootEntry)
-	}
-
-	// Determine the original base root prefix stored inside subtree entries.
-	oldRoot := act.RelPath
-	if fromStaging && len(subtree) > 0 {
-		oldRoot = subtree[0].RelPath
-		for _, e := range subtree[1:] {
-			if len(e.RelPath) < len(oldRoot) {
-				oldRoot = e.RelPath
-			}
+		if err := s.upsertBase(ctx, rootEntry); err != nil {
+			return nil, err
 		}
+		return []string{rootEntry.RelPath}, nil
 	}
 
+	var upserted []string
+	var sawRoot bool
 	oldPrefix := oldRoot + "/"
 	for _, oldEntry := range subtree {
 		migrated := oldEntry
 		if oldEntry.RelPath == oldRoot {
+			sawRoot = true
 			migrated.RelPath = act.TargetRelPath
 			if localMoved {
 				migrated.LocalFileID = destRootID
@@ -1022,10 +1498,25 @@ func (s *executionSession) migrateMovedDirBase(
 		migrated.NormKey = pathutil.NormKey(migrated.RelPath)
 		migrated.UpdatedAt = now
 		if err := s.upsertBase(ctx, migrated); err != nil {
-			return err
+			return upserted, err
 		}
+		upserted = append(upserted, migrated.RelPath)
 	}
-	return nil
+	if !sawRoot {
+		rootEntry := buildMovedBaseEntry(s.mapping.ID, act, now)
+		if localMoved {
+			rootEntry.LocalFileID = destRootID
+			rootEntry.LocalMtimeNS = toUnixNano(destRootMtime)
+		} else {
+			rootEntry.RemoteID = destRootID
+			rootEntry.RemoteMtimeNS = toUnixNano(destRootMtime)
+		}
+		if err := s.upsertBase(ctx, rootEntry); err != nil {
+			return upserted, err
+		}
+		upserted = append(upserted, rootEntry.RelPath)
+	}
+	return upserted, nil
 }
 
 func (s *executionSession) refreshMovedRemoteDirETags(ctx context.Context, localDirRel, remDirRel string) {
@@ -1208,6 +1699,8 @@ func resolveExistingLocalPath(localRoot, relPath string) (string, error) {
 func resolveExistingCaseInsensitivePath(localRoot, relPath string) (string, error) {
 	if p, err := resolveExistingLocalPath(localRoot, relPath); err == nil {
 		return p, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	cur := localRoot
 	for _, seg := range strings.Split(relPath, "/") {

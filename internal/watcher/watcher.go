@@ -21,7 +21,10 @@ import (
 // DefaultDebounce is the default event coalescing window applied by Watcher.
 const DefaultDebounce = 500 * time.Millisecond
 
-const defaultStabilityWindow = 50 * time.Millisecond
+const (
+	defaultStabilityWindow = 50 * time.Millisecond
+	defaultMaxFSWQueue     = 16384
+)
 
 // EventKind identifies the coalesced filesystem change kind.
 type EventKind string
@@ -80,11 +83,14 @@ type Watcher struct {
 	pumpOnce     sync.Once
 	pumpWg       sync.WaitGroup
 
-	fswMu      sync.Mutex
-	fswEventsQ []fsnotify.Event
-	fswErrorsQ []error
-	fswClosed  bool
-	fswWake    chan struct{}
+	fswMu             sync.Mutex
+	fswEventsQ        []fsnotify.Event
+	fswErrorsQ        []error
+	fswEventsOverflow bool
+	fswErrorsOverflow bool
+	fswClosed         bool
+	fswWake           chan struct{}
+	maxFSWQueue       int
 
 	mu                sync.Mutex
 	started           bool
@@ -139,6 +145,7 @@ func New(localRoot string, matcher *ignore.Matcher, debounce time.Duration) (*Wa
 		warningsCh:        make(chan ScanWarning, 128),
 		stopCh:            make(chan struct{}),
 		fswWake:           make(chan struct{}, 1),
+		maxFSWQueue:       defaultMaxFSWQueue,
 		watchedDirs:       make(map[string]struct{}),
 		ignoredDirs:       make(map[string]struct{}),
 		knownFileID:       make(map[string]string),
@@ -238,6 +245,11 @@ func (w *Watcher) signalFSW() {
 func (w *Watcher) pumpFSW() {
 	defer w.pumpWg.Done()
 
+	maxQ := w.maxFSWQueue
+	if maxQ <= 0 {
+		maxQ = defaultMaxFSWQueue
+	}
+
 	fsEvents := w.fsw.Events
 	fsErrors := w.fsw.Errors
 	for fsEvents != nil || fsErrors != nil {
@@ -248,7 +260,11 @@ func (w *Watcher) pumpFSW() {
 				continue
 			}
 			w.fswMu.Lock()
-			w.fswEventsQ = append(w.fswEventsQ, ev)
+			if len(w.fswEventsQ) < maxQ {
+				w.fswEventsQ = append(w.fswEventsQ, ev)
+			} else {
+				w.fswEventsOverflow = true
+			}
 			w.fswMu.Unlock()
 			w.signalFSW()
 		case err, ok := <-fsErrors:
@@ -257,7 +273,11 @@ func (w *Watcher) pumpFSW() {
 				continue
 			}
 			w.fswMu.Lock()
-			w.fswErrorsQ = append(w.fswErrorsQ, err)
+			if len(w.fswErrorsQ) < maxQ {
+				w.fswErrorsQ = append(w.fswErrorsQ, err)
+			} else {
+				w.fswErrorsOverflow = true
+			}
 			w.fswMu.Unlock()
 			w.signalFSW()
 		}
@@ -269,7 +289,7 @@ func (w *Watcher) pumpFSW() {
 	w.signalFSW()
 }
 
-func (w *Watcher) drainFSWBatch() ([]fsnotify.Event, []error, bool) {
+func (w *Watcher) drainFSWBatch() ([]fsnotify.Event, []error, bool, bool, bool) {
 	w.fswMu.Lock()
 	defer w.fswMu.Unlock()
 
@@ -277,7 +297,11 @@ func (w *Watcher) drainFSWBatch() ([]fsnotify.Event, []error, bool) {
 	w.fswEventsQ = nil
 	errs := w.fswErrorsQ
 	w.fswErrorsQ = nil
-	return events, errs, w.fswClosed
+	eventsOverflow := w.fswEventsOverflow
+	w.fswEventsOverflow = false
+	errorsOverflow := w.fswErrorsOverflow
+	w.fswErrorsOverflow = false
+	return events, errs, eventsOverflow, errorsOverflow, w.fswClosed
 }
 
 func (w *Watcher) closeFSW() error {
@@ -346,18 +370,54 @@ func (w *Watcher) run(ctx context.Context) {
 		timerActive = true
 	}
 
+	isStopped := func() bool {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-w.stopCh:
+			return true
+		default:
+			return false
+		}
+	}
+
 	for {
-		events, errs, fswClosed := w.drainFSWBatch()
+		if isStopped() {
+			return
+		}
+		events, errs, eventsOverflow, errorsOverflow, fswClosed := w.drainFSWBatch()
+		if eventsOverflow {
+			w.emitWarning(ScanWarning{
+				Reason: "watcher event queue overflow; rescan recommended",
+			})
+		}
+		if errorsOverflow {
+			w.emitWarning(ScanWarning{
+				Reason: "watcher error queue overflow",
+			})
+		}
 		if len(events) > 0 || len(errs) > 0 {
 			now := time.Now()
 			for _, ev := range events {
+				if isStopped() {
+					return
+				}
 				w.handleFSEvent(ctx, ev, now)
 			}
 			for _, err := range errs {
+				if isStopped() {
+					return
+				}
 				w.emitWarning(ScanWarning{
 					Reason: "watcher error",
 					Err:    err,
 				})
+			}
+			now = time.Now()
+			if next, ok := w.nextDeadline(); ok && !next.After(now) {
+				if !w.flushReady(ctx, now) {
+					return
+				}
 			}
 			armTimer(time.Now())
 			continue

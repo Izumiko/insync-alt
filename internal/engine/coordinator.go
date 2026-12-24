@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
 
 	"insync-alt/internal/backend"
 	"insync-alt/internal/ignore"
@@ -98,6 +101,8 @@ type Coordinator struct {
 	started     bool
 	stopped     bool
 	stopCh      chan struct{}
+	stopDone    chan struct{}
+	stopErr     error
 	cancel      context.CancelFunc
 	batchWriter *state.BatchWriter
 	actors      map[string]*mappingActor
@@ -206,6 +211,7 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	batchWriter := state.NewBatchWriter(c.store, 1000, 100*time.Millisecond)
 
 	actors := make([]*mappingActor, 0, len(mappings))
+	var pendingActivities []state.ActivityEvent
 	cleanupPartial := func() {
 		cancel()
 		for _, a := range actors {
@@ -224,10 +230,26 @@ func (c *Coordinator) Start(ctx context.Context) error {
 			return fmt.Errorf("engine: mapping %q references missing account %q", m.ID, m.AccountID)
 		}
 
-		if err := sweepStagingTempFiles(m.LocalRoot); err != nil {
+		leftoverSwaps, err := sweepStagingTempFiles(m.LocalRoot)
+		if err != nil {
 			cleanupPartial()
 			c.mu.Unlock()
 			return fmt.Errorf("engine: sweep staging files in %q: %w", m.LocalRoot, err)
+		}
+		for _, swapName := range leftoverSwaps {
+			ev := state.ActivityEvent{
+				MappingID: m.ID,
+				RelPath:   swapName,
+				Kind:      "warning",
+				Message:   fmt.Sprintf("leftover swap staging entry %q preserved for manual recovery", swapName),
+				CreatedAt: c.now().UTC(),
+			}
+			if appErr := c.store.AppendActivity(ctx, ev); appErr != nil {
+				cleanupPartial()
+				c.mu.Unlock()
+				return fmt.Errorf("engine: record swap staging warning for %q: %w", swapName, appErr)
+			}
+			pendingActivities = append(pendingActivities, ev)
 		}
 
 		remote, err := c.storeFactory(runCtx, acct, m)
@@ -281,6 +303,10 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	c.batchWriter = batchWriter
 	c.mu.Unlock()
 
+	for _, ev := range pendingActivities {
+		c.bus.PublishActivity(ev)
+	}
+
 	for _, actor := range actors {
 		if !actor.paused.Load() {
 			c.bus.PublishState(actor.mappingID, StateScanning, "")
@@ -303,11 +329,28 @@ func (c *Coordinator) Stop(ctx context.Context) error {
 
 	c.mu.Lock()
 	if c.stopped {
+		stopDone := c.stopDone
 		c.mu.Unlock()
-		return nil
+		if stopDone != nil {
+			select {
+			case <-stopDone:
+			default:
+				select {
+				case <-stopDone:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		c.mu.RLock()
+		err := c.stopErr
+		c.mu.RUnlock()
+		return err
 	}
 	c.stopped = true
 	close(c.stopCh)
+	stopDone := make(chan struct{})
+	c.stopDone = stopDone
 	started := c.started
 	cancel := c.cancel
 	bw := c.batchWriter
@@ -320,24 +363,49 @@ func (c *Coordinator) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	var errs []error
+	var watchErrs []error
 	for _, a := range actors {
 		a.cancelActivePass()
 		if a.watch != nil {
 			if err := a.watch.Close(); err != nil {
-				errs = append(errs, err)
+				watchErrs = append(watchErrs, err)
 			}
 		}
 	}
-	if started {
-		c.wg.Wait()
-	}
-	if bw != nil {
-		if err := bw.Close(); err != nil {
-			errs = append(errs, err)
+	watchErr := errors.Join(watchErrs...)
+
+	go func() {
+		defer close(stopDone)
+		if started {
+			c.wg.Wait()
 		}
+		var batchErr error
+		if bw != nil {
+			batchErr = bw.Close()
+		}
+		c.mu.Lock()
+		c.stopErr = errors.Join(watchErr, batchErr)
+		c.mu.Unlock()
+	}()
+
+	select {
+	case <-stopDone:
+		c.mu.RLock()
+		err := c.stopErr
+		c.mu.RUnlock()
+		return err
+	default:
 	}
-	return errors.Join(errs...)
+
+	select {
+	case <-stopDone:
+		c.mu.RLock()
+		err := c.stopErr
+		c.mu.RUnlock()
+		return err
+	case <-ctx.Done():
+		return errors.Join(watchErr, ctx.Err())
+	}
 }
 
 // PauseMapping pauses reconciliation for mappingID and cancels any in-flight pass for it.
@@ -563,7 +631,7 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 
 	var remoteChanges <-chan backend.ChangeEvent
 	if a.remote.Capabilities().SupportsChangeNotify {
-		if ch, err := a.remote.WatchChanges(runCtx); err == nil {
+		if ch, err := a.remote.WatchChanges(runCtx); err == nil && ch != nil {
 			remoteChanges = ch
 		}
 	}
@@ -573,7 +641,10 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 
 	var pollTicker *time.Ticker
 	var pollCh <-chan time.Time
-	if remoteChanges == nil {
+	startPoll := func() {
+		if pollTicker != nil {
+			return
+		}
 		m, err := a.coord.store.GetMapping(runCtx, a.mappingID)
 		pollSec := defaultFallbackPollSec
 		if err == nil && m.PollIntervalSec > 0 {
@@ -581,7 +652,18 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 		}
 		pollTicker = time.NewTicker(time.Duration(pollSec) * time.Second)
 		pollCh = pollTicker.C
-		defer pollTicker.Stop()
+	}
+	stopPoll := func() {
+		if pollTicker != nil {
+			pollTicker.Stop()
+			pollTicker = nil
+			pollCh = nil
+		}
+	}
+	defer stopPoll()
+
+	if remoteChanges == nil {
+		startPoll()
 	}
 
 	watchEvents := a.watch.Events()
@@ -615,14 +697,27 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 			}
 			_ = a.coord.store.AppendActivity(runCtx, ev)
 			a.coord.bus.PublishActivity(ev)
+			if strings.Contains(warn.Reason, "overflow") {
+				a.enqueueTrigger()
+			}
 		case _, ok := <-remoteChanges:
 			if !ok {
 				remoteChanges = nil
+				if runCtx.Err() == nil {
+					startPoll()
+					a.enqueueTrigger()
+				}
 				continue
 			}
 			a.enqueueTrigger()
 		case <-pollCh:
 			a.enqueueTrigger()
+			if a.remote.Capabilities().SupportsChangeNotify && remoteChanges == nil {
+				if ch, err := a.remote.WatchChanges(runCtx); err == nil && ch != nil {
+					remoteChanges = ch
+					stopPoll()
+				}
+			}
 		case <-reconcileTicker.C:
 			_ = a.coord.store.PruneActivities(runCtx, activityRetentionRows, activityRetentionAge)
 			a.enqueueTrigger()
@@ -856,7 +951,7 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 		}
 	}
 
-	sess := newExecutionSession(a.coord.execDeps(), m, a.remote, baseEntries, a.unsyncWarnings)
+	sess := newExecutionSession(a.coord.execDeps(matcher), m, a.remote, baseEntries, a.unsyncWarnings)
 	needsRescan, err := sess.execute(passCtx, planRes.Actions)
 	if err != nil {
 		return a.failPass(runCtx, m, triggerMode, err)
@@ -927,7 +1022,7 @@ func (a *mappingActor) failPass(runCtx context.Context, m state.Mapping, trigger
 	return false, err
 }
 
-func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resolution string) error {
+func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resolution string) (retErr error) {
 	c, err := a.coord.store.GetConflict(ctx, conflictID)
 	if err != nil {
 		return err
@@ -946,13 +1041,19 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 	if err := a.coord.batchWriter.Flush(ctx); err != nil {
 		return err
 	}
+	matcher, err := a.coord.buildIgnoreMatcher(ctx, m.ID)
+	if err != nil {
+		return err
+	}
 	baseEntries, err := a.coord.store.ListEntries(ctx, m.ID)
 	if err != nil {
 		return err
 	}
-	sess := newExecutionSession(a.coord.execDeps(), m, a.remote, baseEntries, a.unsyncWarnings)
+	sess := newExecutionSession(a.coord.execDeps(matcher), m, a.remote, baseEntries, a.unsyncWarnings)
 	defer func() {
-		_ = a.coord.batchWriter.Flush(context.Background())
+		if flushErr := a.coord.batchWriter.Flush(context.Background()); flushErr != nil {
+			retErr = errors.Join(retErr, flushErr)
+		}
 		a.coord.bus.ClearMappingTransfers(m.ID)
 	}()
 
@@ -1030,12 +1131,79 @@ func (a *mappingActor) executeConflictResolution(
 		return err
 	}
 
+	var existsErr error
+	var remoteNormOnce bool
+	var remoteNormSet map[string]bool
+	remoteParent := path.Dir(c.RelPath)
+	if remoteParent == "." {
+		remoteParent = ""
+	}
+	remoteListRoot := joinRemoteRel(remoteRoot, remoteParent)
+
 	existsOnEither := func(candidate string) bool {
-		if _, err := resolveExistingLocalPath(m.LocalRoot, candidate); err == nil {
+		if existsErr != nil {
+			return false
+		}
+		var locErr error
+		if a.coord.caseInsensitiveFS {
+			_, locErr = resolveExistingCaseInsensitivePath(m.LocalRoot, candidate)
+		} else {
+			_, locErr = resolveExistingLocalPath(m.LocalRoot, candidate)
+		}
+		if locErr == nil {
 			return true
 		}
-		if _, err := a.remote.Stat(ctx, joinRemoteRel(remoteRoot, candidate)); err == nil {
+		if !errors.Is(locErr, os.ErrNotExist) {
+			existsErr = locErr
+			return false
+		}
+
+		remCand := joinRemoteRel(remoteRoot, candidate)
+		var notFound bool
+		err := withRetry(ctx, a.coord.backoff, func() error {
+			_, sErr := a.remote.Stat(ctx, remCand)
+			if errors.Is(sErr, backend.ErrNotFound) {
+				notFound = true
+				return nil
+			}
+			return sErr
+		})
+		if err != nil {
+			existsErr = err
+			return false
+		}
+		if !notFound {
 			return true
+		}
+
+		if a.coord.caseInsensitiveFS && a.remote.Capabilities().CaseSensitive {
+			if !remoteNormOnce {
+				remoteNormOnce = true
+				var listed []backend.RemoteEntry
+				listErr := withRetry(ctx, a.coord.backoff, func() error {
+					var lErr error
+					listed, lErr = a.remote.List(ctx, remoteListRoot)
+					if remoteListRoot != "" && errors.Is(lErr, backend.ErrNotFound) {
+						listed = nil
+						return nil
+					}
+					return lErr
+				})
+				if listErr != nil {
+					existsErr = listErr
+					return false
+				}
+				remoteNormSet = make(map[string]bool, len(listed))
+				for _, item := range listed {
+					rel, ok := trimRemoteRel(remoteRoot, item.RelPath)
+					if ok && rel != "" {
+						remoteNormSet[pathutil.NormKey(rel)] = true
+					}
+				}
+			}
+			if remoteNormSet[pathutil.NormKey(candidate)] {
+				return true
+			}
 		}
 		return false
 	}
@@ -1072,9 +1240,7 @@ func (a *mappingActor) executeConflictResolution(
 
 	case "keep_remote":
 		if c.Kind == planner.ConflictPathCaseCollision {
-			if err := a.clearCollidingCasings(ctx, sess, remoteRoot, c); err != nil {
-				return err
-			}
+			return a.resolveKeepRemoteCaseCollision(ctx, sess, remoteRoot, c, hasRemote, remEntry)
 		}
 		if !hasRemote {
 			if hasLocal {
@@ -1089,13 +1255,7 @@ func (a *mappingActor) executeConflictResolution(
 			return sess.deleteBase(ctx, c.RelPath)
 		}
 		if hasLocal && localInfo.IsDir() != remEntry.IsDir {
-			if localInfo.IsDir() {
-				if err := os.RemoveAll(localDiskPath); err != nil {
-					return err
-				}
-			} else if err := os.Remove(localDiskPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
+			return a.replaceLocalTypeForKeepRemote(ctx, sess, localDiskPath, localInfo.IsDir(), c.RelPath, remEntry)
 		}
 		if remEntry.IsDir {
 			if err := sess.executeMkdirLocal(ctx, planner.Action{RelPath: c.RelPath, IsDir: true, Remote: &remEntry}); err != nil {
@@ -1110,6 +1270,9 @@ func (a *mappingActor) executeConflictResolution(
 		if m.Mode == state.ModeBackup {
 			if hasRemote {
 				cloudCopy := pathutil.CloudConflictName(c.RelPath, a.coord.now().UTC(), existsOnEither)
+				if existsErr != nil {
+					return existsErr
+				}
 				if _, err := sess.moveRemoteWithFallback(ctx, remRel, joinRemoteRel(remoteRoot, cloudCopy), remEntry.IsDir); err != nil {
 					return err
 				}
@@ -1133,6 +1296,9 @@ func (a *mappingActor) executeConflictResolution(
 				return nil
 			}
 			copyRel := pathutil.LocalConflictName(c.RelPath, a.coord.hostname, a.coord.now().UTC(), existsOnEither)
+			if existsErr != nil {
+				return existsErr
+			}
 			return sess.executeAutoRenameLocalConflict(ctx, planner.Action{
 				Kind:          planner.AutoRenameLocalConflict,
 				RelPath:       c.RelPath,
@@ -1145,6 +1311,9 @@ func (a *mappingActor) executeConflictResolution(
 
 		if hasLocal && !hasRemote {
 			copyRel := pathutil.LocalConflictName(c.RelPath, a.coord.hostname, a.coord.now().UTC(), existsOnEither)
+			if existsErr != nil {
+				return existsErr
+			}
 			return sess.executeAutoRenameLocalConflict(ctx, planner.Action{
 				Kind:          planner.AutoRenameLocalConflict,
 				RelPath:       c.RelPath,
@@ -1166,6 +1335,9 @@ func (a *mappingActor) executeConflictResolution(
 		}
 		if hasLocal && hasRemote {
 			copyRel := pathutil.LocalConflictName(c.RelPath, a.coord.hostname, a.coord.now().UTC(), existsOnEither)
+			if existsErr != nil {
+				return existsErr
+			}
 			if err := sess.executeAutoRenameLocalConflict(ctx, planner.Action{
 				Kind:          planner.AutoRenameLocalConflict,
 				RelPath:       c.RelPath,
@@ -1191,7 +1363,212 @@ func (a *mappingActor) executeConflictResolution(
 	return nil
 }
 
-func (a *mappingActor) clearCollidingCasings(ctx context.Context, sess *executionSession, remoteRoot string, c state.Conflict) error {
+func (a *mappingActor) resolveKeepRemoteCaseCollision(
+	ctx context.Context,
+	sess *executionSession,
+	remoteRoot string,
+	c state.Conflict,
+	hasRemote bool,
+	remEntry backend.RemoteEntry,
+) error {
+	if !hasRemote {
+		if err := a.clearCollidingRemoteCasings(ctx, sess, remoteRoot, c); err != nil {
+			return err
+		}
+		p, err := resolveExistingCaseInsensitivePath(sess.mapping.LocalRoot, c.RelPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return sess.deleteBase(ctx, c.RelPath)
+			}
+			return err
+		}
+		st, stErr := os.Lstat(p)
+		if stErr != nil {
+			if errors.Is(stErr, os.ErrNotExist) {
+				return sess.deleteBase(ctx, c.RelPath)
+			}
+			return stErr
+		}
+		if st.IsDir() {
+			if err := os.RemoveAll(p); err != nil {
+				return err
+			}
+		} else if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return sess.deleteBase(ctx, c.RelPath)
+	}
+
+	var (
+		tmpPath      string
+		dlMeta       backend.RemoteEntry
+		dlHash       string
+		bytesWritten int64
+	)
+	if !remEntry.IsDir {
+		var dlErr error
+		tmpPath, dlMeta, dlHash, bytesWritten, dlErr = sess.downloadToVerifiedTemp(ctx, c.RelPath, c.RelPath, &remEntry)
+		if dlErr != nil {
+			return dlErr
+		}
+		defer func() {
+			if tmpPath != "" {
+				_ = os.Remove(tmpPath)
+			}
+		}()
+	}
+
+	var (
+		collidingPath string
+		backupPath    string
+		backupWasDir  bool
+	)
+	p, err := resolveExistingCaseInsensitivePath(sess.mapping.LocalRoot, c.RelPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		st, stErr := os.Lstat(p)
+		if stErr != nil && !errors.Is(stErr, os.ErrNotExist) {
+			return stErr
+		}
+		if stErr == nil {
+			collidingPath = p
+			backupWasDir = st.IsDir()
+			backupPath = filepath.Join(sess.mapping.LocalRoot, ".insync-alt.tmp."+uuid.NewString())
+			if err := os.Rename(collidingPath, backupPath); err != nil {
+				return err
+			}
+		}
+	}
+
+	dstPath := localAbsPath(sess.mapping.LocalRoot, c.RelPath)
+	restoreBackup := func() {
+		if backupPath == "" {
+			return
+		}
+		if remEntry.IsDir {
+			_ = os.RemoveAll(dstPath)
+		} else {
+			_ = os.Remove(dstPath)
+		}
+		_ = os.Rename(backupPath, collidingPath)
+	}
+
+	if remEntry.IsDir {
+		if err := sess.executeMkdirLocal(ctx, planner.Action{RelPath: c.RelPath, IsDir: true, Remote: &remEntry}); err != nil {
+			restoreBackup()
+			return err
+		}
+		sess.markNeedsRescan()
+	} else {
+		if err := sess.commitDownloadedTemp(tmpPath, dstPath, c.RelPath); err != nil {
+			restoreBackup()
+			return err
+		}
+		tmpPath = ""
+		if err := sess.upsertDownloadedBase(ctx, c.RelPath, dstPath, dlMeta, dlHash, bytesWritten); err != nil {
+			restoreBackup()
+			return err
+		}
+	}
+
+	if err := a.clearCollidingRemoteCasings(ctx, sess, remoteRoot, c); err != nil {
+		restoreBackup()
+		return err
+	}
+
+	if backupPath != "" {
+		var remErr error
+		if backupWasDir {
+			remErr = os.RemoveAll(backupPath)
+		} else {
+			remErr = os.Remove(backupPath)
+		}
+		if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+			return remErr
+		}
+		if collidingPath != dstPath {
+			if pErr := removeEmptyAliasParents(sess.mapping.LocalRoot, collidingPath, dstPath); pErr != nil {
+				return pErr
+			}
+		}
+	}
+	return nil
+}
+
+func (a *mappingActor) replaceLocalTypeForKeepRemote(
+	ctx context.Context,
+	sess *executionSession,
+	localDiskPath string,
+	localIsDir bool,
+	relPath string,
+	remEntry backend.RemoteEntry,
+) error {
+	var (
+		tmpPath      string
+		dlMeta       backend.RemoteEntry
+		dlHash       string
+		bytesWritten int64
+	)
+	if !remEntry.IsDir {
+		var dlErr error
+		tmpPath, dlMeta, dlHash, bytesWritten, dlErr = sess.downloadToVerifiedTemp(ctx, relPath, relPath, &remEntry)
+		if dlErr != nil {
+			return dlErr
+		}
+		defer func() {
+			if tmpPath != "" {
+				_ = os.Remove(tmpPath)
+			}
+		}()
+	}
+
+	backupPath := filepath.Join(sess.mapping.LocalRoot, ".insync-alt.tmp."+uuid.NewString())
+	if err := os.Rename(localDiskPath, backupPath); err != nil {
+		return err
+	}
+	dstPath := localAbsPath(sess.mapping.LocalRoot, relPath)
+	restoreBackup := func() {
+		if remEntry.IsDir {
+			_ = os.RemoveAll(dstPath)
+		} else {
+			_ = os.Remove(dstPath)
+		}
+		_ = os.Rename(backupPath, localDiskPath)
+	}
+
+	if remEntry.IsDir {
+		if err := sess.executeMkdirLocal(ctx, planner.Action{RelPath: relPath, IsDir: true, Remote: &remEntry}); err != nil {
+			restoreBackup()
+			return err
+		}
+		sess.markNeedsRescan()
+	} else {
+		if err := sess.commitDownloadedTemp(tmpPath, dstPath, relPath); err != nil {
+			restoreBackup()
+			return err
+		}
+		tmpPath = ""
+		if err := sess.upsertDownloadedBase(ctx, relPath, dstPath, dlMeta, dlHash, bytesWritten); err != nil {
+			restoreBackup()
+			return err
+		}
+	}
+
+	var remErr error
+	if localIsDir {
+		remErr = os.RemoveAll(backupPath)
+	} else {
+		remErr = os.Remove(backupPath)
+	}
+	if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+		return remErr
+	}
+	return nil
+}
+
+func (a *mappingActor) clearCollidingRemoteCasings(ctx context.Context, sess *executionSession, remoteRoot string, c state.Conflict) error {
 	var all []backend.RemoteEntry
 	if err := withRetry(ctx, a.coord.backoff, func() error {
 		var err error
@@ -1211,24 +1588,16 @@ func (a *mappingActor) clearCollidingCasings(ctx context.Context, sess *executio
 			}
 		}
 	}
-	if p, err := resolveExistingCaseInsensitivePath(sess.mapping.LocalRoot, c.RelPath); err == nil {
-		if st, stErr := os.Lstat(p); stErr == nil {
-			if st.IsDir() {
-				_ = os.RemoveAll(p)
-			} else {
-				_ = os.Remove(p)
-			}
-		}
-	}
 	return nil
 }
 
-func (c *Coordinator) execDeps() executorDeps {
+func (c *Coordinator) execDeps(matcher *ignore.Matcher) executorDeps {
 	return executorDeps{
 		store:             c.store,
 		batch:             c.batchWriter,
 		bus:               c.bus,
 		backoff:           c.backoff,
+		matcher:           matcher,
 		workerCount:       c.workerCount,
 		hostname:          c.hostname,
 		caseInsensitiveFS: c.caseInsensitiveFS,
@@ -1250,28 +1619,41 @@ func hasMutationActions(actions []planner.Action) bool {
 	return false
 }
 
-func sweepStagingTempFiles(localRoot string) error {
+func isSwapTempName(baseName string) bool {
+	return strings.HasPrefix(baseName, ".insync-alt.tmp.swap-") &&
+		len(baseName) > len(".insync-alt.tmp.swap-") &&
+		!strings.ContainsAny(baseName, "/\\")
+}
+
+func sweepStagingTempFiles(localRoot string) ([]string, error) {
 	entries, err := os.ReadDir(localRoot)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var leftoverSwaps []string
 	for _, entry := range entries {
-		if !pathutil.IsStagingTempName(entry.Name()) {
+		name := entry.Name()
+		if !pathutil.IsStagingTempName(name) {
+			continue
+		}
+		if isSwapTempName(name) {
+			leftoverSwaps = append(leftoverSwaps, name)
 			continue
 		}
 		if entry.Type()&fs.ModeSymlink != 0 {
 			continue
 		}
-		target := filepath.Join(localRoot, entry.Name())
+		target := filepath.Join(localRoot, name)
 		if entry.IsDir() {
 			if err := os.RemoveAll(target); err != nil {
-				return err
+				return nil, err
 			}
 		} else {
 			if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return nil
+	slices.Sort(leftoverSwaps)
+	return leftoverSwaps, nil
 }
