@@ -67,6 +67,10 @@ func NewClient(conn net.Conn) *Client {
 // Call invokes method with params (may be nil) and unmarshals the JSON result into resultOut (may be nil).
 // Remote JSON-RPC errors are returned directly as *RPCError.
 func (c *Client) Call(ctx context.Context, method string, params any, resultOut any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	var rawParams json.RawMessage
 	if params != nil {
 		data, err := json.Marshal(params)

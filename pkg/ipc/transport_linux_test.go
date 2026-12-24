@@ -154,6 +154,77 @@ func TestLinuxListenPermissionsAndStaleSocket(t *testing.T) {
 	}
 }
 
+func TestLinuxListenPreservesExistingSharedDirMode(t *testing.T) {
+	base := t.TempDir()
+
+	sharedDir := filepath.Join(base, "shared-parent")
+	if err := os.Mkdir(sharedDir, 0o755); err != nil {
+		t.Fatalf("mkdir sharedDir: %v", err)
+	}
+	if err := os.Chmod(sharedDir, 0o755); err != nil {
+		t.Fatalf("chmod sharedDir: %v", err)
+	}
+	sharedEP := filepath.Join(sharedDir, "syncd.sock")
+	lnShared, err := Listen(sharedEP)
+	if err != nil {
+		t.Fatalf("Listen shared: %v", err)
+	}
+	defer lnShared.Close()
+
+	fi, err := os.Stat(sharedDir)
+	if err != nil {
+		t.Fatalf("stat sharedDir: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o755 {
+		t.Fatalf("sharedDir perm = %o, want 0755", perm)
+	}
+	sfi, err := os.Lstat(sharedEP)
+	if err != nil {
+		t.Fatalf("lstat sharedEP: %v", err)
+	}
+	if perm := sfi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("sharedEP perm = %o, want 0600", perm)
+	}
+
+	dedicatedDir := filepath.Join(base, fmt.Sprintf("insync-alt-%d", os.Getuid()))
+	if err := os.Mkdir(dedicatedDir, 0o755); err != nil {
+		t.Fatalf("mkdir dedicatedDir: %v", err)
+	}
+	if err := os.Chmod(dedicatedDir, 0o755); err != nil {
+		t.Fatalf("chmod dedicatedDir: %v", err)
+	}
+	dedicatedEP := filepath.Join(dedicatedDir, "syncd.sock")
+	lnDedicated, err := Listen(dedicatedEP)
+	if err != nil {
+		t.Fatalf("Listen dedicated: %v", err)
+	}
+	defer lnDedicated.Close()
+
+	dfi, err := os.Stat(dedicatedDir)
+	if err != nil {
+		t.Fatalf("stat dedicatedDir: %v", err)
+	}
+	if perm := dfi.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("dedicatedDir perm = %o, want 0700", perm)
+	}
+
+	newDir := filepath.Join(base, "newly-created")
+	newEP := filepath.Join(newDir, "syncd.sock")
+	lnNew, err := Listen(newEP)
+	if err != nil {
+		t.Fatalf("Listen newDir: %v", err)
+	}
+	defer lnNew.Close()
+
+	nfi, err := os.Stat(newDir)
+	if err != nil {
+		t.Fatalf("stat newDir: %v", err)
+	}
+	if perm := nfi.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("newDir perm = %o, want 0700", perm)
+	}
+}
+
 type fakeTimeoutError struct{}
 
 func (fakeTimeoutError) Error() string   { return "i/o timeout" }

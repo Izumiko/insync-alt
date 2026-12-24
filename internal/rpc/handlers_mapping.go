@@ -141,6 +141,7 @@ func (s *Server) handleMappingUpdate(ctx context.Context, _ *connState, rawParam
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
+	prev := m
 
 	if params.LocalRoot != nil {
 		localRoot, err := validateLocalRootDir(*params.LocalRoot)
@@ -192,6 +193,15 @@ func (s *Server) handleMappingUpdate(ctx context.Context, _ *connState, rawParam
 	}
 	secrets := s.accountSecrets(ctx, updated.AccountID)
 	if err := s.coord.ReloadMapping(ctx, updated.ID); err != nil {
+		var rollbackErrs []error
+		if _, rbErr := s.store.UpdateMapping(s.ctx, prev); rbErr != nil {
+			rollbackErrs = append(rollbackErrs, rbErr)
+		} else if rbReloadErr := s.coord.ReloadMapping(s.ctx, prev.ID); rbReloadErr != nil {
+			rollbackErrs = append(rollbackErrs, rbReloadErr)
+		}
+		if len(rollbackErrs) > 0 {
+			return nil, nil, toRPCError(errors.Join(append([]error{err}, rollbackErrs...)...), secrets...)
+		}
 		return nil, nil, toRPCError(err, secrets...)
 	}
 	return s.buildMappingInfo(ctx, updated, secrets...), nil, nil

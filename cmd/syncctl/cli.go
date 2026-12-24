@@ -194,7 +194,7 @@ func callRPC(ctx context.Context, opts globalOptions, method string, params any,
 }
 
 func scrubSecrets(msg string, secrets ...string) string {
-	seen := make(map[string]struct{}, len(secrets)*2)
+	seen := make(map[string]struct{}, len(secrets)*3)
 	var expanded []string
 	add := func(v string) {
 		if v == "" {
@@ -212,6 +212,7 @@ func scrubSecrets(msg string, secrets ...string) string {
 		}
 		add(s)
 		add(url.QueryEscape(s))
+		add(url.PathEscape(s))
 	}
 	sort.Slice(expanded, func(i, j int) bool {
 		return len(expanded[i]) > len(expanded[j])
@@ -1159,6 +1160,10 @@ func runIgnore(ctx context.Context, opts globalOptions, args []string, stdout, s
 			return exitUsage
 		}
 		scope := strings.TrimSpace(scopeFlag)
+		if visitedFlags(fs)["scope"] && scope == "" {
+			fmt.Fprintln(stderr, "syncctl ignore set: --scope cannot be empty")
+			return exitUsage
+		}
 		if scope == "" {
 			scope = "global"
 		}

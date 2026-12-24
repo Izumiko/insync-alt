@@ -350,3 +350,30 @@ func TestClient_RPCErrorReturned(t *testing.T) {
 		t.Fatalf("unexpected message: %q", rpcErr.Message)
 	}
 }
+
+func TestClient_PreCancelledContextSkipsWrite(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	client := NewClient(cConn)
+	defer client.Close()
+	defer sConn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := client.Call(ctx, MethodDaemonPing, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if err := sConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	buf := make([]byte, 1)
+	n, err := sConn.Read(buf)
+	if n != 0 {
+		t.Fatalf("expected 0 bytes written on pre-cancelled context, read %d bytes", n)
+	}
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("expected read timeout proving no frame was written, got %v", err)
+	}
+}

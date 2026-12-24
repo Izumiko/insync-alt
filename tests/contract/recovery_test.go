@@ -314,7 +314,7 @@ type controlledWebDAV struct {
 	stallGetPath  string
 	stallSendSize int
 	stallStarted  chan struct{}
-	stallOnce     sync.Once
+	stallOnce     *sync.Once
 	stallRelease  chan struct{}
 }
 
@@ -346,6 +346,7 @@ func newControlledWebDAV(t *testing.T, user, pass string) *controlledWebDAV {
 		stallPath := cw.stallGetPath
 		stallSend := cw.stallSendSize
 		stallStarted := cw.stallStarted
+		stallOnce := cw.stallOnce
 		stallRelease := cw.stallRelease
 		cw.mu.Unlock()
 
@@ -355,7 +356,7 @@ func newControlledWebDAV(t *testing.T, user, pass string) *controlledWebDAV {
 		}
 
 		if r.Method == http.MethodGet && stallPath != "" && r.URL.Path == stallPath {
-			cw.serveStalledGet(w, r, stallSend, stallStarted, stallRelease)
+			cw.serveStalledGet(w, r, stallSend, stallStarted, stallOnce, stallRelease)
 			return
 		}
 		dav.ServeHTTP(w, r)
@@ -364,7 +365,7 @@ func newControlledWebDAV(t *testing.T, user, pass string) *controlledWebDAV {
 	return cw
 }
 
-func (cw *controlledWebDAV) serveStalledGet(w http.ResponseWriter, r *http.Request, sendBytes int, started, release chan struct{}) {
+func (cw *controlledWebDAV) serveStalledGet(w http.ResponseWriter, r *http.Request, sendBytes int, started chan struct{}, once *sync.Once, release chan struct{}) {
 	f, err := cw.fs.OpenFile(r.Context(), r.URL.Path, os.O_RDONLY, 0)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -400,8 +401,8 @@ func (cw *controlledWebDAV) serveStalledGet(w http.ResponseWriter, r *http.Reque
 	_, _ = buf.Write(prefix)
 	_ = buf.Flush()
 
-	if started != nil {
-		cw.stallOnce.Do(func() {
+	if started != nil && once != nil {
+		once.Do(func() {
 			close(started)
 		})
 	}
@@ -434,7 +435,7 @@ func (cw *controlledWebDAV) armStallGet(relPath string, sendBytes int) (started,
 	cw.stallSendSize = sendBytes
 	cw.stallStarted = started
 	cw.stallRelease = release
-	cw.stallOnce = sync.Once{}
+	cw.stallOnce = &sync.Once{}
 	return started, release
 }
 
@@ -444,6 +445,7 @@ func (cw *controlledWebDAV) clearStallGet() {
 	cw.stallGetPath = ""
 	cw.stallSendSize = 0
 	cw.stallStarted = nil
+	cw.stallOnce = nil
 	cw.stallRelease = nil
 }
 

@@ -75,7 +75,7 @@ func joinWindowsPath(base string, elems ...string) string {
 
 func joinUnixPath(base string, elems ...string) string {
 	parts := make([]string, 0, len(elems)+1)
-	parts = append(parts, strings.TrimRight(base, "/"))
+	parts = append(parts, base)
 	parts = append(parts, elems...)
 	return path.Join(parts...)
 }

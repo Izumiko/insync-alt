@@ -125,6 +125,17 @@ func TestDefaultDirs_WindowsAndLinux(t *testing.T) {
 			wantConf: "/srv/xdg/config/insync-alt",
 		},
 		{
+			name: "linux root xdg env vars",
+			goos: "linux",
+			env: map[string]string{
+				"XDG_DATA_HOME":   "/",
+				"XDG_CONFIG_HOME": "/",
+			},
+			homeDir:  "/home/alice",
+			wantData: "/insync-alt",
+			wantConf: "/insync-alt",
+		},
+		{
 			name:     "linux home fallback",
 			goos:     "linux",
 			env:      map[string]string{},

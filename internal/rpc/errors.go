@@ -3,7 +3,9 @@ package rpc
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 
 	"insync-alt/internal/backend"
@@ -15,10 +17,10 @@ import (
 const redactedToken = "[REDACTED]"
 
 var (
-	jsonSecretRe   = regexp.MustCompile(`(?i)"(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token)"\s*:\s*"[^"]*"`)
-	querySecretRe  = regexp.MustCompile(`(?i)\b(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|code)=[^&\s"']+`)
-	authHeaderRe   = regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"',]+`)
-	authSchemeRe   = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	jsonSecretRe  = regexp.MustCompile(`(?i)"(access_token|refresh_token|token_json|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token)"\s*:\s*"(?:[^"\\]|\\.)*"`)
+	querySecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token|code)=[^&\s"']+`)
+	authHeaderRe  = regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"',]+`)
+	authSchemeRe  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 )
 
 func rpcError(code int, msg string, extraSecrets ...string) *ipc.RPCError {
@@ -79,10 +81,31 @@ func toRPCError(err error, extraSecrets ...string) *ipc.RPCError {
 
 func redactMessage(msg string, extraSecrets ...string) string {
 	out := msg
-	for _, secret := range extraSecrets {
-		if secret != "" {
-			out = strings.ReplaceAll(out, secret, redactedToken)
+	seen := make(map[string]struct{}, len(extraSecrets)*3)
+	var expanded []string
+	add := func(v string) {
+		if v == "" {
+			return
 		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		expanded = append(expanded, v)
+	}
+	for _, secret := range extraSecrets {
+		if secret == "" {
+			continue
+		}
+		add(secret)
+		add(url.QueryEscape(secret))
+		add(url.PathEscape(secret))
+	}
+	sort.Slice(expanded, func(i, j int) bool {
+		return len(expanded[i]) > len(expanded[j])
+	})
+	for _, secret := range expanded {
+		out = strings.ReplaceAll(out, secret, redactedToken)
 	}
 	out = jsonSecretRe.ReplaceAllString(out, `"$1":"`+redactedToken+`"`)
 	out = querySecretRe.ReplaceAllString(out, `$1=`+redactedToken)

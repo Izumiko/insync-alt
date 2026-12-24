@@ -122,8 +122,9 @@ type Server struct {
 	closed         bool
 	listeners      map[net.Listener]struct{}
 	conns          map[net.Conn]struct{}
-	oauthSessions  map[string]*pendingOAuth
-	completedOAuth []completedOAuthRecord
+	oauthSessions      map[string]*pendingOAuth
+	reservedAccountIDs map[string]struct{}
+	completedOAuth     []completedOAuthRecord
 	wg             sync.WaitGroup
 }
 
@@ -167,7 +168,8 @@ func NewServer(opts Options) (*Server, error) {
 		cancel:         cancel,
 		listeners:      make(map[net.Listener]struct{}),
 		conns:          make(map[net.Conn]struct{}),
-		oauthSessions:  make(map[string]*pendingOAuth),
+		oauthSessions:      make(map[string]*pendingOAuth),
+		reservedAccountIDs: make(map[string]struct{}),
 	}
 
 	s.handlers = map[string]handlerFunc{

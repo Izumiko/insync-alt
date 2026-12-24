@@ -518,6 +518,17 @@ func TestSyncctlFullWorkflow(t *testing.T) {
 		t.Fatalf("ignore get = %q (err=%v)", out, err)
 	}
 
+	h.mustRun("ignore", "set", "--scope", "global", "--pattern", "*.keep", "--endpoint", h.endpoint, "--json")
+	code, out, errOut = h.run("ignore", "set", "--scope", "", "--clear", "--endpoint", h.endpoint)
+	if code != 2 || !strings.Contains(errOut, "--scope cannot be empty") {
+		t.Fatalf("ignore set --scope '' --clear = (%d, %q, %q), want exit 2", code, out, errOut)
+	}
+	out, _ = h.mustRun("ignore", "get", "--scope", "global", "--endpoint", h.endpoint, "--json")
+	var globalIgn ipc.IgnoreGetResult
+	if err := json.Unmarshal([]byte(out), &globalIgn); err != nil || len(globalIgn.Patterns) != 1 || globalIgn.Patterns[0] != "*.keep" {
+		t.Fatalf("global ignore rules were wiped or altered: %q (err=%v)", out, err)
+	}
+
 	// 7. conflict.set_policy, conflict.list, conflict.resolve.
 	out, _ = h.mustRun("conflict", "set-policy", "--mapping", "map-1", "--policy", state.PolicyQueue, "--endpoint", h.endpoint, "--json")
 	var polRes ipc.ConflictSetPolicyParams
@@ -679,6 +690,8 @@ func TestSyncctlUsageAndSecretSafetyErrors(t *testing.T) {
 		{name: "mapping update no fields", args: []string{"mapping", "update", "--id", "m1"}},
 		{name: "selective set empty without clear", args: []string{"selective", "set", "--mapping", "m1"}},
 		{name: "ignore set empty without clear", args: []string{"ignore", "set", "--scope", "global"}},
+		{name: "ignore set empty scope with clear", args: []string{"ignore", "set", "--scope", "", "--clear"}},
+		{name: "ignore set whitespace scope with clear", args: []string{"ignore", "set", "--scope", "   ", "--clear"}},
 		{name: "conflict resolve missing resolution", args: []string{"conflict", "resolve", "--id", "cf1"}},
 	}
 
@@ -788,7 +801,7 @@ func TestSyncctlUsageAndSecretSafetyErrors(t *testing.T) {
 					if json.Unmarshal(raw, &req) == nil {
 						msg := "echo raw=" + rawCode + " enc=" + url.QueryEscape(rawCode) + " state=" + rawState
 						if req.Method == ipc.MethodAccountAddWebDAV {
-							msg = "echo pass_enc=" + url.QueryEscape(specialPass)
+							msg = "echo query_enc=" + url.QueryEscape(specialPass) + " path_enc=" + url.PathEscape(specialPass)
 						}
 						_ = codec.WriteJSON(ipc.Response{
 							JSONRPC: ipc.JSONRPCVersion,
@@ -835,6 +848,7 @@ func TestSyncctlUsageAndSecretSafetyErrors(t *testing.T) {
 		}
 		if !strings.Contains(errBuf.String(), "[REDACTED]") ||
 			strings.Contains(outBuf.String()+errBuf.String(), url.QueryEscape(specialPass)) ||
+			strings.Contains(outBuf.String()+errBuf.String(), url.PathEscape(specialPass)) ||
 			strings.Contains(outBuf.String()+errBuf.String(), specialPass) {
 			t.Fatalf("URL-encoded password leaked or not redacted: stdout=%q stderr=%q", outBuf.String(), errBuf.String())
 		}

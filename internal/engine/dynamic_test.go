@@ -520,3 +520,31 @@ func TestCoordinator_ConcurrentMappingLifecycleSerialization(t *testing.T) {
 		})
 	}
 }
+
+func TestCoordinator_StartFailureClearsActorsAndStates(t *testing.T) {
+	h := newTestHarness(t)
+	h.createAccountAndMapping("acc-1", "map-ok", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+	h.createAccountAndMapping("acc-2", "map-fail", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+	coord := h.newCoordinator(func(opts *engine.Options) {
+		opts.TolerateStartupErrors = false
+		baseFactory := opts.StoreFactory
+		opts.StoreFactory = func(ctx context.Context, account state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
+			if mapping.ID == "map-fail" {
+				return nil, errors.New("simulated second mapping startup failure")
+			}
+			return baseFactory(ctx, account, mapping)
+		}
+	})
+
+	if err := coord.Start(h.ctx); err == nil {
+		_ = coord.Stop(context.Background())
+		t.Fatalf("expected Start to fail on map-fail")
+	}
+	if states := coord.States(); len(states) != 0 {
+		t.Fatalf("expected empty States() after failed Start, got %v", states)
+	}
+	if got := coord.MappingState("map-ok"); got != "" {
+		t.Fatalf("expected empty MappingState(map-ok) after failed Start, got %q", got)
+	}
+}

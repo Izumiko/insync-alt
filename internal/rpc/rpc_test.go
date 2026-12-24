@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/net/webdav"
 
+	"insync-alt/internal/backend"
 	"insync-alt/internal/backend/credentials"
 	"insync-alt/internal/backend/rcloneadapter"
 	"insync-alt/internal/engine"
@@ -1518,4 +1519,502 @@ func TestRPC_AccountRemoveCancelsActiveOAuthReauthAndPreventsOrphans(t *testing.
 		t.Fatalf("expected racing loopback port %q released: %v", u.Host, err)
 	}
 	_ = rebind2.Close()
+}
+
+func TestRPC_DuplicateExplicitAccountIDConflict(t *testing.T) {
+	h := newRPCHarness(t)
+	tokenSrv := newOAuthTokenServer(t, "dup-tok-111", "dup-ref-222")
+	dav := newTestDAVServer(t, "alice", "dup-dav-pass-333")
+
+	// Sequential duplicate checks against an active non-reauth OAuth session.
+	var first ipc.StartOAuthResult
+	h.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		AccountID:    "dup-seq-id",
+		Provider:     "gdrive",
+		DisplayName:  "First OAuth",
+		ClientID:     "cid-1",
+		ClientSecret: "csec-1",
+		AuthURL:      tokenSrv.URL + "/auth",
+		TokenURL:     tokenSrv.URL + "/token",
+		Headless:     true,
+	}, &first)
+
+	h.expectRPCCode(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		AccountID:    "dup-seq-id",
+		Provider:     "gdrive",
+		DisplayName:  "Second OAuth",
+		ClientID:     "cid-2",
+		ClientSecret: "csec-2",
+		AuthURL:      tokenSrv.URL + "/auth",
+		TokenURL:     tokenSrv.URL + "/token",
+		Headless:     true,
+	}, ipc.CodeConflict)
+
+	h.expectRPCCode(ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+		AccountID: "dup-seq-id",
+		URL:       dav.server.URL,
+		User:      "alice",
+		Password:  "should-not-overwrite",
+	}, ipc.CodeConflict)
+
+	var completed ipc.CompleteOAuthResult
+	h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         first.SessionID,
+		CodeOrCallbackURL: "ok-code",
+	}, &completed)
+	if completed.Account.ID != "dup-seq-id" || completed.Account.DisplayName != "First OAuth" {
+		t.Fatalf("unexpected completed account: %+v", completed.Account)
+	}
+	creds, err := h.vault.Get("acct-dup-seq-id")
+	if err != nil {
+		t.Fatalf("vault.Get(acct-dup-seq-id): %v", err)
+	}
+	if !strings.Contains(creds.TokenJSON, "dup-tok-111") || creds.WebDAVPass != "" {
+		t.Fatalf("unexpected credentials after duplicate rejection: %+v", creds)
+	}
+
+	// Concurrent race across start_oauth and add_webdav sharing an explicit account_id.
+	const sharedID = "dup-race-id"
+	const workers = 8
+	startCh := make(chan struct{})
+	type raceOutcome struct {
+		kind      string
+		err       error
+		sessionID string
+	}
+	results := make([]raceOutcome, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			if idx%2 == 0 {
+				var res ipc.StartOAuthResult
+				err := h.call(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+					AccountID:    sharedID,
+					Provider:     "gdrive",
+					DisplayName:  fmt.Sprintf("OAuth-%d", idx),
+					ClientID:     "race-cid",
+					ClientSecret: "race-csec",
+					AuthURL:      tokenSrv.URL + "/auth",
+					TokenURL:     tokenSrv.URL + "/token",
+					Headless:     true,
+				}, &res)
+				results[idx] = raceOutcome{kind: "oauth", err: err, sessionID: res.SessionID}
+			} else {
+				err := h.call(ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+					AccountID: sharedID,
+					URL:       dav.server.URL,
+					User:      "alice",
+					Password:  "race-dav-pass",
+				}, nil)
+				results[idx] = raceOutcome{kind: "webdav", err: err}
+			}
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+
+	var winner *raceOutcome
+	for i := range results {
+		r := &results[i]
+		if r.err == nil {
+			if winner != nil {
+				t.Fatalf("multiple concurrent calls succeeded for %q: %+v and %+v", sharedID, *winner, *r)
+			}
+			winner = r
+			continue
+		}
+		var rpcErr *ipc.RPCError
+		if !errors.As(r.err, &rpcErr) || rpcErr.Code != ipc.CodeConflict {
+			t.Fatalf("loser %d (%s) got err=%v, want CodeConflict", i, r.kind, r.err)
+		}
+	}
+	if winner == nil {
+		t.Fatalf("expected exactly one winner for %q, got none", sharedID)
+	}
+	if winner.kind == "oauth" {
+		h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+			SessionID:         winner.sessionID,
+			CodeOrCallbackURL: "race-win-code",
+		}, nil)
+		c, err := h.vault.Get("acct-" + sharedID)
+		if err != nil || !strings.Contains(c.TokenJSON, "dup-tok-111") {
+			t.Fatalf("oauth winner credentials corrupted: err=%v creds=%+v", err, c)
+		}
+	} else {
+		c, err := h.vault.Get("acct-" + sharedID)
+		if err != nil || c.WebDAVPass != "race-dav-pass" {
+			t.Fatalf("webdav winner credentials corrupted: err=%v creds=%+v", err, c)
+		}
+	}
+
+	// finalizeOAuth must not delete an existing account's vault entry if CreateAccount fails.
+	const preexistID = "dup-preexist-id"
+	var preStart ipc.StartOAuthResult
+	h.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		AccountID:    preexistID,
+		Provider:     "gdrive",
+		DisplayName:  "Preexist OAuth",
+		ClientID:     "pre-cid",
+		ClientSecret: "pre-csec",
+		AuthURL:      tokenSrv.URL + "/auth",
+		TokenURL:     tokenSrv.URL + "/token",
+		Headless:     true,
+	}, &preStart)
+
+	if err := h.vault.Set("acct-"+preexistID, credentials.Credentials{
+		WebDAVURL:  dav.server.URL,
+		WebDAVPass: "keep-existing-pass",
+	}); err != nil {
+		t.Fatalf("vault.Set preexist: %v", err)
+	}
+	if _, err := h.store.CreateAccount(context.Background(), state.Account{
+		ID:            preexistID,
+		Provider:      "webdav",
+		DisplayName:   "Existing Account",
+		CredentialKey: "acct-" + preexistID,
+		Status:        "active",
+	}); err != nil {
+		t.Fatalf("store.CreateAccount preexist: %v", err)
+	}
+
+	if err := h.call(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         preStart.SessionID,
+		CodeOrCallbackURL: "preexist-code",
+	}, nil); err == nil {
+		t.Fatalf("expected complete_oauth to fail when account already exists")
+	}
+	if _, err := h.vault.Get("acct-" + preexistID); err != nil {
+		t.Fatalf("finalizeOAuth deleted existing account vault entry: %v", err)
+	}
+}
+
+func TestRPC_RedactionRegexesAndSecretVariants(t *testing.T) {
+	dataDir := t.TempDir()
+	openRes, err := state.Open(context.Background(), filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	store := openRes.Store
+	t.Cleanup(func() { _ = store.Close() })
+
+	rawKey := bytes.Repeat([]byte{0x33}, 32)
+	keyEnv := "INSYNC_ALT_REDACT_TEST_KEY_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	t.Setenv(keyEnv, base64.StdEncoding.EncodeToString(rawKey))
+	vault, err := credentials.OpenVault(filepath.Join(dataDir, "credentials.enc"), credentials.NewEnvKeyProvider(keyEnv, nil))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+
+	var factoryErr error
+	coord, err := engine.NewCoordinator(engine.Options{
+		Store:                 store,
+		StoreFactory:          func(context.Context, state.Account, state.Mapping) (backend.RemoteStore, error) { return nil, factoryErr },
+		ProgressBus:           engine.NewProgressBus(),
+		TolerateStartupErrors: true,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(context.Background()); err != nil {
+		t.Fatalf("coord.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = coord.Stop(context.Background()) })
+
+	endpoint := filepath.Join(dataDir, "redact.sock")
+	if os.PathSeparator == '\\' {
+		endpoint = `\\.\pipe\insync-alt-rpc-redact-` + uuid.NewString()
+	}
+	srv, err := rpc.NewServer(rpc.Options{
+		Store:        store,
+		Vault:        vault,
+		StoreFactory: func(context.Context, state.Account, state.Mapping) (backend.RemoteStore, error) { return nil, factoryErr },
+		Coordinator:  coord,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := ipc.Listen(endpoint)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(serveCtx, ln) }()
+	client, err := ipc.DialClient(context.Background(), endpoint)
+	if err != nil {
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+		t.Fatalf("DialClient: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+	})
+
+	shortSecret := "sec-short"
+	longSecret := "sec-short-extended-999"
+	specialSecret := "p@ss word/+=secret&1"
+
+	var acct1 ipc.AddWebDAVResult
+	if err := client.Call(context.Background(), ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+		URL:         "https://example.com/dav",
+		User:        "u",
+		Password:    shortSecret,
+		BearerToken: longSecret,
+	}, &acct1); err != nil {
+		t.Fatalf("add acct1: %v", err)
+	}
+
+	var acct2 ipc.AddWebDAVResult
+	if err := client.Call(context.Background(), ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+		URL:      "https://example.com/dav2",
+		User:     "u",
+		Password: specialSecret,
+	}, &acct2); err != nil {
+		t.Fatalf("add acct2: %v", err)
+	}
+
+	callExpectErr := func(accountID string) string {
+		t.Helper()
+		err := client.Call(context.Background(), ipc.MethodRemoteListTree, ipc.RemoteListTreeParams{AccountID: accountID}, nil)
+		var rpcErr *ipc.RPCError
+		if !errors.As(err, &rpcErr) {
+			t.Fatalf("expected *RPCError, got %T: %v", err, err)
+		}
+		return rpcErr.Message
+	}
+
+	// JSON escaped quotes, token_json, bare token=, and overlapping substring secrets.
+	factoryErr = errors.New(`{"access_token":"abc\"def-secret-tail","token_json":"{\"access_token\":\"nested-tok-123\"}"} https://example.com/cb?token=bare-tok-987&ok=1 a=` + longSecret + ` b=` + shortSecret)
+	msg := callExpectErr(acct1.Account.ID)
+	want := `{"access_token":"[REDACTED]","token_json":"[REDACTED]"} https://example.com/cb?token=[REDACTED]&ok=1 a=[REDACTED] b=[REDACTED]`
+	if msg != want {
+		t.Fatalf("redacted msg =\n%s\nwant:\n%s", msg, want)
+	}
+	for _, leaked := range []string{"def-secret-tail", "nested-tok-123", "bare-tok-987", "extended-999", shortSecret} {
+		if strings.Contains(msg, leaked) {
+			t.Fatalf("message leaked %q: %s", leaked, msg)
+		}
+	}
+
+	// QueryEscape and PathEscape variants alongside raw secret.
+	factoryErr = errors.New("q=" + url.QueryEscape(specialSecret) + " p=" + url.PathEscape(specialSecret) + " raw=" + specialSecret)
+	msg2 := callExpectErr(acct2.Account.ID)
+	want2 := "q=[REDACTED] p=[REDACTED] raw=[REDACTED]"
+	if msg2 != want2 {
+		t.Fatalf("encoded redacted msg = %q, want %q", msg2, want2)
+	}
+}
+
+func TestRPC_WebDAVReauthRollsBackVaultOnUpdateFailure(t *testing.T) {
+	h := newRPCHarness(t)
+	dav := newTestDAVServer(t, "alice", "orig-dav-pass-111")
+
+	t.Run("restores previous credentials on UpdateAccount failure", func(t *testing.T) {
+		acct := h.addWebDAVAccount("Orig Name", dav.server.URL, "alice", "orig-dav-pass-111")
+		credKey := "acct-" + acct.ID
+
+		if _, err := h.store.WriterDB().Exec(`CREATE TRIGGER fail_acct_update BEFORE UPDATE ON accounts BEGIN SELECT RAISE(ABORT, 'forced update failure'); END;`); err != nil {
+			t.Fatalf("create trigger: %v", err)
+		}
+		defer func() {
+			_, _ = h.store.WriterDB().Exec(`DROP TRIGGER IF EXISTS fail_acct_update;`)
+		}()
+
+		h.expectRPCCode(ipc.MethodAccountReauth, ipc.AccountReauthParams{
+			AccountID:   acct.ID,
+			DisplayName: "Should Roll Back",
+			Password:    "new-dav-pass-222",
+		}, ipc.CodeInternalError)
+
+		creds, err := h.vault.Get(credKey)
+		if err != nil {
+			t.Fatalf("vault.Get after rollback: %v", err)
+		}
+		if creds.WebDAVPass != "orig-dav-pass-111" {
+			t.Fatalf("WebDAVPass = %q, want orig-dav-pass-111", creds.WebDAVPass)
+		}
+		stored, err := h.store.GetAccount(context.Background(), acct.ID)
+		if err != nil {
+			t.Fatalf("GetAccount: %v", err)
+		}
+		if stored.DisplayName != "Orig Name" {
+			t.Fatalf("DisplayName = %q, want Orig Name", stored.DisplayName)
+		}
+	})
+
+	t.Run("deletes newly written credentials when none existed before", func(t *testing.T) {
+		acct := h.addWebDAVAccount("Missing Creds", dav.server.URL, "alice", "seed-pass")
+		credKey := "acct-" + acct.ID
+		if err := h.vault.Delete(credKey); err != nil {
+			t.Fatalf("vault.Delete seed: %v", err)
+		}
+
+		if _, err := h.store.WriterDB().Exec(`CREATE TRIGGER fail_acct_update_2 BEFORE UPDATE ON accounts BEGIN SELECT RAISE(ABORT, 'forced update failure 2'); END;`); err != nil {
+			t.Fatalf("create trigger: %v", err)
+		}
+		defer func() {
+			_, _ = h.store.WriterDB().Exec(`DROP TRIGGER IF EXISTS fail_acct_update_2;`)
+		}()
+
+		h.expectRPCCode(ipc.MethodAccountReauth, ipc.AccountReauthParams{
+			AccountID: acct.ID,
+			URL:       dav.server.URL,
+			User:      "alice",
+			Password:  "orphan-pass-333",
+		}, ipc.CodeInternalError)
+
+		if _, err := h.vault.Get(credKey); !errors.Is(err, credentials.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound after rollback of missing prior creds, got %v", err)
+		}
+	})
+}
+
+func TestRPC_MappingUpdateRollbackOnReloadFailure(t *testing.T) {
+	dataDir := t.TempDir()
+	openRes, err := state.Open(context.Background(), filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	store := openRes.Store
+	t.Cleanup(func() { _ = store.Close() })
+
+	rawKey := bytes.Repeat([]byte{0x77}, 32)
+	keyEnv := "INSYNC_ALT_MAP_RB_KEY_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	t.Setenv(keyEnv, base64.StdEncoding.EncodeToString(rawKey))
+	vault, err := credentials.OpenVault(filepath.Join(dataDir, "credentials.enc"), credentials.NewEnvKeyProvider(keyEnv, nil))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	mgr, err := rcloneadapter.NewManager(rcloneadapter.ManagerOptions{Credentials: vault, LowLevelRetries: 1})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	origDir := filepath.Join(t.TempDir(), "orig")
+	badDir := filepath.Join(t.TempDir(), "bad")
+	for _, d := range []string{origDir, badDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	baseFactory := mgr.StoreFactory()
+	guardedFactory := func(ctx context.Context, account state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
+		if filepath.Clean(mapping.LocalRoot) == filepath.Clean(badDir) {
+			return nil, errors.New("reload rejected for badDir")
+		}
+		return baseFactory(ctx, account, mapping)
+	}
+
+	coord, err := engine.NewCoordinator(engine.Options{
+		Store:                 store,
+		StoreFactory:          guardedFactory,
+		ProgressBus:           engine.NewProgressBus(),
+		WorkerCount:           2,
+		DebounceWindow:        100 * time.Millisecond,
+		ReconcileInterval:     10 * time.Minute,
+		TolerateStartupErrors: false,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(context.Background()); err != nil {
+		t.Fatalf("coord.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = coord.Stop(context.Background()) })
+
+	endpoint := filepath.Join(dataDir, "map-rb.sock")
+	if os.PathSeparator == '\\' {
+		endpoint = `\\.\pipe\insync-alt-rpc-map-rb-` + uuid.NewString()
+	}
+	srv, err := rpc.NewServer(rpc.Options{
+		Store:        store,
+		Vault:        vault,
+		StoreFactory: guardedFactory,
+		Coordinator:  coord,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := ipc.Listen(endpoint)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(serveCtx, ln) }()
+	client, err := ipc.DialClient(context.Background(), endpoint)
+	if err != nil {
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+		t.Fatalf("DialClient: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+	})
+
+	dav := newTestDAVServer(t, "alice", "rb-dav-pass")
+	var acctRes ipc.AddWebDAVResult
+	if err := client.Call(context.Background(), ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+		URL:      dav.server.URL,
+		User:     "alice",
+		Password: "rb-dav-pass",
+	}, &acctRes); err != nil {
+		t.Fatalf("add webdav: %v", err)
+	}
+
+	var mp ipc.MappingInfo
+	if err := client.Call(context.Background(), ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:       acctRes.Account.ID,
+		LocalRoot:       origDir,
+		RemoteRoot:      "good-remote",
+		Mode:            state.ModeTwoWay,
+		PollIntervalSec: 45,
+	}, &mp); err != nil {
+		t.Fatalf("mapping.create: %v", err)
+	}
+
+	newPoll := 120
+	err = client.Call(context.Background(), ipc.MethodMappingUpdate, ipc.MappingUpdateParams{
+		MappingID:       mp.ID,
+		LocalRoot:       &badDir,
+		PollIntervalSec: &newPoll,
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "reload rejected for badDir") {
+		t.Fatalf("expected reload rejection error, got %v", err)
+	}
+
+	stored, err := store.GetMapping(context.Background(), mp.ID)
+	if err != nil {
+		t.Fatalf("GetMapping after rollback: %v", err)
+	}
+	if filepath.Clean(stored.LocalRoot) != filepath.Clean(origDir) || stored.PollIntervalSec != 45 || stored.RemoteRoot != "good-remote" {
+		t.Fatalf("mapping was not rolled back in SQLite: %+v", stored)
+	}
+	if st := coord.MappingState(mp.ID); st == "" {
+		t.Fatalf("expected mapping actor to be restored after rollback, got empty state")
+	}
+
+	if err := os.WriteFile(filepath.Join(origDir, "still-active.txt"), []byte("rolled-back-ok"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := client.Call(context.Background(), ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil); err != nil {
+		t.Fatalf("sync.trigger_scan after rollback: %v", err)
+	}
+	if data, ok := dav.readFile("good-remote/still-active.txt"); !ok || string(data) != "rolled-back-ok" {
+		t.Fatalf("expected file uploaded via restored actor, got (%q, %v)", string(data), ok)
+	}
 }

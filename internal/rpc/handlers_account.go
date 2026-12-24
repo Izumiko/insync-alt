@@ -88,9 +88,20 @@ func (s *Server) handleAccountStartOAuth(ctx context.Context, _ *connState, rawP
 	}
 
 	accountID := strings.TrimSpace(params.AccountID)
-	if accountID == "" {
+	explicitID := accountID != ""
+	if !explicitID {
 		accountID = uuid.NewString()
-	} else {
+	}
+	if !s.reserveAccountID(accountID) {
+		return nil, nil, rpcError(ipc.CodeConflict, "account already exists or has a pending OAuth session", reqSecrets...)
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			s.releaseAccountID(accountID)
+		}
+	}()
+	if explicitID {
 		if _, err := s.store.GetAccount(ctx, accountID); err == nil {
 			return nil, nil, rpcError(ipc.CodeConflict, "account already exists; use account.reauth", reqSecrets...)
 		} else if !errors.Is(err, state.ErrNotFound) {
@@ -121,6 +132,7 @@ func (s *Server) handleAccountStartOAuth(ctx context.Context, _ *connState, rawP
 	if rpcErr != nil {
 		return nil, nil, rpcErr
 	}
+	transferred = true
 	return *startRes, nil, nil
 }
 
@@ -199,9 +211,15 @@ func (s *Server) handleAccountAddWebDAV(ctx context.Context, _ *connState, rawPa
 	}
 
 	accountID := strings.TrimSpace(params.AccountID)
-	if accountID == "" {
+	explicitID := accountID != ""
+	if !explicitID {
 		accountID = uuid.NewString()
-	} else {
+	}
+	if !s.reserveAccountID(accountID) {
+		return nil, nil, rpcError(ipc.CodeConflict, "account already exists or has a pending OAuth session", reqSecrets...)
+	}
+	defer s.releaseAccountID(accountID)
+	if explicitID {
 		if _, err := s.store.GetAccount(ctx, accountID); err == nil {
 			return nil, nil, rpcError(ipc.CodeConflict, "account already exists", reqSecrets...)
 		} else if !errors.Is(err, state.ErrNotFound) {
@@ -238,7 +256,9 @@ func (s *Server) handleAccountAddWebDAV(ctx context.Context, _ *connState, rawPa
 		Status:        "active",
 	})
 	if err != nil {
-		_ = s.vault.Delete(credKey)
+		if _, getErr := s.store.GetAccount(ctx, accountID); errors.Is(getErr, state.ErrNotFound) {
+			_ = s.vault.Delete(credKey)
+		}
 		return nil, nil, toRPCError(err, reqSecrets...)
 	}
 	return ipc.AddWebDAVResult{Account: toAccountInfo(created)}, nil, nil
@@ -362,7 +382,15 @@ func (s *Server) handleAccountReauth(ctx context.Context, _ *connState, rawParam
 		acct.Status = "active"
 		updatedAcct, err := s.store.UpdateAccount(ctx, acct)
 		if err != nil {
-			return nil, nil, toRPCError(err, allSecrets...)
+			var rollbackErr error
+			if errors.Is(err, state.ErrNotFound) || errors.Is(credErr, credentials.ErrNotFound) {
+				if delErr := s.vault.Delete(acct.CredentialKey); delErr != nil && !errors.Is(delErr, credentials.ErrNotFound) {
+					rollbackErr = delErr
+				}
+			} else {
+				rollbackErr = s.vault.Set(acct.CredentialKey, existingCreds)
+			}
+			return nil, nil, toRPCError(errors.Join(err, rollbackErr), allSecrets...)
 		}
 
 		s.invalidateAccount(updatedAcct.ID)
@@ -511,7 +539,9 @@ func (s *Server) finalizeOAuth(p *pendingOAuth, res rcloneadapter.OAuthResult) (
 				Status:        "active",
 			})
 			if err != nil {
-				_ = s.vault.Delete(p.credKey)
+				if _, getErr := s.store.GetAccount(dbCtx, p.accountID); errors.Is(getErr, state.ErrNotFound) {
+					_ = s.vault.Delete(p.credKey)
+				}
 			}
 		}
 		if err != nil {
@@ -572,10 +602,34 @@ func (s *Server) detachOAuthSessionsForAccount(accountID string) []*pendingOAuth
 	return detached
 }
 
+func (s *Server) reserveAccountID(accountID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.reservedAccountIDs[accountID]; exists {
+		return false
+	}
+	for _, p := range s.oauthSessions {
+		if p.accountID == accountID {
+			return false
+		}
+	}
+	s.reservedAccountIDs[accountID] = struct{}{}
+	return true
+}
+
+func (s *Server) releaseAccountID(accountID string) {
+	s.mu.Lock()
+	delete(s.reservedAccountIDs, accountID)
+	s.mu.Unlock()
+}
+
 func (s *Server) recordOAuthComplete(p *pendingOAuth, acct state.Account, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.oauthSessions, p.sessionID)
+	if !p.isReauth {
+		delete(s.reservedAccountIDs, p.accountID)
+	}
 	if s.closed || p.removed.Load() {
 		return
 	}

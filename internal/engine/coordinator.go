@@ -235,6 +235,8 @@ func (c *Coordinator) Start(ctx context.Context) error {
 		for _, a := range actors {
 			_ = a.cancelAndCloseWatch()
 		}
+		clear(c.actors)
+		clear(c.states)
 		_ = batchWriter.Close()
 	}
 

@@ -31,11 +31,15 @@ func Listen(endpoint string) (net.Listener, error) {
 	}
 
 	dir := filepath.Dir(endpoint)
+	_, statErr := os.Lstat(dir)
+	dirCreated := errors.Is(statErr, os.ErrNotExist)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("ipc: create socket directory: %w", err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("ipc: chmod socket directory: %w", err)
+	if dirCreated || strings.HasPrefix(filepath.Base(dir), "insync-alt") {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("ipc: chmod socket directory: %w", err)
+		}
 	}
 
 	if err := prepareSocketPath(endpoint, net.DialTimeout); err != nil {
