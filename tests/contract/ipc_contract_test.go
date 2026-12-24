@@ -246,7 +246,7 @@ func newContractHarness(t *testing.T, makeStore func(acct state.Account, m state
 		defer stopCancel()
 		_ = h.coord.Stop(stopCtx)
 		_ = h.store.Close()
-		assertNoRcloneConfig(t, h.configDir, h.rcloneConf)
+		assertNoRcloneConfig(t, h.rootDir, h.rcloneConf)
 	})
 	return h
 }
@@ -296,20 +296,26 @@ func testIPCEndpoint(dataDir string) string {
 	return filepath.Join(dataDir, "s.sock")
 }
 
-func assertNoRcloneConfig(t *testing.T, configDir, rcloneConf string) {
+func assertNoRcloneConfig(t *testing.T, rootDir, rcloneConf string) {
 	t.Helper()
 	if _, err := os.Stat(rcloneConf); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("rclone.conf must never be created at %q (stat err=%v)", rcloneConf, err)
 	}
-	_ = filepath.WalkDir(configDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
+	for _, sub := range []string{"config", "appdata", "localappdata", ".config", "data"} {
+		dir := filepath.Join(rootDir, sub)
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if !d.IsDir() && strings.Contains(strings.ToLower(d.Name()), "rclone") {
+				t.Errorf("unexpected rclone config file created: %s", p)
+			}
 			return nil
-		}
-		if !d.IsDir() && strings.Contains(strings.ToLower(d.Name()), "rclone") {
-			t.Errorf("unexpected rclone config file created: %s", p)
-		}
-		return nil
-	})
+		})
+	}
 }
 
 func sendRawFrame(t *testing.T, endpoint, payload string) ipc.Response {
@@ -439,6 +445,9 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 		AccountID: davRes.Account.ID,
 		Password:  "contract-pass-rotated",
 	}, &reauthRes)
+	if reauthRes.Account.ID != davRes.Account.ID || reauthRes.Account.Status != "active" || reauthRes.OAuth != nil {
+		t.Fatalf("unexpected WebDAV reauth result: %+v", reauthRes)
+	}
 
 	var accts ipc.AccountListResult
 	h.mustCall(ipc.MethodAccountList, nil, &accts)
@@ -483,6 +492,9 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 		MappingID:      mp.ID,
 		ConflictPolicy: &newPolicy,
 	}, &mp)
+	if mp.ConflictPolicy != state.PolicyQueue {
+		t.Fatalf("mapping.update ConflictPolicy = %q, want %q", mp.ConflictPolicy, state.PolicyQueue)
+	}
 
 	// Rules: selective_sync.set/get and ignore.set/get.
 	var selRes ipc.SelectiveSyncGetResult
@@ -516,9 +528,21 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 	if mp.Paused {
 		t.Fatalf("expected mapping resumed")
 	}
-	h.mustCall(ipc.MethodSyncPauseAll, nil, nil)
-	h.mustCall(ipc.MethodSyncResumeAll, nil, nil)
-	h.mustCall(ipc.MethodSyncRetryAll, nil, nil)
+	var pauseAllRes, resumeAllRes, retryAllRes json.RawMessage
+	h.mustCall(ipc.MethodSyncPauseAll, nil, &pauseAllRes)
+	h.mustCall(ipc.MethodDaemonStatus, nil, &status)
+	if !status.GlobalPaused || status.State != engine.StatePaused {
+		t.Fatalf("after sync.pause_all: global_paused=%v state=%q, want true/paused", status.GlobalPaused, status.State)
+	}
+	h.mustCall(ipc.MethodSyncResumeAll, nil, &resumeAllRes)
+	h.mustCall(ipc.MethodDaemonStatus, nil, &status)
+	if status.GlobalPaused || status.State == engine.StatePaused {
+		t.Fatalf("after sync.resume_all: global_paused=%v state=%q, want false/active", status.GlobalPaused, status.State)
+	}
+	h.mustCall(ipc.MethodSyncRetryAll, nil, &retryAllRes)
+	if !json.Valid(pauseAllRes) || !json.Valid(resumeAllRes) || !json.Valid(retryAllRes) {
+		t.Fatalf("invalid JSON results from sync controls: pause=%q resume=%q retry=%q", string(pauseAllRes), string(resumeAllRes), string(retryAllRes))
+	}
 
 	// Seed a file under included "docs/" so remote.list_tree & conflict workflow operate on real files.
 	seedPath := filepath.Join(localRoot, "docs", "note.txt")
@@ -548,9 +572,51 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 	// 5. Conflicts: policy, list, resolve, and -32003 conflict error.
 	var policyRes ipc.ConflictSetPolicyParams
 	h.mustCall(ipc.MethodConflictSetPolicy, ipc.ConflictSetPolicyParams{
+		MappingID: "",
+		Policy:    state.PolicyAutoRename,
+	}, &policyRes)
+	if policyRes.MappingID != "" || policyRes.Policy != state.PolicyAutoRename {
+		t.Fatalf("unexpected global set_policy result: %+v", policyRes)
+	}
+	h.mustCall(ipc.MethodDaemonStatus, nil, &status)
+	if status.DefaultConflictPolicy != state.PolicyAutoRename {
+		t.Fatalf("daemon.status DefaultConflictPolicy = %q, want %q", status.DefaultConflictPolicy, state.PolicyAutoRename)
+	}
+	h.mustCall(ipc.MethodConflictSetPolicy, ipc.ConflictSetPolicyParams{
+		MappingID: "",
+		Policy:    state.PolicyQueue,
+	}, &policyRes)
+	if policyRes.Policy != state.PolicyQueue {
+		t.Fatalf("unexpected global set_policy reset result: %+v", policyRes)
+	}
+	h.mustCall(ipc.MethodDaemonStatus, nil, &status)
+	if status.DefaultConflictPolicy != state.PolicyQueue {
+		t.Fatalf("daemon.status DefaultConflictPolicy = %q, want %q", status.DefaultConflictPolicy, state.PolicyQueue)
+	}
+
+	h.mustCall(ipc.MethodConflictSetPolicy, ipc.ConflictSetPolicyParams{
+		MappingID: mp.ID,
+		Policy:    state.PolicyAutoRename,
+	}, &policyRes)
+	if policyRes.MappingID != mp.ID || policyRes.Policy != state.PolicyAutoRename {
+		t.Fatalf("unexpected mapping set_policy result: %+v", policyRes)
+	}
+	h.mustCall(ipc.MethodMappingList, nil, &mapList)
+	if len(mapList.Mappings) != 1 || mapList.Mappings[0].ConflictPolicy != state.PolicyAutoRename {
+		t.Fatalf("mapping.list after set_policy = %+v, want conflict_policy=%q", mapList.Mappings, state.PolicyAutoRename)
+	}
+
+	h.mustCall(ipc.MethodConflictSetPolicy, ipc.ConflictSetPolicyParams{
 		MappingID: mp.ID,
 		Policy:    state.PolicyQueue,
 	}, &policyRes)
+	if policyRes.MappingID != mp.ID || policyRes.Policy != state.PolicyQueue {
+		t.Fatalf("unexpected mapping set_policy reset result: %+v", policyRes)
+	}
+	h.mustCall(ipc.MethodMappingList, nil, &mapList)
+	if len(mapList.Mappings) != 1 || mapList.Mappings[0].ConflictPolicy != state.PolicyQueue {
+		t.Fatalf("mapping.list after set_policy reset = %+v, want conflict_policy=%q", mapList.Mappings, state.PolicyQueue)
+	}
 
 	if err := os.WriteFile(seedPath, []byte("local-v2-edited"), 0o644); err != nil {
 		t.Fatalf("write local edit: %v", err)

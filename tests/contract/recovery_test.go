@@ -174,7 +174,7 @@ func newRecoveryEnv(t *testing.T) *recoveryEnv {
 		baseEnv:    env,
 	}
 	t.Cleanup(func() {
-		assertNoRcloneConfig(t, re.configDir, re.rcloneConf)
+		assertNoRcloneConfig(t, re.rootDir, re.rcloneConf)
 	})
 	return re
 }
@@ -723,24 +723,31 @@ func TestSubprocess_HardKillCrashRecoveryAndZeroSecretLeak(t *testing.T) {
 		t.Fatalf("timed out waiting for in-flight GET to stall")
 	}
 
-	// Wait briefly until the in-flight download has written partial bytes to a staging temp file.
+	// Wait until the in-flight download has created a real staging temp file before hard-killing.
+	var inFlightTmps []string
 	tmpDeadline := time.Now().Add(2 * time.Second)
 	for {
-		entries, _ := os.ReadDir(localRoot)
-		found := false
+		entries, err := os.ReadDir(localRoot)
+		if err != nil {
+			close(stallRelease)
+			t.Fatalf("ReadDir localRoot while waiting for staging temp file: %v", err)
+		}
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), ".insync-alt.tmp.") {
-				found = true
-				break
+				inFlightTmps = append(inFlightTmps, filepath.Join(localRoot, e.Name()))
 			}
 		}
-		if found || time.Now().After(tmpDeadline) {
+		if len(inFlightTmps) > 0 {
 			break
+		}
+		if time.Now().After(tmpDeadline) {
+			close(stallRelease)
+			t.Fatalf("timed out waiting for in-flight download to create .insync-alt.tmp.* staging file in %q", localRoot)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	// Drop an explicit leftover .insync-alt.tmp.<uuid> staging file.
+	// Drop an explicit leftover .insync-alt.tmp.<uuid> staging file alongside the real in-flight one.
 	staleTmp := filepath.Join(localRoot, ".insync-alt.tmp."+uuid.NewString())
 	if err := os.WriteFile(staleTmp, []byte("stale-partial-bytes"), 0o644); err != nil {
 		close(stallRelease)
@@ -772,9 +779,11 @@ func TestSubprocess_HardKillCrashRecoveryAndZeroSecretLeak(t *testing.T) {
 	// Restart fresh syncd on the exact same --data-dir and --endpoint.
 	daemon2 := re.startSyncd("debug")
 
-	// Stale temp file must be swept immediately on coordinator startup.
-	if _, err := os.Lstat(staleTmp); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected leftover temp file %q to be cleaned up on restart, stat err=%v", staleTmp, err)
+	// Both the real interrupted staging file(s) and the dropped stale temp file must be swept immediately.
+	for _, tmpPath := range append(inFlightTmps, staleTmp) {
+		if _, err := os.Lstat(tmpPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected leftover temp file %q to be cleaned up on restart, stat err=%v", tmpPath, err)
+		}
 	}
 
 	// Complete pending syncs and verify byte-exact parity across all files.
