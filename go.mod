@@ -3,6 +3,7 @@ module insync-alt
 go 1.27.5
 
 require (
+	github.com/Microsoft/go-winio v0.6.4
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/google/uuid v1.6.0
 	github.com/rclone/rclone v1.76.1
