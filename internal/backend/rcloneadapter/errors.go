@@ -1,0 +1,135 @@
+package rcloneadapter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"insync-alt/internal/backend"
+
+	webdavapi "github.com/rclone/rclone/backend/webdav/api"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
+	"golang.org/x/oauth2"
+	"google.golang.org/api/googleapi"
+)
+
+func parseRetryAfter(headerVal string, now time.Time) time.Duration {
+	s := strings.TrimSpace(headerVal)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(s); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(s); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		return d
+	}
+	return 0
+}
+
+func mapError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+
+	if retryAt := fserrors.RetryAfterErrorTime(err); !retryAt.IsZero() {
+		d := time.Until(retryAt)
+		if d < 0 {
+			d = 0
+		}
+		return &backend.ErrRateLimit{RetryAfter: d, Err: err}
+	}
+
+	var gErr *googleapi.Error
+	if errors.As(err, &gErr) {
+		switch gErr.Code {
+		case http.StatusTooManyRequests:
+			return &backend.ErrRateLimit{
+				RetryAfter: parseRetryAfter(gErr.Header.Get("Retry-After"), time.Now()),
+				Err:        err,
+			}
+		case http.StatusForbidden:
+			if isGoogleRateLimit(gErr) {
+				return &backend.ErrRateLimit{
+					RetryAfter: parseRetryAfter(gErr.Header.Get("Retry-After"), time.Now()),
+					Err:        err,
+				}
+			}
+			return fmt.Errorf("%w: %w", backend.ErrPermissionDenied, err)
+		case http.StatusUnauthorized:
+			return fmt.Errorf("%w: %w", backend.ErrAuthRequired, err)
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %w", backend.ErrNotFound, err)
+		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+		}
+	}
+
+	var davErr *webdavapi.Error
+	if errors.As(err, &davErr) {
+		switch davErr.StatusCode {
+		case http.StatusTooManyRequests:
+			return &backend.ErrRateLimit{Err: err}
+		case http.StatusLocked, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+		case http.StatusUnauthorized:
+			return fmt.Errorf("%w: %w", backend.ErrAuthRequired, err)
+		case http.StatusForbidden:
+			return fmt.Errorf("%w: %w", backend.ErrPermissionDenied, err)
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %w", backend.ErrNotFound, err)
+		}
+	}
+
+	var oauthErr *oauth2.RetrieveError
+	if errors.As(err, &oauthErr) && oauthErr.Response != nil {
+		switch oauthErr.Response.StatusCode {
+		case http.StatusBadRequest, http.StatusUnauthorized:
+			return fmt.Errorf("%w: %w", backend.ErrAuthRequired, err)
+		case http.StatusTooManyRequests:
+			return &backend.ErrRateLimit{
+				RetryAfter: parseRetryAfter(oauthErr.Response.Header.Get("Retry-After"), time.Now()),
+				Err:        err,
+			}
+		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+		}
+	}
+
+	if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
+		return fmt.Errorf("%w: %w", backend.ErrNotFound, err)
+	}
+	if errors.Is(err, fs.ErrorPermissionDenied) {
+		return fmt.Errorf("%w: %w", backend.ErrPermissionDenied, err)
+	}
+
+	if fserrors.IsRetryError(err) || fserrors.ShouldRetry(err) {
+		return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+	}
+
+	return err
+}
+
+func isGoogleRateLimit(gErr *googleapi.Error) bool {
+	for _, item := range gErr.Errors {
+		if item.Reason == "rateLimitExceeded" || item.Reason == "userRateLimitExceeded" {
+			return true
+		}
+	}
+	return false
+}
