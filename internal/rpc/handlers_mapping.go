@@ -19,7 +19,7 @@ type mappingListParams struct {
 	AccountID string `json:"account_id,omitempty"`
 }
 
-func (s *Server) buildMappingInfo(ctx context.Context, m state.Mapping) ipc.MappingInfo {
+func (s *Server) buildMappingInfo(ctx context.Context, m state.Mapping, extraSecrets ...string) ipc.MappingInfo {
 	status := s.coord.MappingState(m.ID)
 	if status == "" {
 		status = m.Status
@@ -41,7 +41,7 @@ func (s *Server) buildMappingInfo(ctx context.Context, m state.Mapping) ipc.Mapp
 		UpdatedAt:          m.UpdatedAt,
 	}
 	if mss, err := s.store.GetMappingSyncState(ctx, m.ID); err == nil {
-		info.LastError = redactMessage(mss.LastError)
+		info.LastError = redactMessage(mss.LastError, extraSecrets...)
 		info.ConsecutiveFailures = mss.ConsecutiveFailures
 		if !mss.LastSuccessAt.IsZero() {
 			t := mss.LastSuccessAt
@@ -61,12 +61,13 @@ func (s *Server) handleMappingList(ctx context.Context, _ *connState, rawParams 
 		return nil, nil, toRPCError(err)
 	}
 	filterAcct := strings.TrimSpace(params.AccountID)
+	allSecrets := s.allAccountSecrets(ctx)
 	out := make([]ipc.MappingInfo, 0, len(mappings))
 	for _, m := range mappings {
 		if filterAcct != "" && m.AccountID != filterAcct {
 			continue
 		}
-		out = append(out, s.buildMappingInfo(ctx, m))
+		out = append(out, s.buildMappingInfo(ctx, m, allSecrets...))
 	}
 	return ipc.MappingListResult{Mappings: out}, nil, nil
 }
@@ -118,11 +119,12 @@ func (s *Server) handleMappingCreate(ctx context.Context, _ *connState, rawParam
 		return nil, nil, toRPCError(err)
 	}
 
+	secrets := s.accountSecrets(ctx, accountID)
 	if err := s.coord.AddMapping(ctx, created.ID); err != nil {
 		_ = s.store.DeleteMapping(ctx, created.ID)
-		return nil, nil, toRPCError(err, s.accountSecrets(accountID)...)
+		return nil, nil, toRPCError(err, secrets...)
 	}
-	return s.buildMappingInfo(ctx, created), nil, nil
+	return s.buildMappingInfo(ctx, created, secrets...), nil, nil
 }
 
 func (s *Server) handleMappingUpdate(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
@@ -188,10 +190,11 @@ func (s *Server) handleMappingUpdate(ctx context.Context, _ *connState, rawParam
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
+	secrets := s.accountSecrets(ctx, updated.AccountID)
 	if err := s.coord.ReloadMapping(ctx, updated.ID); err != nil {
-		return nil, nil, toRPCError(err, s.accountSecrets(updated.AccountID)...)
+		return nil, nil, toRPCError(err, secrets...)
 	}
-	return s.buildMappingInfo(ctx, updated), nil, nil
+	return s.buildMappingInfo(ctx, updated, secrets...), nil, nil
 }
 
 func (s *Server) handleMappingDelete(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
@@ -236,7 +239,7 @@ func (s *Server) handleMappingPause(ctx context.Context, _ *connState, rawParams
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
-	return s.buildMappingInfo(ctx, m), nil, nil
+	return s.buildMappingInfo(ctx, m, s.accountSecrets(ctx, m.AccountID)...), nil, nil
 }
 
 func (s *Server) handleMappingResume(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
@@ -252,14 +255,15 @@ func (s *Server) handleMappingResume(ctx context.Context, _ *connState, rawParam
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
+	secrets := s.accountSecrets(ctx, existing.AccountID)
 	if err := s.coord.ResumeMapping(ctx, mappingID); err != nil {
-		return nil, nil, toRPCError(err, s.accountSecrets(existing.AccountID)...)
+		return nil, nil, toRPCError(err, secrets...)
 	}
 	m, err := s.store.GetMapping(ctx, mappingID)
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
-	return s.buildMappingInfo(ctx, m), nil, nil
+	return s.buildMappingInfo(ctx, m, secrets...), nil, nil
 }
 
 func (s *Server) handleRemoteListTree(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
@@ -279,7 +283,7 @@ func (s *Server) handleRemoteListTree(ctx context.Context, _ *connState, rawPara
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
-	secrets := s.accountSecrets(acct.ID)
+	secrets := s.accountSecrets(ctx, acct.ID)
 
 	basePath, err := normalizeRemotePath(params.Path)
 	if err != nil {
@@ -454,11 +458,11 @@ func (s *Server) handleIgnoreSet(ctx context.Context, _ *connState, rawParams js
 
 	if scope == state.ScopeGlobal {
 		if err := s.coord.ReloadAllMappings(ctx); err != nil {
-			return nil, nil, toRPCError(err)
+			return nil, nil, toRPCError(err, s.allAccountSecrets(ctx)...)
 		}
 	} else {
 		if err := s.coord.ReloadMapping(ctx, scope); err != nil {
-			return nil, nil, toRPCError(err)
+			return nil, nil, toRPCError(err, s.secretsForMapping(ctx, scope)...)
 		}
 	}
 

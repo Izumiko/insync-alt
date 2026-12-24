@@ -63,7 +63,7 @@ func (s *Server) handleConflictResolve(ctx context.Context, _ *connState, rawPar
 	}
 
 	if err := s.coord.ResolveConflict(ctx, conflictID, resolution); err != nil {
-		return nil, nil, toRPCError(err, s.accountSecrets(m.AccountID)...)
+		return nil, nil, toRPCError(err, s.accountSecrets(ctx, m.AccountID)...)
 	}
 	resolved, err := s.store.GetConflict(ctx, conflictID)
 	if err != nil {
@@ -131,7 +131,8 @@ func (s *Server) handleActivityList(ctx context.Context, _ *connState, rawParams
 		}
 		fetchLimit = params.Limit + params.Offset
 	}
-	rows, err := s.store.ListActivities(ctx, strings.TrimSpace(params.MappingID), fetchLimit)
+	mappingID := strings.TrimSpace(params.MappingID)
+	rows, err := s.store.ListActivities(ctx, mappingID, fetchLimit)
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
@@ -143,9 +144,10 @@ func (s *Server) handleActivityList(ctx context.Context, _ *connState, rawParams
 		rows = rows[:params.Limit]
 	}
 
+	secrets := s.secretsForMapping(ctx, mappingID)
 	out := make([]ipc.ActivityInfo, 0, len(rows))
 	for _, ev := range rows {
-		out = append(out, toActivityInfo(ev))
+		out = append(out, toActivityInfo(ev, secrets...))
 	}
 	return ipc.ActivityListResult{Activities: out}, nil, nil
 }
@@ -165,7 +167,7 @@ func (s *Server) handleSyncTriggerScan(ctx context.Context, _ *connState, rawPar
 			return nil, nil, rpcError(ipc.CodePaused, "mapping is paused")
 		}
 		if err := s.coord.TriggerScan(ctx, mappingID); err != nil {
-			return nil, nil, toRPCError(err, s.accountSecrets(m.AccountID)...)
+			return nil, nil, toRPCError(err, s.accountSecrets(ctx, m.AccountID)...)
 		}
 		return struct{}{}, nil, nil
 	}
@@ -181,7 +183,7 @@ func (s *Server) handleSyncTriggerScan(ctx context.Context, _ *connState, rawPar
 			continue
 		}
 		if err := s.coord.TriggerScan(ctx, m.ID); err != nil {
-			secrets = append(secrets, s.accountSecrets(m.AccountID)...)
+			secrets = append(secrets, s.accountSecrets(ctx, m.AccountID)...)
 			errs = append(errs, err)
 		}
 	}
@@ -214,7 +216,7 @@ func (s *Server) handleSyncResumeAll(ctx context.Context, _ *connState, rawParam
 		return nil, nil, toRPCError(err)
 	}
 	if err := s.coord.ResumeAll(ctx); err != nil {
-		return nil, nil, toRPCError(err)
+		return nil, nil, toRPCError(err, s.allAccountSecrets(ctx)...)
 	}
 	return struct{}{}, nil, nil
 }
@@ -225,7 +227,7 @@ func (s *Server) handleSyncRetryAll(ctx context.Context, _ *connState, rawParams
 		return nil, nil, err
 	}
 	if err := s.coord.RetryAll(ctx); err != nil {
-		return nil, nil, toRPCError(err)
+		return nil, nil, toRPCError(err, s.allAccountSecrets(ctx)...)
 	}
 	return struct{}{}, nil, nil
 }

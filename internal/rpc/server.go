@@ -91,6 +91,7 @@ func (cc *connState) setSubscription(cancel context.CancelFunc, unsub func()) {
 
 type completedOAuthRecord struct {
 	sessionID string
+	accountID string
 	acct      state.Account
 	err       error
 }
@@ -474,11 +475,14 @@ func (s *Server) invalidateAccount(accountID string) {
 	}
 }
 
-func (s *Server) accountSecrets(accountID string) []string {
+func (s *Server) accountSecrets(ctx context.Context, accountID string) []string {
 	if accountID == "" {
 		return nil
 	}
-	acct, err := s.store.GetAccount(s.ctx, accountID)
+	if ctx == nil || ctx.Err() != nil {
+		ctx = s.ctx
+	}
+	acct, err := s.store.GetAccount(ctx, accountID)
 	if err != nil || acct.CredentialKey == "" {
 		return nil
 	}
@@ -487,6 +491,42 @@ func (s *Server) accountSecrets(accountID string) []string {
 		return nil
 	}
 	return secretsFromCredentials(creds)
+}
+
+func (s *Server) secretsForMapping(ctx context.Context, mappingID string) []string {
+	if ctx == nil || ctx.Err() != nil {
+		ctx = s.ctx
+	}
+	if mappingID == "" {
+		return s.allAccountSecrets(ctx)
+	}
+	m, err := s.store.GetMapping(ctx, mappingID)
+	if err != nil {
+		return s.allAccountSecrets(ctx)
+	}
+	return s.accountSecrets(ctx, m.AccountID)
+}
+
+func (s *Server) allAccountSecrets(ctx context.Context) []string {
+	if ctx == nil || ctx.Err() != nil {
+		ctx = s.ctx
+	}
+	accounts, err := s.store.ListAccounts(ctx)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, acct := range accounts {
+		if acct.CredentialKey == "" {
+			continue
+		}
+		creds, err := s.vault.Get(acct.CredentialKey)
+		if err != nil {
+			continue
+		}
+		out = append(out, secretsFromCredentials(creds)...)
+	}
+	return out
 }
 
 func decodeParams(raw json.RawMessage, dst any, allowEmpty bool) *ipc.RPCError {

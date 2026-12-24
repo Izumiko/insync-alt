@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 
@@ -26,6 +27,7 @@ type pendingOAuth struct {
 
 	mu        sync.Mutex
 	secrets   []string
+	removed   atomic.Bool
 	once      sync.Once
 	finalAcct state.Account
 	finalErr  error
@@ -257,6 +259,22 @@ func (s *Server) handleAccountRemove(ctx context.Context, _ *connState, rawParam
 		return nil, nil, toRPCError(err)
 	}
 
+	// Cancel any pending OAuth sessions for this account and wait for them to finish
+	// before stopping mappings and deleting the account + vault entry.
+	pending := s.detachOAuthSessionsForAccount(acct.ID)
+	if s.oauth != nil {
+		for _, p := range pending {
+			_ = s.oauth.CancelOAuth(p.sessionID)
+		}
+	}
+	for _, p := range pending {
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			return nil, nil, toRPCError(ctx.Err())
+		}
+	}
+
 	mappings, err := s.store.ListMappings(ctx)
 	if err != nil {
 		return nil, nil, toRPCError(err)
@@ -274,7 +292,7 @@ func (s *Server) handleAccountRemove(ctx context.Context, _ *connState, rawParam
 		return nil, nil, toRPCError(err)
 	}
 	s.invalidateAccount(acct.ID)
-	if err := s.vault.Delete(acct.CredentialKey); err != nil {
+	if err := s.vault.Delete(acct.CredentialKey); err != nil && !errors.Is(err, credentials.ErrNotFound) {
 		return nil, nil, toRPCError(err)
 	}
 	return struct{}{}, nil, nil
@@ -446,9 +464,18 @@ func (s *Server) finalizeOAuth(p *pendingOAuth, res rcloneadapter.OAuthResult) (
 
 		secrets := append(p.getSecrets(), secretsFromCredentials(res.Credentials)...)
 
+		if p.removed.Load() {
+			if err := s.vault.Delete(p.credKey); err != nil && !errors.Is(err, credentials.ErrNotFound) {
+				s.logger.Warn("delete orphan oauth credentials failed", "error", redactMessage(err.Error(), secrets...))
+			}
+			p.finalErr = rpcError(ipc.CodeNotFound, "account was removed", secrets...)
+			s.recordOAuthComplete(p, state.Account{}, p.finalErr)
+			return
+		}
+
 		if res.Err != nil {
 			p.finalErr = toRPCError(res.Err, secrets...)
-			s.recordOAuthComplete(p.sessionID, state.Account{}, p.finalErr)
+			s.recordOAuthComplete(p, state.Account{}, p.finalErr)
 			return
 		}
 
@@ -458,7 +485,7 @@ func (s *Server) finalizeOAuth(p *pendingOAuth, res rcloneadapter.OAuthResult) (
 				_ = s.vault.Delete(p.credKey)
 			}
 			p.finalErr = dbCtx.Err()
-			s.recordOAuthComplete(p.sessionID, state.Account{}, p.finalErr)
+			s.recordOAuthComplete(p, state.Account{}, p.finalErr)
 			return
 		}
 
@@ -472,6 +499,9 @@ func (s *Server) finalizeOAuth(p *pendingOAuth, res rcloneadapter.OAuthResult) (
 				CredentialKey: p.credKey,
 				Status:        "active",
 			})
+			if errors.Is(err, state.ErrNotFound) {
+				_ = s.vault.Delete(p.credKey)
+			}
 		} else {
 			saved, err = s.store.CreateAccount(dbCtx, state.Account{
 				ID:            p.accountID,
@@ -486,18 +516,18 @@ func (s *Server) finalizeOAuth(p *pendingOAuth, res rcloneadapter.OAuthResult) (
 		}
 		if err != nil {
 			p.finalErr = toRPCError(err, secrets...)
-			s.recordOAuthComplete(p.sessionID, state.Account{}, p.finalErr)
+			s.recordOAuthComplete(p, state.Account{}, p.finalErr)
 			return
 		}
 
 		p.finalAcct = saved
 		s.invalidateAccount(saved.ID)
-		if p.isReauth && s.ctx.Err() == nil {
+		if p.isReauth && s.ctx.Err() == nil && !p.removed.Load() {
 			if reloadErr := s.reloadAccountMappings(s.ctx, saved.ID); reloadErr != nil {
 				s.logger.Warn("reload mappings after oauth reauth failed", "account_id", saved.ID, "error", redactMessage(reloadErr.Error(), secrets...))
 			}
 		}
-		s.recordOAuthComplete(p.sessionID, saved, nil)
+		s.recordOAuthComplete(p, saved, nil)
 	})
 
 	<-p.done
@@ -519,19 +549,43 @@ func (s *Server) lookupOAuthSession(sessionID string) (*pendingOAuth, *completed
 	return nil, nil, false
 }
 
-func (s *Server) recordOAuthComplete(sessionID string, acct state.Account, err error) {
+func (s *Server) detachOAuthSessionsForAccount(accountID string) []*pendingOAuth {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.oauthSessions, sessionID)
-	if s.closed {
+	var detached []*pendingOAuth
+	for id, p := range s.oauthSessions {
+		if p.accountID == accountID {
+			p.removed.Store(true)
+			delete(s.oauthSessions, id)
+			detached = append(detached, p)
+		}
+	}
+	kept := s.completedOAuth[:0]
+	for _, rec := range s.completedOAuth {
+		if rec.accountID == accountID {
+			continue
+		}
+		kept = append(kept, rec)
+	}
+	clear(s.completedOAuth[len(kept):])
+	s.completedOAuth = kept
+	return detached
+}
+
+func (s *Server) recordOAuthComplete(p *pendingOAuth, acct state.Account, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.oauthSessions, p.sessionID)
+	if s.closed || p.removed.Load() {
 		return
 	}
+	rec := completedOAuthRecord{sessionID: p.sessionID, accountID: p.accountID, acct: acct, err: err}
 	if len(s.completedOAuth) >= maxCompletedOAuth {
 		copy(s.completedOAuth, s.completedOAuth[1:])
-		s.completedOAuth[len(s.completedOAuth)-1] = completedOAuthRecord{sessionID: sessionID, acct: acct, err: err}
+		s.completedOAuth[len(s.completedOAuth)-1] = rec
 		return
 	}
-	s.completedOAuth = append(s.completedOAuth, completedOAuthRecord{sessionID: sessionID, acct: acct, err: err})
+	s.completedOAuth = append(s.completedOAuth, rec)
 }
 
 func (s *Server) reloadAccountMappings(ctx context.Context, accountID string) error {

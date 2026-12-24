@@ -58,9 +58,10 @@ func (s *Server) handleDaemonStatus(ctx context.Context, _ *connState, rawParams
 		defaultPolicy = state.PolicyQueue
 	}
 
+	allSecrets := s.allAccountSecrets(ctx)
 	mappings := make([]ipc.MappingInfo, 0, len(rawMappings))
 	for _, m := range rawMappings {
-		mappings = append(mappings, s.buildMappingInfo(ctx, m))
+		mappings = append(mappings, s.buildMappingInfo(ctx, m, allSecrets...))
 	}
 
 	uptime := int64(time.Since(s.startedAt).Seconds())
@@ -189,7 +190,7 @@ func (s *Server) convertBusEvent(ev engine.BusEvent) (ipc.Notification, bool) {
 		payload = ipc.StateChangedEvent{
 			MappingID:  ev.MappingID,
 			State:      ev.State,
-			Error:      redactMessage(ev.Error),
+			Error:      redactMessage(ev.Error, s.secretsForMapping(s.ctx, ev.MappingID)...),
 			OccurredAt: ev.OccurredAt,
 		}
 	case engine.EventTransferProgress:
@@ -226,7 +227,7 @@ func (s *Server) convertBusEvent(ev engine.BusEvent) (ipc.Notification, bool) {
 		method = ipc.EventActivityAdded
 		payload = ipc.ActivityAddedEvent{
 			MappingID:  ev.MappingID,
-			Activity:   toActivityInfo(*ev.Activity),
+			Activity:   toActivityInfo(*ev.Activity, s.secretsForMapping(s.ctx, ev.MappingID)...),
 			OccurredAt: ev.OccurredAt,
 		}
 	default:
@@ -330,13 +331,13 @@ func toConflictInfo(c state.Conflict) ipc.ConflictInfo {
 	return info
 }
 
-func toActivityInfo(a state.ActivityEvent) ipc.ActivityInfo {
+func toActivityInfo(a state.ActivityEvent, extraSecrets ...string) ipc.ActivityInfo {
 	return ipc.ActivityInfo{
 		ID:        a.ID,
 		MappingID: a.MappingID,
 		RelPath:   a.RelPath,
 		Kind:      a.Kind,
-		Message:   redactMessage(a.Message),
+		Message:   redactMessage(a.Message, extraSecrets...),
 		CreatedAt: a.CreatedAt,
 	}
 }

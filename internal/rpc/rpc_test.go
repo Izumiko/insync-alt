@@ -53,9 +53,10 @@ type testDAVServer struct {
 	server *httptest.Server
 	fs     webdav.FileSystem
 
-	mu   sync.Mutex
-	user string
-	pass string
+	mu       sync.Mutex
+	user     string
+	pass     string
+	force401 bool
 }
 
 func newTestDAVServer(t *testing.T, user, pass string) *testDAVServer {
@@ -72,11 +73,11 @@ func newTestDAVServer(t *testing.T, user, pass string) *testDAVServer {
 	}
 	ds.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ds.mu.Lock()
-		wantUser, wantPass := ds.user, ds.pass
+		wantUser, wantPass, force401 := ds.user, ds.pass, ds.force401
 		ds.mu.Unlock()
 
 		u, p, ok := r.BasicAuth()
-		if !ok || u != wantUser || p != wantPass {
+		if force401 || !ok || u != wantUser || p != wantPass {
 			w.Header().Set("WWW-Authenticate", `Basic realm="rpc-test"`)
 			http.Error(w, "unauthorized for "+wantPass, http.StatusUnauthorized)
 			return
@@ -85,6 +86,12 @@ func newTestDAVServer(t *testing.T, user, pass string) *testDAVServer {
 	}))
 	t.Cleanup(ds.server.Close)
 	return ds
+}
+
+func (ds *testDAVServer) setForce401(v bool) {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	ds.force401 = v
 }
 
 func (ds *testDAVServer) setPassword(pass string) {
@@ -1216,4 +1223,299 @@ func TestRPC_ErrorCodesAndSecretRedaction(t *testing.T) {
 			t.Fatalf("slog logs leaked secret %q: %s", secret, logs)
 		}
 	}
+}
+
+func TestRPC_LiteralSecretRedactionAcrossStatusEventsAndSyncRPCs(t *testing.T) {
+	h := newRPCHarness(t)
+	const secret = "lit-dav-pass-REDACT-98765"
+
+	var subRes ipc.SubscribeResult
+	h.mustCall(ipc.MethodDaemonSubscribe, ipc.SubscribeParams{
+		Events: []string{ipc.EventStateChanged, ipc.EventActivityAdded},
+	}, &subRes)
+
+	dav := newTestDAVServer(t, "eve", secret)
+	acct := h.addWebDAVAccount("Eve DAV", dav.server.URL, "eve", secret)
+
+	syncDir := filepath.Join(t.TempDir(), "eve-sync")
+	if err := os.MkdirAll(syncDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	var mp ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID: acct.ID,
+		LocalRoot: syncDir,
+		Mode:      state.ModeTwoWay,
+	}, &mp)
+
+	// Force HTTP 401 whose body echoes the account's exact literal password.
+	dav.setForce401(true)
+	trigErr := h.expectRPCCode(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, ipc.CodeAuthRequired)
+	if strings.Contains(trigErr.Message, secret) {
+		t.Fatalf("sync.trigger_scan error leaked literal password: %q", trigErr.Message)
+	}
+
+	// Verify event.state_changed and event.activity_added payloads redact literal password.
+	sawStateErr := false
+	sawActivityErr := false
+	deadline := time.After(3 * time.Second)
+	for !sawStateErr || !sawActivityErr {
+		select {
+		case notif := <-h.client.Events():
+			if strings.Contains(string(notif.Params), secret) {
+				t.Fatalf("push event %s leaked literal password: %s", notif.Method, string(notif.Params))
+			}
+			switch notif.Method {
+			case ipc.EventStateChanged:
+				var ev ipc.StateChangedEvent
+				if err := json.Unmarshal(notif.Params, &ev); err != nil {
+					t.Fatalf("unmarshal state_changed: %v", err)
+				}
+				if ev.MappingID == mp.ID && ev.Error != "" {
+					sawStateErr = true
+				}
+			case ipc.EventActivityAdded:
+				var ev ipc.ActivityAddedEvent
+				if err := json.Unmarshal(notif.Params, &ev); err != nil {
+					t.Fatalf("unmarshal activity_added: %v", err)
+				}
+				if ev.MappingID == mp.ID && ev.Activity.Kind == "error" && ev.Activity.Message != "" {
+					sawActivityErr = true
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for redacted error events (state=%v activity=%v)", sawStateErr, sawActivityErr)
+		}
+	}
+
+	// Verify daemon.status redacts MappingInfo.LastError.
+	var status ipc.DaemonStatusResult
+	h.mustCall(ipc.MethodDaemonStatus, nil, &status)
+	foundStatusErr := false
+	for _, m := range status.Mappings {
+		if m.ID == mp.ID && m.LastError != "" {
+			foundStatusErr = true
+			if strings.Contains(m.LastError, secret) {
+				t.Fatalf("daemon.status LastError leaked literal password: %q", m.LastError)
+			}
+		}
+	}
+	if !foundStatusErr {
+		t.Fatalf("expected non-empty LastError in daemon.status: %+v", status.Mappings)
+	}
+
+	// Verify mapping.list redacts MappingInfo.LastError.
+	var mList ipc.MappingListResult
+	h.mustCall(ipc.MethodMappingList, nil, &mList)
+	foundListErr := false
+	for _, m := range mList.Mappings {
+		if m.ID == mp.ID && m.LastError != "" {
+			foundListErr = true
+			if strings.Contains(m.LastError, secret) {
+				t.Fatalf("mapping.list LastError leaked literal password: %q", m.LastError)
+			}
+		}
+	}
+	if !foundListErr {
+		t.Fatalf("expected non-empty LastError in mapping.list: %+v", mList.Mappings)
+	}
+
+	// Verify activity.list redacts ActivityInfo.Message.
+	var acts ipc.ActivityListResult
+	h.mustCall(ipc.MethodActivityList, ipc.ActivityListParams{MappingID: mp.ID}, &acts)
+	foundActErr := false
+	for _, a := range acts.Activities {
+		if a.Kind == "error" && a.Message != "" {
+			foundActErr = true
+			if strings.Contains(a.Message, secret) {
+				t.Fatalf("activity.list Message leaked literal password: %q", a.Message)
+			}
+		}
+	}
+	if !foundActErr {
+		t.Fatalf("expected non-empty error activity in activity.list: %+v", acts.Activities)
+	}
+
+	// Verify sync.retry_all and sync.resume_all redact literal password in RPC errors.
+	retryErr := h.expectRPCCode(ipc.MethodSyncRetryAll, nil, ipc.CodeAuthRequired)
+	if strings.Contains(retryErr.Message, secret) {
+		t.Fatalf("sync.retry_all error leaked literal password: %q", retryErr.Message)
+	}
+	h.mustCall(ipc.MethodSyncPauseAll, nil, nil)
+	resumeErr := h.expectRPCCode(ipc.MethodSyncResumeAll, nil, ipc.CodeAuthRequired)
+	if strings.Contains(resumeErr.Message, secret) {
+		t.Fatalf("sync.resume_all error leaked literal password: %q", resumeErr.Message)
+	}
+
+	if logs := h.logBuf.String(); strings.Contains(logs, secret) {
+		t.Fatalf("slog logs leaked literal password: %s", logs)
+	}
+}
+
+func TestRPC_AccountRemoveCancelsActiveOAuthReauthAndPreventsOrphans(t *testing.T) {
+	h := newRPCHarness(t)
+	tokenSrv := newOAuthTokenServer(t, "initial-oauth-tok-111", "initial-oauth-ref-222")
+
+	// Part A: removing an account with a pending loopback reauth session cancels the session,
+	// releases the bound port, purges session records, and leaves zero vault keys.
+	var start ipc.StartOAuthResult
+	h.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		Provider:     "gdrive",
+		DisplayName:  "OAuth To Remove",
+		ClientID:     "rm-cid",
+		ClientSecret: "rm-csec-secret-333",
+		AuthURL:      tokenSrv.URL + "/auth",
+		TokenURL:     tokenSrv.URL + "/token",
+		Headless:     true,
+	}, &start)
+	var created ipc.CompleteOAuthResult
+	h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         start.SessionID,
+		CodeOrCallbackURL: "init-code",
+	}, &created)
+
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve free port: %v", err)
+	}
+	reauthAddr := probe.Addr().String()
+	_ = probe.Close()
+
+	var reauthRes ipc.AccountReauthResult
+	h.mustCall(ipc.MethodAccountReauth, ipc.AccountReauthParams{
+		AccountID:  created.Account.ID,
+		ListenAddr: reauthAddr,
+	}, &reauthRes)
+	if reauthRes.OAuth == nil || reauthRes.OAuth.Mode != "loopback" {
+		t.Fatalf("expected loopback reauth session, got %+v", reauthRes)
+	}
+
+	h.mustCall(ipc.MethodAccountRemove, ipc.AccountRemoveParams{AccountID: created.Account.ID}, nil)
+
+	rebind, err := net.Listen("tcp", reauthAddr)
+	if err != nil {
+		t.Fatalf("expected loopback port %q released after account.remove: %v", reauthAddr, err)
+	}
+	_ = rebind.Close()
+
+	h.expectRPCCode(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         reauthRes.OAuth.SessionID,
+		CodeOrCallbackURL: "late-code",
+	}, ipc.CodeNotFound)
+
+	keys, err := h.vault.ListKeys()
+	if err != nil {
+		t.Fatalf("vault.ListKeys: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("expected zero vault keys after account.remove, got %v", keys)
+	}
+
+	// Part B: exchangeAndSave racing with account.remove must leave zero orphaned credentials.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var blockOnce atomic.Bool
+	blockOnce.Store(true)
+	blockingTokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if blockOnce.CompareAndSwap(true, false) {
+			close(entered)
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "racing-tok-secret-444",
+			"refresh_token": "racing-ref-secret-555",
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+		})
+	}))
+	t.Cleanup(blockingTokenSrv.Close)
+
+	var start2 ipc.StartOAuthResult
+	h.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		Provider:     "dropbox",
+		DisplayName:  "OAuth Race Remove",
+		ClientID:     "race-cid",
+		ClientSecret: "race-csec-secret-666",
+		AuthURL:      tokenSrv.URL + "/auth",
+		TokenURL:     tokenSrv.URL + "/token",
+		Headless:     true,
+	}, &start2)
+	var created2 ipc.CompleteOAuthResult
+	h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         start2.SessionID,
+		CodeOrCallbackURL: "init-code-2",
+	}, &created2)
+
+	var raceReauth ipc.AccountReauthResult
+	h.mustCall(ipc.MethodAccountReauth, ipc.AccountReauthParams{
+		AccountID:  created2.Account.ID,
+		AuthURL:    blockingTokenSrv.URL + "/auth",
+		TokenURL:   blockingTokenSrv.URL + "/token",
+		ListenAddr: "127.0.0.1:0",
+	}, &raceReauth)
+	if raceReauth.OAuth == nil || raceReauth.OAuth.Mode != "loopback" {
+		t.Fatalf("expected loopback reauth session for race test, got %+v", raceReauth)
+	}
+
+	cbDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(raceReauth.OAuth.RedirectURL + "?code=race-code&state=" + url.QueryEscape(raceReauth.OAuth.State))
+		if err != nil {
+			cbDone <- err
+			return
+		}
+		_ = resp.Body.Close()
+		cbDone <- nil
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for token exchange to start")
+	}
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- h.call(ipc.MethodAccountRemove, ipc.AccountRemoveParams{AccountID: created2.Account.ID}, nil)
+	}()
+	// Give account.remove a moment to detach the session and block waiting for p.done.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	if err := <-removeDone; err != nil {
+		t.Fatalf("account.remove during racing exchange failed: %v", err)
+	}
+	if err := <-cbDone; err != nil {
+		t.Fatalf("loopback callback failed: %v", err)
+	}
+
+	if _, err := h.store.GetAccount(context.Background(), created2.Account.ID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected account removed, err=%v", err)
+	}
+	keys, err = h.vault.ListKeys()
+	if err != nil {
+		t.Fatalf("vault.ListKeys after racing remove: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("expected zero orphaned vault keys after racing account.remove, got %v", keys)
+	}
+	h.expectRPCCode(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         raceReauth.OAuth.SessionID,
+		CodeOrCallbackURL: "race-code",
+	}, ipc.CodeNotFound)
+
+	u, err := url.Parse(raceReauth.OAuth.RedirectURL)
+	if err != nil {
+		t.Fatalf("parse RedirectURL: %v", err)
+	}
+	rebind2, err := net.Listen("tcp", u.Host)
+	if err != nil {
+		t.Fatalf("expected racing loopback port %q released: %v", u.Host, err)
+	}
+	_ = rebind2.Close()
 }
