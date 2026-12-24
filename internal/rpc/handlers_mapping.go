@@ -1,0 +1,508 @@
+package rpc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"insync-alt/internal/ignore"
+	"insync-alt/internal/pathutil"
+	"insync-alt/internal/state"
+	"insync-alt/pkg/ipc"
+)
+
+type mappingListParams struct {
+	AccountID string `json:"account_id,omitempty"`
+}
+
+func (s *Server) buildMappingInfo(ctx context.Context, m state.Mapping) ipc.MappingInfo {
+	status := s.coord.MappingState(m.ID)
+	if status == "" {
+		status = m.Status
+	}
+	info := ipc.MappingInfo{
+		ID:                 m.ID,
+		AccountID:          m.AccountID,
+		RemoteDriveID:      m.RemoteDriveID,
+		RemoteDriveType:    m.RemoteDriveType,
+		LocalRoot:          m.LocalRoot,
+		RemoteRoot:         m.RemoteRoot,
+		Mode:               m.Mode,
+		BackupDeleteRemote: m.BackupDeleteRemote,
+		ConflictPolicy:     m.ConflictPolicy,
+		PollIntervalSec:    m.PollIntervalSec,
+		Paused:             m.Paused,
+		Status:             status,
+		CreatedAt:          m.CreatedAt,
+		UpdatedAt:          m.UpdatedAt,
+	}
+	if mss, err := s.store.GetMappingSyncState(ctx, m.ID); err == nil {
+		info.LastError = redactMessage(mss.LastError)
+		info.ConsecutiveFailures = mss.ConsecutiveFailures
+		if !mss.LastSuccessAt.IsZero() {
+			t := mss.LastSuccessAt
+			info.LastSuccessAt = &t
+		}
+	}
+	return info
+}
+
+func (s *Server) handleMappingList(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params mappingListParams
+	if err := decodeParams(rawParams, &params, true); err != nil {
+		return nil, nil, err
+	}
+	mappings, err := s.store.ListMappings(ctx)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	filterAcct := strings.TrimSpace(params.AccountID)
+	out := make([]ipc.MappingInfo, 0, len(mappings))
+	for _, m := range mappings {
+		if filterAcct != "" && m.AccountID != filterAcct {
+			continue
+		}
+		out = append(out, s.buildMappingInfo(ctx, m))
+	}
+	return ipc.MappingListResult{Mappings: out}, nil, nil
+}
+
+func (s *Server) handleMappingCreate(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.MappingCreateParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	accountID := strings.TrimSpace(params.AccountID)
+	if accountID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "account_id is required")
+	}
+	if _, err := s.store.GetAccount(ctx, accountID); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+
+	localRoot, err := validateLocalRootDir(params.LocalRoot)
+	if err != nil {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, err.Error())
+	}
+	remoteRoot, err := normalizeRemotePath(params.RemoteRoot)
+	if err != nil {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, err.Error())
+	}
+	if params.PollIntervalSec < 0 {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "poll_interval_sec must be >= 0")
+	}
+
+	status := state.StatusIdle
+	if params.Paused {
+		status = "paused"
+	}
+	created, err := s.store.CreateMapping(ctx, state.Mapping{
+		ID:                 strings.TrimSpace(params.ID),
+		AccountID:          accountID,
+		RemoteDriveID:      strings.TrimSpace(params.RemoteDriveID),
+		RemoteDriveType:    strings.TrimSpace(params.RemoteDriveType),
+		LocalRoot:          localRoot,
+		RemoteRoot:         remoteRoot,
+		Mode:               strings.TrimSpace(params.Mode),
+		BackupDeleteRemote: params.BackupDeleteRemote,
+		ConflictPolicy:     strings.TrimSpace(params.ConflictPolicy),
+		PollIntervalSec:    params.PollIntervalSec,
+		Paused:             params.Paused,
+		Status:             status,
+	})
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+
+	if err := s.coord.AddMapping(ctx, created.ID); err != nil {
+		_ = s.store.DeleteMapping(ctx, created.ID)
+		return nil, nil, toRPCError(err, s.accountSecrets(accountID)...)
+	}
+	return s.buildMappingInfo(ctx, created), nil, nil
+}
+
+func (s *Server) handleMappingUpdate(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.MappingUpdateParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	mappingID := strings.TrimSpace(params.MappingID)
+	if mappingID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "mapping_id is required")
+	}
+
+	m, err := s.store.GetMapping(ctx, mappingID)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+
+	if params.LocalRoot != nil {
+		localRoot, err := validateLocalRootDir(*params.LocalRoot)
+		if err != nil {
+			return nil, nil, rpcError(ipc.CodeInvalidParams, err.Error())
+		}
+		m.LocalRoot = localRoot
+	}
+	if params.RemoteRoot != nil {
+		remoteRoot, err := normalizeRemotePath(*params.RemoteRoot)
+		if err != nil {
+			return nil, nil, rpcError(ipc.CodeInvalidParams, err.Error())
+		}
+		m.RemoteRoot = remoteRoot
+	}
+	if params.RemoteDriveID != nil {
+		m.RemoteDriveID = strings.TrimSpace(*params.RemoteDriveID)
+	}
+	if params.RemoteDriveType != nil {
+		m.RemoteDriveType = strings.TrimSpace(*params.RemoteDriveType)
+	}
+	if params.Mode != nil {
+		m.Mode = strings.TrimSpace(*params.Mode)
+	}
+	if params.BackupDeleteRemote != nil {
+		m.BackupDeleteRemote = *params.BackupDeleteRemote
+	}
+	if params.ConflictPolicy != nil {
+		m.ConflictPolicy = strings.TrimSpace(*params.ConflictPolicy)
+	}
+	if params.PollIntervalSec != nil {
+		if *params.PollIntervalSec < 0 {
+			return nil, nil, rpcError(ipc.CodeInvalidParams, "poll_interval_sec must be >= 0")
+		}
+		m.PollIntervalSec = *params.PollIntervalSec
+	}
+	if params.Paused != nil {
+		m.Paused = *params.Paused
+		if m.Paused {
+			m.Status = "paused"
+		} else if m.Status == "paused" {
+			m.Status = state.StatusIdle
+		}
+	}
+
+	updated, err := s.store.UpdateMapping(ctx, m)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	if err := s.coord.ReloadMapping(ctx, updated.ID); err != nil {
+		return nil, nil, toRPCError(err, s.accountSecrets(updated.AccountID)...)
+	}
+	return s.buildMappingInfo(ctx, updated), nil, nil
+}
+
+func (s *Server) handleMappingDelete(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.MappingIDParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	mappingID := strings.TrimSpace(params.MappingID)
+	if mappingID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "mapping_id is required")
+	}
+	if _, err := s.store.GetMapping(ctx, mappingID); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+
+	// Stop actor and flush BatchWriter before deleting SQLite rows.
+	if err := s.coord.RemoveMapping(ctx, mappingID); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	if err := s.store.DeleteMapping(ctx, mappingID); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	return struct{}{}, nil, nil
+}
+
+func (s *Server) handleMappingPause(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.MappingIDParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	mappingID := strings.TrimSpace(params.MappingID)
+	if mappingID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "mapping_id is required")
+	}
+	if _, err := s.store.GetMapping(ctx, mappingID); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	if err := s.coord.PauseMapping(ctx, mappingID); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	m, err := s.store.GetMapping(ctx, mappingID)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	return s.buildMappingInfo(ctx, m), nil, nil
+}
+
+func (s *Server) handleMappingResume(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.MappingIDParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	mappingID := strings.TrimSpace(params.MappingID)
+	if mappingID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "mapping_id is required")
+	}
+	existing, err := s.store.GetMapping(ctx, mappingID)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	if err := s.coord.ResumeMapping(ctx, mappingID); err != nil {
+		return nil, nil, toRPCError(err, s.accountSecrets(existing.AccountID)...)
+	}
+	m, err := s.store.GetMapping(ctx, mappingID)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	return s.buildMappingInfo(ctx, m), nil, nil
+}
+
+func (s *Server) handleRemoteListTree(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.RemoteListTreeParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	accountID := strings.TrimSpace(params.AccountID)
+	if accountID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "account_id is required")
+	}
+	if s.storeFactory == nil {
+		return nil, nil, rpcError(ipc.CodeInvalidState, "store factory is not configured")
+	}
+
+	acct, err := s.store.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	secrets := s.accountSecrets(acct.ID)
+
+	basePath, err := normalizeRemotePath(params.Path)
+	if err != nil {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, err.Error(), secrets...)
+	}
+
+	remote, err := s.storeFactory(ctx, acct, state.Mapping{
+		AccountID:     acct.ID,
+		RemoteDriveID: strings.TrimSpace(params.RemoteDriveID),
+	})
+	if err != nil {
+		return nil, nil, toRPCError(err, secrets...)
+	}
+
+	rawEntries, err := remote.List(ctx, basePath)
+	if err != nil {
+		return nil, nil, toRPCError(err, secrets...)
+	}
+
+	entries := make([]ipc.RemoteTreeEntry, 0, len(rawEntries))
+	prefix := ""
+	if basePath != "" {
+		prefix = basePath + "/"
+	}
+	for _, e := range rawEntries {
+		rel := e.RelPath
+		sub := rel
+		if basePath != "" {
+			if rel == basePath {
+				continue
+			}
+			if !strings.HasPrefix(rel, prefix) {
+				continue
+			}
+			sub = strings.TrimPrefix(rel, prefix)
+		}
+		if sub == "" {
+			continue
+		}
+		if !params.Recursive && strings.Contains(sub, "/") {
+			continue
+		}
+		var modPtr *time.Time
+		if !e.ModTime.IsZero() {
+			t := e.ModTime
+			modPtr = &t
+		}
+		entries = append(entries, ipc.RemoteTreeEntry{
+			RelPath:  rel,
+			RemoteID: e.RemoteID,
+			IsDir:    e.IsDir,
+			Size:     e.Size,
+			ModTime:  modPtr,
+		})
+	}
+	return ipc.RemoteListTreeResult{Entries: entries}, nil, nil
+}
+
+func (s *Server) handleSelectiveSyncGet(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.SelectiveSyncGetParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	mappingID := strings.TrimSpace(params.MappingID)
+	if mappingID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "mapping_id is required")
+	}
+	if _, err := s.store.GetMapping(ctx, mappingID); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	rules, err := s.store.ListSelectiveRules(ctx, mappingID)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	return ipc.SelectiveSyncGetResult{
+		MappingID: mappingID,
+		Rules:     toSelectiveDTOs(rules),
+	}, nil, nil
+}
+
+func (s *Server) handleSelectiveSyncSet(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.SelectiveSyncSetParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	mappingID := strings.TrimSpace(params.MappingID)
+	if mappingID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "mapping_id is required")
+	}
+	if _, err := s.store.GetMapping(ctx, mappingID); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+
+	rules := make([]state.SelectiveRule, len(params.Rules))
+	for i, r := range params.Rules {
+		rules[i] = state.SelectiveRule{
+			MappingID:           mappingID,
+			RelPath:             r.RelPath,
+			Rule:                strings.TrimSpace(r.Rule),
+			AutoSyncNewChildren: r.AutoSyncNewChildren,
+		}
+	}
+	if err := s.store.SetSelectiveRules(ctx, mappingID, rules); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	s.coord.NotifyMappingChanged(mappingID)
+
+	saved, err := s.store.ListSelectiveRules(ctx, mappingID)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	return ipc.SelectiveSyncGetResult{
+		MappingID: mappingID,
+		Rules:     toSelectiveDTOs(saved),
+	}, nil, nil
+}
+
+func (s *Server) handleIgnoreGet(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.IgnoreGetParams
+	if err := decodeParams(rawParams, &params, true); err != nil {
+		return nil, nil, err
+	}
+	scope := strings.TrimSpace(params.Scope)
+	if scope == "" {
+		scope = state.ScopeGlobal
+	}
+	if scope != state.ScopeGlobal {
+		if _, err := s.store.GetMapping(ctx, scope); err != nil {
+			return nil, nil, toRPCError(err)
+		}
+	}
+	rules, err := s.store.ListIgnoreRules(ctx, scope)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	patterns := make([]string, 0, len(rules))
+	for _, r := range rules {
+		patterns = append(patterns, r.Pattern)
+	}
+	return ipc.IgnoreGetResult{Scope: scope, Patterns: patterns}, nil, nil
+}
+
+func (s *Server) handleIgnoreSet(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.IgnoreSetParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	scope := strings.TrimSpace(params.Scope)
+	if scope == "" {
+		scope = state.ScopeGlobal
+	}
+	if scope != state.ScopeGlobal {
+		if _, err := s.store.GetMapping(ctx, scope); err != nil {
+			return nil, nil, toRPCError(err)
+		}
+	}
+	if _, err := ignore.NewMatcher(params.Patterns); err != nil {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, err.Error())
+	}
+
+	rules := make([]state.IgnoreRule, len(params.Patterns))
+	for i, pat := range params.Patterns {
+		rules[i] = state.IgnoreRule{
+			Scope:     scope,
+			Pattern:   pat,
+			SortOrder: i,
+		}
+	}
+	if err := s.store.SetIgnoreRules(ctx, scope, rules); err != nil {
+		return nil, nil, toRPCError(err)
+	}
+
+	if scope == state.ScopeGlobal {
+		if err := s.coord.ReloadAllMappings(ctx); err != nil {
+			return nil, nil, toRPCError(err)
+		}
+	} else {
+		if err := s.coord.ReloadMapping(ctx, scope); err != nil {
+			return nil, nil, toRPCError(err)
+		}
+	}
+
+	patterns := make([]string, len(params.Patterns))
+	copy(patterns, params.Patterns)
+	return ipc.IgnoreGetResult{Scope: scope, Patterns: patterns}, nil, nil
+}
+
+func validateLocalRootDir(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("local_root is required")
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", errors.New("local_root must be an existing directory")
+	}
+	return filepath.Clean(abs), nil
+}
+
+func normalizeRemotePath(raw string) (string, error) {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	s = strings.Trim(s, "/")
+	if s == "" || s == "." {
+		return "", nil
+	}
+	return pathutil.NormalizeRelPath(s)
+}
+
+func toSelectiveDTOs(rules []state.SelectiveRule) []ipc.SelectiveRuleDTO {
+	out := make([]ipc.SelectiveRuleDTO, 0, len(rules))
+	for _, r := range rules {
+		out = append(out, ipc.SelectiveRuleDTO{
+			RelPath:             r.RelPath,
+			Rule:                r.Rule,
+			AutoSyncNewChildren: r.AutoSyncNewChildren,
+		})
+	}
+	return out
+}

@@ -1,0 +1,1219 @@
+package rpc_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"golang.org/x/net/webdav"
+
+	"insync-alt/internal/backend/credentials"
+	"insync-alt/internal/backend/rcloneadapter"
+	"insync-alt/internal/engine"
+	"insync-alt/internal/rpc"
+	"insync-alt/internal/state"
+	"insync-alt/pkg/ipc"
+)
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type testDAVServer struct {
+	server *httptest.Server
+	fs     webdav.FileSystem
+
+	mu   sync.Mutex
+	user string
+	pass string
+}
+
+func newTestDAVServer(t *testing.T, user, pass string) *testDAVServer {
+	t.Helper()
+	memFS := webdav.NewMemFS()
+	dav := &webdav.Handler{
+		FileSystem: memFS,
+		LockSystem: webdav.NewMemLS(),
+	}
+	ds := &testDAVServer{
+		fs:   memFS,
+		user: user,
+		pass: pass,
+	}
+	ds.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ds.mu.Lock()
+		wantUser, wantPass := ds.user, ds.pass
+		ds.mu.Unlock()
+
+		u, p, ok := r.BasicAuth()
+		if !ok || u != wantUser || p != wantPass {
+			w.Header().Set("WWW-Authenticate", `Basic realm="rpc-test"`)
+			http.Error(w, "unauthorized for "+wantPass, http.StatusUnauthorized)
+			return
+		}
+		dav.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ds.server.Close)
+	return ds
+}
+
+func (ds *testDAVServer) setPassword(pass string) {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	ds.pass = pass
+}
+
+func (ds *testDAVServer) writeFile(t *testing.T, relPath string, data []byte) {
+	t.Helper()
+	ctx := context.Background()
+	p := "/" + strings.TrimPrefix(relPath, "/")
+	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	cur := ""
+	for i := 0; i < len(parts)-1; i++ {
+		cur += "/" + parts[i]
+		if err := ds.fs.Mkdir(ctx, cur, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			t.Fatalf("webdav mkdir %q: %v", cur, err)
+		}
+	}
+	f, err := ds.fs.OpenFile(ctx, p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatalf("webdav open %q: %v", p, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		t.Fatalf("webdav write %q: %v", p, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("webdav close %q: %v", p, err)
+	}
+}
+
+func (ds *testDAVServer) readFile(relPath string) ([]byte, bool) {
+	ctx := context.Background()
+	p := "/" + strings.TrimPrefix(relPath, "/")
+	f, err := ds.fs.OpenFile(ctx, p, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+type rpcHarness struct {
+	t            *testing.T
+	dataDir      string
+	endpoint     string
+	store        *state.Store
+	vault        *credentials.Vault
+	mgr          *rcloneadapter.Manager
+	oauthSvc     *rcloneadapter.OAuthService
+	bus          *engine.ProgressBus
+	coord        *engine.Coordinator
+	srv          *rpc.Server
+	logBuf       *lockedBuffer
+	invalidated  sync.Map
+	invalidCount atomic.Int64
+	shutdownCh   chan struct{}
+	serveDone    chan error
+	cancelServe  context.CancelFunc
+	client       *ipc.Client
+}
+
+func newRPCHarness(t *testing.T) *rpcHarness {
+	t.Helper()
+	dataDir := t.TempDir()
+	rcloneConf := filepath.Join(dataDir, "rclone.conf")
+	t.Setenv("HOME", dataDir)
+	t.Setenv("XDG_CONFIG_HOME", dataDir)
+	t.Setenv("RCLONE_CONFIG", rcloneConf)
+
+	dbPath := filepath.Join(dataDir, "state.db")
+	openRes, err := state.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	store := openRes.Store
+
+	rawKey := bytes.Repeat([]byte{0x42}, 32)
+	keyEnv := "INSYNC_ALT_RPC_TEST_KEY_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	t.Setenv(keyEnv, base64.StdEncoding.EncodeToString(rawKey))
+	vault, err := credentials.OpenVault(filepath.Join(dataDir, "credentials.enc"), credentials.NewEnvKeyProvider(keyEnv, nil))
+	if err != nil {
+		_ = store.Close()
+		t.Fatalf("OpenVault: %v", err)
+	}
+
+	mgr, err := rcloneadapter.NewManager(rcloneadapter.ManagerOptions{
+		Credentials:     vault,
+		LowLevelRetries: 1,
+	})
+	if err != nil {
+		_ = store.Close()
+		t.Fatalf("NewManager: %v", err)
+	}
+	oauthSvc := rcloneadapter.NewOAuthService(vault)
+	bus := engine.NewProgressBus()
+	coord, err := engine.NewCoordinator(engine.Options{
+		Store:             store,
+		StoreFactory:      mgr.StoreFactory(),
+		ProgressBus:       bus,
+		WorkerCount:       2,
+		DebounceWindow:    150 * time.Millisecond,
+		ReconcileInterval: 10 * time.Minute,
+		Backoff: engine.BackoffPolicy{
+			BaseDelay:   10 * time.Millisecond,
+			MaxDelay:    50 * time.Millisecond,
+			Multiplier:  2,
+			JitterRatio: 0,
+			MaxRetries:  1,
+		},
+		TolerateStartupErrors: true,
+	})
+	if err != nil {
+		_ = store.Close()
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(context.Background()); err != nil {
+		_ = store.Close()
+		t.Fatalf("coord.Start: %v", err)
+	}
+
+	logBuf := &lockedBuffer{}
+	logger := slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	endpoint := filepath.Join(dataDir, "syncd.sock")
+	if os.PathSeparator == '\\' {
+		endpoint = `\\.\pipe\insync-alt-rpc-test-` + uuid.NewString()
+	}
+
+	h := &rpcHarness{
+		t:          t,
+		dataDir:    dataDir,
+		endpoint:   endpoint,
+		store:      store,
+		vault:      vault,
+		mgr:        mgr,
+		oauthSvc:   oauthSvc,
+		bus:        bus,
+		coord:      coord,
+		logBuf:     logBuf,
+		shutdownCh: make(chan struct{}),
+		serveDone:  make(chan error, 1),
+	}
+	var shutdownOnce sync.Once
+	srv, err := rpc.NewServer(rpc.Options{
+		Store:        store,
+		Vault:        vault,
+		StoreFactory: mgr.StoreFactory(),
+		InvalidateAccount: func(accountID string) {
+			h.invalidated.Store(accountID, true)
+			h.invalidCount.Add(1)
+			mgr.InvalidateAccount(accountID)
+		},
+		OAuth:       oauthSvc,
+		Coordinator: coord,
+		ProgressBus: bus,
+		Version:     "0.3.0-test",
+		DataDir:     dataDir,
+		Endpoint:    endpoint,
+		Logger:      logger,
+		OnShutdown: func() {
+			shutdownOnce.Do(func() {
+				close(h.shutdownCh)
+			})
+		},
+	})
+	if err != nil {
+		_ = coord.Stop(context.Background())
+		_ = store.Close()
+		t.Fatalf("rpc.NewServer: %v", err)
+	}
+	h.srv = srv
+
+	ln, err := ipc.Listen(endpoint)
+	if err != nil {
+		_ = srv.Close()
+		_ = coord.Stop(context.Background())
+		_ = store.Close()
+		t.Fatalf("ipc.Listen(%q): %v", endpoint, err)
+	}
+
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	h.cancelServe = cancelServe
+	go func() {
+		h.serveDone <- srv.Serve(serveCtx, ln)
+	}()
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	client, err := ipc.DialClient(dialCtx, endpoint)
+	if err != nil {
+		cancelServe()
+		_ = srv.Close()
+		_ = coord.Stop(context.Background())
+		_ = store.Close()
+		t.Fatalf("ipc.DialClient(%q): %v", endpoint, err)
+	}
+	h.client = client
+
+	t.Cleanup(func() {
+		_ = h.client.Close()
+		h.cancelServe()
+		_ = h.srv.Close()
+		<-h.serveDone
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = h.coord.Stop(stopCtx)
+		_ = h.store.Close()
+		if _, statErr := os.Stat(rcloneConf); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("rclone.conf must never be created, stat err=%v", statErr)
+		}
+	})
+	return h
+}
+
+func (h *rpcHarness) call(method string, params any, out any) error {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return h.client.Call(ctx, method, params, out)
+}
+
+func (h *rpcHarness) mustCall(method string, params any, out any) {
+	h.t.Helper()
+	if err := h.call(method, params, out); err != nil {
+		h.t.Fatalf("RPC %s failed: %v", method, err)
+	}
+}
+
+func (h *rpcHarness) expectRPCCode(method string, params any, wantCode int) *ipc.RPCError {
+	h.t.Helper()
+	err := h.call(method, params, nil)
+	if err == nil {
+		h.t.Fatalf("RPC %s succeeded, want error code %d", method, wantCode)
+	}
+	var rpcErr *ipc.RPCError
+	if !errors.As(err, &rpcErr) {
+		h.t.Fatalf("RPC %s returned non-RPCError %T: %v", method, err, err)
+	}
+	if rpcErr.Code != wantCode {
+		h.t.Fatalf("RPC %s error code = %d (%s), want %d", method, rpcErr.Code, rpcErr.Message, wantCode)
+	}
+	return rpcErr
+}
+
+func (h *rpcHarness) addWebDAVAccount(displayName, rawURL, user, pass string) ipc.AccountInfo {
+	h.t.Helper()
+	var res ipc.AddWebDAVResult
+	h.mustCall(ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+		DisplayName: displayName,
+		URL:         rawURL,
+		Vendor:      "other",
+		User:        user,
+		Password:    pass,
+	}, &res)
+	return res.Account
+}
+
+func newOAuthTokenServer(t *testing.T, accessToken, refreshToken string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  accessToken,
+			"refresh_token": refreshToken,
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func waitForEvent(t *testing.T, ch <-chan ipc.Notification, wantMethod string, timeout time.Duration) ipc.Notification {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatalf("event channel closed waiting for %s", wantMethod)
+			}
+			if ev.Method == wantMethod {
+				return ev
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for notification %s", wantMethod)
+		}
+	}
+}
+
+func TestRPC_DaemonPingStatusSubscribeAndShutdown(t *testing.T) {
+	h := newRPCHarness(t)
+
+	// Immediate EOF probe must succeed quietly without logging errors.
+	probeConn, err := ipc.Dial(context.Background(), h.endpoint)
+	if err != nil {
+		t.Fatalf("probe Dial: %v", err)
+	}
+	_ = probeConn.Close()
+	time.Sleep(50 * time.Millisecond)
+	if logs := h.logBuf.String(); strings.Contains(logs, `"level":"ERROR"`) {
+		t.Fatalf("immediate EOF probe logged an ERROR: %s", logs)
+	}
+
+	// daemon.ping
+	var ping ipc.PingResult
+	h.mustCall(ipc.MethodDaemonPing, nil, &ping)
+	if !ping.OK {
+		t.Fatalf("ping.OK = false, want true")
+	}
+	if ping.Version != "0.3.0-test" {
+		t.Fatalf("ping.Version = %q, want 0.3.0-test", ping.Version)
+	}
+	if ping.PID != os.Getpid() {
+		t.Fatalf("ping.PID = %d, want %d", ping.PID, os.Getpid())
+	}
+	if ping.ServerTime.IsZero() {
+		t.Fatalf("ping.ServerTime is zero")
+	}
+
+	// daemon.subscribe (all 5 events)
+	var subRes ipc.SubscribeResult
+	h.mustCall(ipc.MethodDaemonSubscribe, ipc.SubscribeParams{}, &subRes)
+	if !subRes.Subscribed || len(subRes.Events) != 5 {
+		t.Fatalf("unexpected subscribe result: %+v", subRes)
+	}
+
+	// Trigger all 5 ProgressBus events and confirm each arrives over IPC.
+	h.bus.PublishState("map-evt", engine.StateSyncing, "")
+	stNotif := waitForEvent(t, h.client.Events(), ipc.EventStateChanged, 3*time.Second)
+	var stEv ipc.StateChangedEvent
+	if err := json.Unmarshal(stNotif.Params, &stEv); err != nil {
+		t.Fatalf("unmarshal state event: %v", err)
+	}
+	if stEv.MappingID != "map-evt" || stEv.State != engine.StateSyncing {
+		t.Fatalf("unexpected state event: %+v", stEv)
+	}
+
+	h.bus.PublishProgress(engine.TransferItemProgress{
+		MappingID:        "map-evt",
+		RelPath:          "video.bin",
+		Direction:        "upload",
+		BytesTransferred: 512,
+		TotalBytes:       1024,
+	})
+	trNotif := waitForEvent(t, h.client.Events(), ipc.EventTransferProgress, 3*time.Second)
+	var trEv ipc.TransferProgressEvent
+	if err := json.Unmarshal(trNotif.Params, &trEv); err != nil {
+		t.Fatalf("unmarshal transfer event: %v", err)
+	}
+	if len(trEv.Transfers) != 1 || trEv.Transfers[0].RelPath != "video.bin" {
+		t.Fatalf("unexpected transfer event: %+v", trEv)
+	}
+
+	conflict := state.Conflict{
+		ID:        "cf-evt-1",
+		MappingID: "map-evt",
+		RelPath:   "doc.txt",
+		Kind:      "local_edit_remote_edit",
+		Status:    state.ConflictPending,
+		CreatedAt: time.Now().UTC(),
+	}
+	h.bus.PublishConflict(engine.EventConflictDetected, conflict)
+	cdNotif := waitForEvent(t, h.client.Events(), ipc.EventConflictDetected, 3*time.Second)
+	var cdEv ipc.ConflictEvent
+	if err := json.Unmarshal(cdNotif.Params, &cdEv); err != nil {
+		t.Fatalf("unmarshal conflict detected event: %v", err)
+	}
+	if cdEv.Conflict.ID != "cf-evt-1" || cdEv.Conflict.Status != state.ConflictPending {
+		t.Fatalf("unexpected conflict detected event: %+v", cdEv)
+	}
+
+	conflict.Status = state.ConflictResolved
+	conflict.Resolution = "keep_local"
+	conflict.ResolvedAt = time.Now().UTC()
+	h.bus.PublishConflict(engine.EventConflictResolved, conflict)
+	crNotif := waitForEvent(t, h.client.Events(), ipc.EventConflictResolved, 3*time.Second)
+	var crEv ipc.ConflictEvent
+	if err := json.Unmarshal(crNotif.Params, &crEv); err != nil {
+		t.Fatalf("unmarshal conflict resolved event: %v", err)
+	}
+	if crEv.Conflict.Resolution != "keep_local" || crEv.Conflict.ResolvedAt == nil {
+		t.Fatalf("unexpected conflict resolved event: %+v", crEv)
+	}
+
+	h.bus.PublishActivity(state.ActivityEvent{
+		ID:        99,
+		MappingID: "map-evt",
+		RelPath:   "doc.txt",
+		Kind:      "upload",
+		Message:   "uploaded doc.txt",
+		CreatedAt: time.Now().UTC(),
+	})
+	actNotif := waitForEvent(t, h.client.Events(), ipc.EventActivityAdded, 3*time.Second)
+	var actEv ipc.ActivityAddedEvent
+	if err := json.Unmarshal(actNotif.Params, &actEv); err != nil {
+		t.Fatalf("unmarshal activity event: %v", err)
+	}
+	if actEv.Activity.Kind != "upload" || actEv.Activity.Message != "uploaded doc.txt" {
+		t.Fatalf("unexpected activity event: %+v", actEv)
+	}
+
+	// Second subscriber with event filter only receives requested events.
+	filteredClient, err := ipc.DialClient(context.Background(), h.endpoint)
+	if err != nil {
+		t.Fatalf("DialClient filtered: %v", err)
+	}
+	defer filteredClient.Close()
+	var fsub ipc.SubscribeResult
+	if err := filteredClient.Call(context.Background(), ipc.MethodDaemonSubscribe, ipc.SubscribeParams{
+		Events: []string{ipc.EventActivityAdded},
+	}, &fsub); err != nil {
+		t.Fatalf("filtered subscribe: %v", err)
+	}
+	h.bus.PublishState("map-evt", engine.StateIdle, "")
+	h.bus.PublishActivity(state.ActivityEvent{
+		ID:        100,
+		MappingID: "map-evt",
+		Kind:      "info",
+		Message:   "filter-check",
+		CreatedAt: time.Now().UTC(),
+	})
+	firstFiltered := <-filteredClient.Events()
+	if firstFiltered.Method != ipc.EventActivityAdded {
+		t.Fatalf("filtered subscriber received unexpected event %s", firstFiltered.Method)
+	}
+
+	// daemon.status
+	var status ipc.DaemonStatusResult
+	h.mustCall(ipc.MethodDaemonStatus, nil, &status)
+	if status.Version != "0.3.0-test" || status.PID != os.Getpid() {
+		t.Fatalf("status version/pid mismatch: %+v", status)
+	}
+	if status.DataDir != h.dataDir || status.Endpoint != h.endpoint {
+		t.Fatalf("status data_dir/endpoint mismatch: %+v", status)
+	}
+	if status.State != engine.StateIdle {
+		t.Fatalf("status.State = %q, want idle", status.State)
+	}
+	if status.DefaultConflictPolicy != state.PolicyQueue {
+		t.Fatalf("status.DefaultConflictPolicy = %q, want queue", status.DefaultConflictPolicy)
+	}
+	if len(status.ActiveTransfers) != 1 || status.ActiveTransfers[0].RelPath != "video.bin" {
+		t.Fatalf("status.ActiveTransfers = %+v", status.ActiveTransfers)
+	}
+
+	// daemon.shutdown returns {"stopping": true} BEFORE invoking OnShutdown.
+	select {
+	case <-h.shutdownCh:
+		t.Fatalf("OnShutdown fired before daemon.shutdown")
+	default:
+	}
+	var shut ipc.ShutdownResult
+	h.mustCall(ipc.MethodDaemonShutdown, nil, &shut)
+	if !shut.Stopping {
+		t.Fatalf("shutdown.Stopping = false, want true")
+	}
+	select {
+	case <-h.shutdownCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for OnShutdown callback")
+	}
+}
+
+func TestRPC_AccountsOAuthWebDAVAndReauth(t *testing.T) {
+	h := newRPCHarness(t)
+	dav := newTestDAVServer(t, "alice", "dav-pass-initial-999")
+	const newPass = "dav-pass-rotated-888"
+
+	// 1. Add WebDAV account and verify zero secret/credential_key leakage in account.list.
+	acct := h.addWebDAVAccount("My WebDAV", dav.server.URL, "alice", "dav-pass-initial-999")
+	if acct.ID == "" || acct.Provider != "webdav" || acct.DisplayName != "My WebDAV" {
+		t.Fatalf("unexpected WebDAV account: %+v", acct)
+	}
+
+	var rawList json.RawMessage
+	h.mustCall(ipc.MethodAccountList, nil, &rawList)
+	rawListStr := string(rawList)
+	for _, forbidden := range []string{"credential_key", "CredentialKey", "dav-pass-initial-999", "acct-" + acct.ID} {
+		if strings.Contains(rawListStr, forbidden) {
+			t.Fatalf("account.list leaked forbidden field/secret %q: %s", forbidden, rawListStr)
+		}
+	}
+
+	// Create a mapping backed by this WebDAV account to verify reauth invalidates & reloads it.
+	localDir := filepath.Join(t.TempDir(), "dav-sync")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	var mp ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:  acct.ID,
+		LocalRoot:  localDir,
+		RemoteRoot: "",
+		Mode:       state.ModeTwoWay,
+	}, &mp)
+
+	// Rotate server password -> trigger scan fails with auth error -> reauth -> scan succeeds.
+	dav.setPassword(newPass)
+	h.expectRPCCode(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, ipc.CodeAuthRequired)
+
+	var reauthRes ipc.AccountReauthResult
+	h.mustCall(ipc.MethodAccountReauth, ipc.AccountReauthParams{
+		AccountID: acct.ID,
+		Password:  newPass,
+	}, &reauthRes)
+	if reauthRes.Account.ID != acct.ID || reauthRes.OAuth != nil {
+		t.Fatalf("unexpected WebDAV reauth result: %+v", reauthRes)
+	}
+	if _, ok := h.invalidated.Load(acct.ID); !ok {
+		t.Fatalf("expected InvalidateAccount to be called for %q", acct.ID)
+	}
+
+	if err := os.WriteFile(filepath.Join(localDir, "after-reauth.txt"), []byte("synced-after-reauth"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	h.mustCall(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil)
+	if data, ok := dav.readFile("after-reauth.txt"); !ok || string(data) != "synced-after-reauth" {
+		t.Fatalf("remote after-reauth.txt = (%q, %v), want synced-after-reauth", string(data), ok)
+	}
+
+	// 2. Manual OAuth2 flow (Headless: true) + state mismatch leaves session alive.
+	tokenSrv := newOAuthTokenServer(t, "manual-tok-secret-111", "manual-ref-secret-222")
+	var startManual ipc.StartOAuthResult
+	h.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		Provider:     "gdrive",
+		DisplayName:  "Manual Drive",
+		ClientID:     "manual-cid",
+		ClientSecret: "manual-csec-secret-333",
+		AuthURL:      tokenSrv.URL + "/auth",
+		TokenURL:     tokenSrv.URL + "/token",
+		Headless:     true,
+	}, &startManual)
+	if startManual.Mode != "manual" || startManual.SessionID == "" || startManual.AccountID == "" {
+		t.Fatalf("unexpected manual StartOAuthResult: %+v", startManual)
+	}
+
+	// Wrong state must return CodeInvalidParams without killing the session.
+	h.expectRPCCode(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         startManual.SessionID,
+		CodeOrCallbackURL: "http://127.0.0.1:53682/?code=bad&state=wrong-state",
+	}, ipc.CodeInvalidParams)
+
+	var doneManual ipc.CompleteOAuthResult
+	h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         startManual.SessionID,
+		CodeOrCallbackURL: "http://127.0.0.1:53682/?code=good-code&state=" + url.QueryEscape(startManual.State),
+	}, &doneManual)
+	if doneManual.Account.ID != startManual.AccountID || doneManual.Account.Provider != "drive" {
+		t.Fatalf("unexpected manual CompleteOAuthResult: %+v", doneManual)
+	}
+	savedManual, err := h.vault.Get("acct-" + doneManual.Account.ID)
+	if err != nil {
+		t.Fatalf("vault.Get manual oauth account: %v", err)
+	}
+	if !strings.Contains(savedManual.TokenJSON, "manual-tok-secret-111") {
+		t.Fatalf("vault missing manual access token")
+	}
+
+	// 3. Loopback OAuth2 flow: listener stays alive after StartOAuth RPC returns; auto-creates exactly once.
+	loopSrv := newOAuthTokenServer(t, "loop-tok-secret-444", "loop-ref-secret-555")
+	var startLoop ipc.StartOAuthResult
+	h.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		Provider:     "onedrive",
+		DisplayName:  "Loop OneDrive",
+		ClientID:     "loop-cid",
+		ClientSecret: "loop-csec-secret-666",
+		AuthURL:      loopSrv.URL + "/auth",
+		TokenURL:     loopSrv.URL + "/token",
+		ListenAddr:   "127.0.0.1:0",
+	}, &startLoop)
+	if startLoop.Mode != "loopback" || !strings.HasPrefix(startLoop.RedirectURL, "http://127.0.0.1:") {
+		t.Fatalf("unexpected loopback StartOAuthResult: %+v", startLoop)
+	}
+
+	// Hit callback URL directly -> daemon background watcher finalizes account creation via sync.Once.
+	cbResp, err := http.Get(startLoop.RedirectURL + "?code=loop-code&state=" + url.QueryEscape(startLoop.State))
+	if err != nil {
+		t.Fatalf("GET loopback callback: %v", err)
+	}
+	_ = cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("loopback callback status = %d, want 200", cbResp.StatusCode)
+	}
+
+	// Calling complete_oauth after loopback completion must NOT double-create and returns the finalized account cleanly.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var list ipc.AccountListResult
+		h.mustCall(ipc.MethodAccountList, nil, &list)
+		found := false
+		for _, a := range list.Accounts {
+			if a.ID == startLoop.AccountID {
+				found = true
+				break
+			}
+		}
+		if found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for loopback OAuth account %q to be created", startLoop.AccountID)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	var dupComplete ipc.CompleteOAuthResult
+	h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         startLoop.SessionID,
+		CodeOrCallbackURL: "loop-code",
+	}, &dupComplete)
+	if dupComplete.Account.ID != startLoop.AccountID {
+		t.Fatalf("idempotent CompleteOAuth returned %q, want %q", dupComplete.Account.ID, startLoop.AccountID)
+	}
+
+	accounts, err := h.store.ListAccounts(context.Background())
+	if err != nil {
+		t.Fatalf("ListAccounts: %v", err)
+	}
+	loopCount := 0
+	for _, a := range accounts {
+		if a.ID == startLoop.AccountID {
+			loopCount++
+		}
+	}
+	if loopCount != 1 {
+		t.Fatalf("loopback account count = %d, want 1", loopCount)
+	}
+
+	// 4. OAuth account reauth via manual flow updates existing account credentials & invalidates cache.
+	reauthTokenSrv := newOAuthTokenServer(t, "reauth-tok-secret-777", "reauth-ref-secret-888")
+	var oauthReauth ipc.AccountReauthResult
+	h.mustCall(ipc.MethodAccountReauth, ipc.AccountReauthParams{
+		AccountID: doneManual.Account.ID,
+		AuthURL:   reauthTokenSrv.URL + "/auth",
+		TokenURL:  reauthTokenSrv.URL + "/token",
+		Headless:  true,
+	}, &oauthReauth)
+	if oauthReauth.OAuth == nil || oauthReauth.OAuth.SessionID == "" {
+		t.Fatalf("expected OAuth session in AccountReauthResult: %+v", oauthReauth)
+	}
+	var oauthReauthDone ipc.CompleteOAuthResult
+	h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         oauthReauth.OAuth.SessionID,
+		CodeOrCallbackURL: "reauth-code",
+	}, &oauthReauthDone)
+	if oauthReauthDone.Account.ID != doneManual.Account.ID {
+		t.Fatalf("reauth account ID = %q, want %q", oauthReauthDone.Account.ID, doneManual.Account.ID)
+	}
+	updatedCreds, err := h.vault.Get("acct-" + doneManual.Account.ID)
+	if err != nil {
+		t.Fatalf("vault.Get reauthed account: %v", err)
+	}
+	if !strings.Contains(updatedCreds.TokenJSON, "reauth-tok-secret-777") {
+		t.Fatalf("reauth did not update vault token")
+	}
+
+	// 5. account.remove stops dependent mapping and deletes vault entry.
+	h.mustCall(ipc.MethodAccountRemove, ipc.AccountRemoveParams{AccountID: acct.ID}, nil)
+	if _, err := h.store.GetAccount(context.Background(), acct.ID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected account %q deleted, err=%v", acct.ID, err)
+	}
+	if _, err := h.store.GetMapping(context.Background(), mp.ID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected dependent mapping %q deleted, err=%v", mp.ID, err)
+	}
+	if _, err := h.vault.Get("acct-" + acct.ID); !errors.Is(err, credentials.ErrNotFound) {
+		t.Fatalf("expected vault entry deleted, err=%v", err)
+	}
+	if got := h.coord.MappingState(mp.ID); got != "" {
+		t.Fatalf("expected removed mapping state empty, got %q", got)
+	}
+	// 6. Server.Close cancels pending loopback OAuth session, releases port, and leaves no orphan DB/vault entry.
+	hClose := newRPCHarness(t)
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve free port: %v", err)
+	}
+	oauthAddr := probe.Addr().String()
+	_ = probe.Close()
+
+	var pending ipc.StartOAuthResult
+	hClose.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		Provider:   "dropbox",
+		ListenAddr: oauthAddr,
+	}, &pending)
+	if pending.Mode != "loopback" {
+		t.Fatalf("expected loopback mode, got %q", pending.Mode)
+	}
+	_ = hClose.srv.Close()
+	rebind, err := net.Listen("tcp", oauthAddr)
+	if err != nil {
+		t.Fatalf("expected loopback port %q released after Server.Close: %v", oauthAddr, err)
+	}
+	_ = rebind.Close()
+	if _, err := hClose.store.GetAccount(context.Background(), pending.AccountID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected no orphan account after cancelled OAuth, err=%v", err)
+	}
+	if _, err := hClose.vault.Get("acct-" + pending.AccountID); !errors.Is(err, credentials.ErrNotFound) {
+		t.Fatalf("expected no orphan vault entry after cancelled OAuth, err=%v", err)
+	}
+}
+
+func TestRPC_MappingsSelectiveIgnoreAndRemoteTree(t *testing.T) {
+	h := newRPCHarness(t)
+	dav := newTestDAVServer(t, "bob", "bob-secret")
+	dav.writeFile(t, "root.txt", []byte("r"))
+	dav.writeFile(t, "docs/a.txt", []byte("a"))
+	dav.writeFile(t, "docs/sub/b.txt", []byte("b"))
+
+	acct := h.addWebDAVAccount("Bob DAV", dav.server.URL, "bob", "bob-secret")
+
+	// remote.list_tree non-recursive vs recursive
+	var topTree ipc.RemoteListTreeResult
+	h.mustCall(ipc.MethodRemoteListTree, ipc.RemoteListTreeParams{
+		AccountID: acct.ID,
+		Path:      "",
+		Recursive: false,
+	}, &topTree)
+	if len(topTree.Entries) != 2 {
+		t.Fatalf("non-recursive root entries = %+v, want 2 (docs, root.txt)", topTree.Entries)
+	}
+
+	var subDirect ipc.RemoteListTreeResult
+	h.mustCall(ipc.MethodRemoteListTree, ipc.RemoteListTreeParams{
+		AccountID: acct.ID,
+		Path:      "docs",
+		Recursive: false,
+	}, &subDirect)
+	if len(subDirect.Entries) != 2 {
+		t.Fatalf("non-recursive docs entries = %+v, want 2 (docs/a.txt, docs/sub)", subDirect.Entries)
+	}
+
+	var fullTree ipc.RemoteListTreeResult
+	h.mustCall(ipc.MethodRemoteListTree, ipc.RemoteListTreeParams{
+		AccountID: acct.ID,
+		Path:      "docs",
+		Recursive: true,
+	}, &fullTree)
+	if len(fullTree.Entries) != 3 {
+		t.Fatalf("recursive docs entries = %+v, want 3 (docs/a.txt, docs/sub, docs/sub/b.txt)", fullTree.Entries)
+	}
+
+	// mapping.create + overlap rejection
+	rootDir := filepath.Join(t.TempDir(), "sync-root")
+	nestedDir := filepath.Join(rootDir, "nested")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll nested: %v", err)
+	}
+
+	var mp ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:       acct.ID,
+		LocalRoot:       rootDir,
+		RemoteRoot:      "docs",
+		Mode:            state.ModeTwoWay,
+		PollIntervalSec: 300,
+	}, &mp)
+
+	h.expectRPCCode(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID: acct.ID,
+		LocalRoot: nestedDir,
+		Mode:      state.ModeTwoWay,
+	}, ipc.CodePathOverlap)
+
+	// mapping.list (all & filtered by account_id)
+	var listAll ipc.MappingListResult
+	h.mustCall(ipc.MethodMappingList, nil, &listAll)
+	if len(listAll.Mappings) != 1 || listAll.Mappings[0].ID != mp.ID {
+		t.Fatalf("mapping.list all = %+v", listAll.Mappings)
+	}
+	var listFiltered ipc.MappingListResult
+	h.mustCall(ipc.MethodMappingList, map[string]string{"account_id": "other-account"}, &listFiltered)
+	if len(listFiltered.Mappings) != 0 {
+		t.Fatalf("mapping.list filtered = %+v, want empty", listFiltered.Mappings)
+	}
+
+	// selective_sync.set / get
+	var selRes ipc.SelectiveSyncGetResult
+	h.mustCall(ipc.MethodSelectiveSyncSet, ipc.SelectiveSyncSetParams{
+		MappingID: mp.ID,
+		Rules: []ipc.SelectiveRuleDTO{
+			{RelPath: "sub", Rule: state.SelectiveExclude, AutoSyncNewChildren: false},
+		},
+	}, &selRes)
+	var selGet ipc.SelectiveSyncGetResult
+	h.mustCall(ipc.MethodSelectiveSyncGet, ipc.SelectiveSyncGetParams{MappingID: mp.ID}, &selGet)
+	if len(selGet.Rules) != 1 || selGet.Rules[0].RelPath != "sub" || selGet.Rules[0].Rule != state.SelectiveExclude {
+		t.Fatalf("selective_sync.get = %+v", selGet)
+	}
+
+	// ignore.set / get (global & mapping scope hot-reload)
+	var igGlobal ipc.IgnoreGetResult
+	h.mustCall(ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
+		Scope:    state.ScopeGlobal,
+		Patterns: []string{"*.globignore"},
+	}, &igGlobal)
+	var igGlobalGet ipc.IgnoreGetResult
+	h.mustCall(ipc.MethodIgnoreGet, ipc.IgnoreGetParams{Scope: state.ScopeGlobal}, &igGlobalGet)
+	if len(igGlobalGet.Patterns) != 1 || igGlobalGet.Patterns[0] != "*.globignore" {
+		t.Fatalf("ignore.get global = %+v", igGlobalGet)
+	}
+
+	h.mustCall(ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
+		Scope:    mp.ID,
+		Patterns: []string{"*.mapignore"},
+	}, nil)
+	var igMapGet ipc.IgnoreGetResult
+	h.mustCall(ipc.MethodIgnoreGet, ipc.IgnoreGetParams{Scope: mp.ID}, &igMapGet)
+	if len(igMapGet.Patterns) != 1 || igMapGet.Patterns[0] != "*.mapignore" {
+		t.Fatalf("ignore.get mapping = %+v", igMapGet)
+	}
+
+	// Verify ignored files are not uploaded after hot-reload while normal files sync.
+	if err := os.WriteFile(filepath.Join(rootDir, "skip.globignore"), []byte("g"), 0o644); err != nil {
+		t.Fatalf("WriteFile globignore: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "skip.mapignore"), []byte("m"), 0o644); err != nil {
+		t.Fatalf("WriteFile mapignore: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "keep.txt"), []byte("kept"), 0o644); err != nil {
+		t.Fatalf("WriteFile keep.txt: %v", err)
+	}
+	h.mustCall(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil)
+	if data, ok := dav.readFile("docs/keep.txt"); !ok || string(data) != "kept" {
+		t.Fatalf("docs/keep.txt = (%q, %v), want kept", string(data), ok)
+	}
+	if _, ok := dav.readFile("docs/skip.globignore"); ok {
+		t.Fatalf("skip.globignore should have been ignored")
+	}
+	if _, ok := dav.readFile("docs/skip.mapignore"); ok {
+		t.Fatalf("skip.mapignore should have been ignored")
+	}
+	// Selective exclude prevented docs/sub/b.txt from downloading.
+	if _, err := os.Stat(filepath.Join(rootDir, "sub", "b.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("excluded sub/b.txt should not exist locally, stat err=%v", err)
+	}
+
+	// mapping.update (live reload)
+	newPoll := 120
+	newPolicy := state.PolicyAutoRename
+	var updated ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingUpdate, ipc.MappingUpdateParams{
+		MappingID:       mp.ID,
+		PollIntervalSec: &newPoll,
+		ConflictPolicy:  &newPolicy,
+	}, &updated)
+	if updated.PollIntervalSec != 120 || updated.ConflictPolicy != state.PolicyAutoRename {
+		t.Fatalf("mapping.update returned %+v", updated)
+	}
+
+	// mapping.pause & mapping.resume
+	var paused ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingPause, ipc.MappingIDParams{MappingID: mp.ID}, &paused)
+	if !paused.Paused || paused.Status != engine.StatePaused {
+		t.Fatalf("mapping.pause returned %+v", paused)
+	}
+	h.expectRPCCode(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, ipc.CodePaused)
+
+	var resumed ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingResume, ipc.MappingIDParams{MappingID: mp.ID}, &resumed)
+	if resumed.Paused {
+		t.Fatalf("mapping.resume returned paused=true: %+v", resumed)
+	}
+
+	// mapping.delete
+	h.mustCall(ipc.MethodMappingDelete, ipc.MappingIDParams{MappingID: mp.ID}, nil)
+	if _, err := h.store.GetMapping(context.Background(), mp.ID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected mapping deleted, err=%v", err)
+	}
+	if got := h.coord.MappingState(mp.ID); got != "" {
+		t.Fatalf("expected deleted mapping state empty, got %q", got)
+	}
+}
+
+func TestRPC_ConflictsActivityAndSyncControls(t *testing.T) {
+	h := newRPCHarness(t)
+	dav := newTestDAVServer(t, "carol", "carol-secret")
+	acct := h.addWebDAVAccount("Carol DAV", dav.server.URL, "carol", "carol-secret")
+
+	bakDir := filepath.Join(t.TempDir(), "bak")
+	if err := os.MkdirAll(bakDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll bak: %v", err)
+	}
+	var mp ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID: acct.ID,
+		LocalRoot: bakDir,
+		Mode:      state.ModeBackup,
+	}, &mp)
+
+	// conflict.set_policy rejects "inherit" globally.
+	h.expectRPCCode(ipc.MethodConflictSetPolicy, ipc.ConflictSetPolicyParams{
+		MappingID: "",
+		Policy:    state.PolicyInherit,
+	}, ipc.CodeInvalidParams)
+
+	h.mustCall(ipc.MethodConflictSetPolicy, ipc.ConflictSetPolicyParams{
+		MappingID: "",
+		Policy:    state.PolicyAutoRename,
+	}, nil)
+	var status ipc.DaemonStatusResult
+	h.mustCall(ipc.MethodDaemonStatus, nil, &status)
+	if status.DefaultConflictPolicy != state.PolicyAutoRename {
+		t.Fatalf("DefaultConflictPolicy = %q, want auto_rename", status.DefaultConflictPolicy)
+	}
+
+	h.mustCall(ipc.MethodConflictSetPolicy, ipc.ConflictSetPolicyParams{
+		MappingID: mp.ID,
+		Policy:    state.PolicyQueue,
+	}, nil)
+
+	// Seed a pending conflict on the backup mapping.
+	cf, err := h.store.CreateConflict(context.Background(), state.Conflict{
+		ID:        "cf-bak-1",
+		MappingID: mp.ID,
+		RelPath:   "report.txt",
+		Kind:      "local_edit_remote_edit",
+		Status:    state.ConflictPending,
+	})
+	if err != nil {
+		t.Fatalf("CreateConflict: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(bakDir, "report.txt"), []byte("local-version"), 0o644); err != nil {
+		t.Fatalf("WriteFile report.txt: %v", err)
+	}
+	dav.writeFile(t, "report.txt", []byte("remote-version-longer"))
+
+	var cfList ipc.ConflictListResult
+	h.mustCall(ipc.MethodConflictList, ipc.ConflictListParams{MappingID: mp.ID, Status: state.ConflictPending}, &cfList)
+	if len(cfList.Conflicts) != 1 || cfList.Conflicts[0].ID != cf.ID {
+		t.Fatalf("conflict.list = %+v", cfList.Conflicts)
+	}
+
+	// Backup mapping must forbid keep_remote with CodeConflict.
+	h.expectRPCCode(ipc.MethodConflictResolve, ipc.ConflictResolveParams{
+		ConflictID: cf.ID,
+		Resolution: "keep_remote",
+	}, ipc.CodeConflict)
+
+	var resolved ipc.ConflictInfo
+	h.mustCall(ipc.MethodConflictResolve, ipc.ConflictResolveParams{
+		ConflictID: cf.ID,
+		Resolution: "keep_local",
+	}, &resolved)
+	if resolved.Status != state.ConflictResolved || resolved.Resolution != "keep_local" {
+		t.Fatalf("conflict.resolve returned %+v", resolved)
+	}
+	if data, ok := dav.readFile("report.txt"); !ok || string(data) != "local-version" {
+		t.Fatalf("remote report.txt = (%q, %v), want local-version", string(data), ok)
+	}
+
+	// Resolving already-resolved conflict returns CodeConflict.
+	h.expectRPCCode(ipc.MethodConflictResolve, ipc.ConflictResolveParams{
+		ConflictID: cf.ID,
+		Resolution: "keep_local",
+	}, ipc.CodeConflict)
+
+	// activity.list with limit & offset pagination.
+	baseTime := time.Now().UTC().Add(-10 * time.Minute)
+	for i := 0; i < 5; i++ {
+		if err := h.store.AppendActivity(context.Background(), state.ActivityEvent{
+			MappingID: mp.ID,
+			RelPath:   fmt.Sprintf("f%d.txt", i),
+			Kind:      "upload",
+			Message:   fmt.Sprintf("msg-%d", i),
+			CreatedAt: baseTime.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("AppendActivity %d: %v", i, err)
+		}
+	}
+	var page ipc.ActivityListResult
+	h.mustCall(ipc.MethodActivityList, ipc.ActivityListParams{
+		MappingID: mp.ID,
+		Limit:     2,
+		Offset:    1,
+	}, &page)
+	if len(page.Activities) != 2 {
+		t.Fatalf("activity.list page len = %d, want 2: %+v", len(page.Activities), page.Activities)
+	}
+
+	var allActs ipc.ActivityListResult
+	h.mustCall(ipc.MethodActivityList, ipc.ActivityListParams{MappingID: mp.ID}, &allActs)
+	if len(allActs.Activities) < 5 {
+		t.Fatalf("activity.list all len = %d, want >= 5", len(allActs.Activities))
+	}
+	if page.Activities[0].ID != allActs.Activities[1].ID || page.Activities[1].ID != allActs.Activities[2].ID {
+		t.Fatalf("activity.list pagination mismatch: page=%+v all[1:3]=%+v", page.Activities, allActs.Activities[1:3])
+	}
+
+	// sync.pause_all, sync.resume_all, sync.retry_all, sync.trigger_scan (all).
+	h.mustCall(ipc.MethodSyncPauseAll, nil, nil)
+	h.mustCall(ipc.MethodDaemonStatus, nil, &status)
+	if !status.GlobalPaused {
+		t.Fatalf("expected status.GlobalPaused = true after sync.pause_all")
+	}
+	h.mustCall(ipc.MethodSyncResumeAll, nil, nil)
+	h.mustCall(ipc.MethodDaemonStatus, nil, &status)
+	if status.GlobalPaused {
+		t.Fatalf("expected status.GlobalPaused = false after sync.resume_all")
+	}
+	h.mustCall(ipc.MethodSyncRetryAll, nil, nil)
+	h.mustCall(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{}, nil)
+}
+
+func TestRPC_ErrorCodesAndSecretRedaction(t *testing.T) {
+	h := newRPCHarness(t)
+
+	// Raw transport check for -32700 (Parse error) and -32600 (Invalid Request).
+	conn, err := ipc.Dial(context.Background(), h.endpoint)
+	if err != nil {
+		t.Fatalf("Dial raw: %v", err)
+	}
+	defer conn.Close()
+	codec := ipc.NewCodec(conn)
+
+	sendRaw := func(line string) ipc.Response {
+		t.Helper()
+		if _, err := conn.Write([]byte(line + "\n")); err != nil {
+			t.Fatalf("write raw %q: %v", line, err)
+		}
+		rawResp, err := codec.ReadRawFrame()
+		if err != nil {
+			t.Fatalf("read raw resp for %q: %v", line, err)
+		}
+		var resp ipc.Response
+		if err := json.Unmarshal(rawResp, &resp); err != nil {
+			t.Fatalf("unmarshal resp %q: %v", string(rawResp), err)
+		}
+		return resp
+	}
+
+	parseResp := sendRaw("{not valid json")
+	if parseResp.Error == nil || parseResp.Error.Code != ipc.CodeParseError {
+		t.Fatalf("expected CodeParseError (-32700), got %+v", parseResp)
+	}
+
+	badVerResp := sendRaw(`{"jsonrpc":"1.0","id":1,"method":"daemon.ping"}`)
+	if badVerResp.Error == nil || badVerResp.Error.Code != ipc.CodeInvalidRequest {
+		t.Fatalf("expected CodeInvalidRequest (-32600) for version, got %+v", badVerResp)
+	}
+
+	noMethodResp := sendRaw(`{"jsonrpc":"2.0","id":2}`)
+	if noMethodResp.Error == nil || noMethodResp.Error.Code != ipc.CodeInvalidRequest {
+		t.Fatalf("expected CodeInvalidRequest (-32600) for missing method, got %+v", noMethodResp)
+	}
+
+	arrResp := sendRaw(`[1,2,3]`)
+	if arrResp.Error == nil || arrResp.Error.Code != ipc.CodeInvalidRequest {
+		t.Fatalf("expected CodeInvalidRequest (-32600) for non-object frame, got %+v", arrResp)
+	}
+
+	// Standard & app error codes via Client.
+	h.expectRPCCode("no.such.method", nil, ipc.CodeMethodNotFound)
+	h.expectRPCCode(ipc.MethodDaemonSubscribe, map[string]any{"events": []string{"event.bogus"}}, ipc.CodeInvalidParams)
+	h.expectRPCCode(ipc.MethodAccountRemove, ipc.AccountRemoveParams{AccountID: "missing-acct"}, ipc.CodeNotFound)
+	h.expectRPCCode(ipc.MethodMappingDelete, ipc.MappingIDParams{MappingID: "missing-map"}, ipc.CodeNotFound)
+	h.expectRPCCode(ipc.MethodConflictResolve, ipc.ConflictResolveParams{ConflictID: "missing-cf", Resolution: "keep_local"}, ipc.CodeNotFound)
+
+	// Path overlap (-32002) and Conflict (-32003).
+	davSecret := "super-secret-webdav-pass-XYZ987"
+	bearerSecret := "super-secret-bearer-TOK654"
+	clientSecret := "super-secret-oauth-client-SEC321"
+	tokenJSONSecret := "super-secret-oauth-access-ACC111"
+
+	dav := newTestDAVServer(t, "dave", davSecret)
+	acct := h.addWebDAVAccount("Dave DAV", dav.server.URL, "dave", davSecret)
+
+	// Trigger a WebDAV 401 whose HTTP body intentionally echoes the secret password.
+	dav.setPassword("different-" + davSecret)
+	badDir := filepath.Join(t.TempDir(), "dave-sync")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	var mp ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID: acct.ID,
+		LocalRoot: badDir,
+		Mode:      state.ModeBackup,
+	}, &mp)
+	h.expectRPCCode(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID: acct.ID,
+		LocalRoot: badDir,
+		Mode:      state.ModeTwoWay,
+	}, ipc.CodePathOverlap)
+
+	treeErr := h.expectRPCCode(ipc.MethodRemoteListTree, ipc.RemoteListTreeParams{
+		AccountID: acct.ID,
+	}, ipc.CodeAuthRequired)
+	if strings.Contains(treeErr.Message, davSecret) {
+		t.Fatalf("RPC error message leaked WebDAVPass: %q", treeErr.Message)
+	}
+
+	// Verify bearer token & OAuth ClientSecret/TokenJSON never appear in logs or errors.
+	h.expectRPCCode(ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+		URL:         "not-a-valid-url",
+		BearerToken: bearerSecret,
+		Password:    davSecret,
+	}, ipc.CodeInvalidParams)
+
+	tokenSrv := newOAuthTokenServer(t, tokenJSONSecret, "super-secret-refresh-REF222")
+	var startOAuth ipc.StartOAuthResult
+	h.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		Provider:     "gdrive",
+		ClientID:     "test-cid",
+		ClientSecret: clientSecret,
+		AuthURL:      tokenSrv.URL + "/auth",
+		TokenURL:     tokenSrv.URL + "/token",
+		Headless:     true,
+	}, &startOAuth)
+	h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         startOAuth.SessionID,
+		CodeOrCallbackURL: "oauth-code-secret-check",
+	}, nil)
+
+	logs := h.logBuf.String()
+	for _, secret := range []string{davSecret, bearerSecret, clientSecret, tokenJSONSecret, "super-secret-refresh-REF222"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("slog logs leaked secret %q: %s", secret, logs)
+		}
+	}
+}
