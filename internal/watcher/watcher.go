@@ -77,6 +77,14 @@ type Watcher struct {
 	stopCh       chan struct{}
 	stopOnce     sync.Once
 	closeFswOnce sync.Once
+	pumpOnce     sync.Once
+	pumpWg       sync.WaitGroup
+
+	fswMu      sync.Mutex
+	fswEventsQ []fsnotify.Event
+	fswErrorsQ []error
+	fswClosed  bool
+	fswWake    chan struct{}
 
 	mu                sync.Mutex
 	started           bool
@@ -130,6 +138,7 @@ func New(localRoot string, matcher *ignore.Matcher, debounce time.Duration) (*Wa
 		eventsCh:          make(chan Event, 256),
 		warningsCh:        make(chan ScanWarning, 128),
 		stopCh:            make(chan struct{}),
+		fswWake:           make(chan struct{}, 1),
 		watchedDirs:       make(map[string]struct{}),
 		ignoredDirs:       make(map[string]struct{}),
 		knownFileID:       make(map[string]string),
@@ -154,8 +163,13 @@ func (w *Watcher) Start(ctx context.Context) error {
 		return errors.New("watcher: already started")
 	}
 
+	// Drain fsnotify's unbuffered Events/Errors channels before walkAndWatch calls
+	// fsw.Add across subdirectories, preventing Windows ReadDirectoryChangesW sendEvent deadlocks.
+	w.startFSWPump()
 	if err := w.walkAndWatch(ctx, w.absRoot, "", false, time.Time{}); err != nil {
+		_ = w.closeFSW()
 		w.mu.Unlock()
+		w.pumpWg.Wait()
 		return err
 	}
 
@@ -188,6 +202,7 @@ func (w *Watcher) Close() error {
 		err := w.closeErr
 		w.mu.Unlock()
 		w.wg.Wait()
+		w.pumpWg.Wait()
 		return err
 	}
 	w.closed = true
@@ -202,7 +217,67 @@ func (w *Watcher) Close() error {
 		close(w.eventsCh)
 		close(w.warningsCh)
 	}
+	w.pumpWg.Wait()
 	return err
+}
+
+func (w *Watcher) startFSWPump() {
+	w.pumpOnce.Do(func() {
+		w.pumpWg.Add(1)
+		go w.pumpFSW()
+	})
+}
+
+func (w *Watcher) signalFSW() {
+	select {
+	case w.fswWake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Watcher) pumpFSW() {
+	defer w.pumpWg.Done()
+
+	fsEvents := w.fsw.Events
+	fsErrors := w.fsw.Errors
+	for fsEvents != nil || fsErrors != nil {
+		select {
+		case ev, ok := <-fsEvents:
+			if !ok {
+				fsEvents = nil
+				continue
+			}
+			w.fswMu.Lock()
+			w.fswEventsQ = append(w.fswEventsQ, ev)
+			w.fswMu.Unlock()
+			w.signalFSW()
+		case err, ok := <-fsErrors:
+			if !ok {
+				fsErrors = nil
+				continue
+			}
+			w.fswMu.Lock()
+			w.fswErrorsQ = append(w.fswErrorsQ, err)
+			w.fswMu.Unlock()
+			w.signalFSW()
+		}
+	}
+
+	w.fswMu.Lock()
+	w.fswClosed = true
+	w.fswMu.Unlock()
+	w.signalFSW()
+}
+
+func (w *Watcher) drainFSWBatch() ([]fsnotify.Event, []error, bool) {
+	w.fswMu.Lock()
+	defer w.fswMu.Unlock()
+
+	events := w.fswEventsQ
+	w.fswEventsQ = nil
+	errs := w.fswErrorsQ
+	w.fswErrorsQ = nil
+	return events, errs, w.fswClosed
 }
 
 func (w *Watcher) closeFSW() error {
@@ -271,37 +346,32 @@ func (w *Watcher) run(ctx context.Context) {
 		timerActive = true
 	}
 
-	fsEvents := w.fsw.Events
-	fsErrors := w.fsw.Errors
-
 	for {
+		events, errs, fswClosed := w.drainFSWBatch()
+		if len(events) > 0 || len(errs) > 0 {
+			now := time.Now()
+			for _, ev := range events {
+				w.handleFSEvent(ctx, ev, now)
+			}
+			for _, err := range errs {
+				w.emitWarning(ScanWarning{
+					Reason: "watcher error",
+					Err:    err,
+				})
+			}
+			armTimer(time.Now())
+			continue
+		}
+		if fswClosed {
+			return
+		}
+
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.stopCh:
 			return
-		case ev, ok := <-fsEvents:
-			if !ok {
-				fsEvents = nil
-				if fsErrors == nil {
-					return
-				}
-				continue
-			}
-			w.handleFSEvent(ctx, ev, time.Now())
-			armTimer(time.Now())
-		case err, ok := <-fsErrors:
-			if !ok {
-				fsErrors = nil
-				if fsEvents == nil {
-					return
-				}
-				continue
-			}
-			w.emitWarning(ScanWarning{
-				Reason: "watcher error",
-				Err:    err,
-			})
+		case <-w.fswWake:
 		case <-timer.C:
 			timerActive = false
 			if !w.flushReady(ctx, time.Now()) {
