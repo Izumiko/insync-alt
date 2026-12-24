@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -86,13 +87,32 @@ type oauthSessionState struct {
 }
 
 func (sess *oauthSessionState) finish(res OAuthResult) {
+	sess.finishWith(res, false)
+}
+
+func (sess *oauthSessionState) finishGraceful(res OAuthResult) {
+	sess.finishWith(res, true)
+}
+
+func (sess *oauthSessionState) finishWith(res OAuthResult, graceful bool) {
 	sess.finishOnce.Do(func() {
 		sess.cancel()
 		if sess.listener != nil {
 			_ = sess.listener.Close()
 		}
 		if sess.server != nil {
-			_ = sess.server.Close()
+			if graceful {
+				srv := sess.server
+				go func() {
+					shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					if err := srv.Shutdown(shutdownCtx); err != nil {
+						_ = srv.Close()
+					}
+				}()
+			} else {
+				_ = sess.server.Close()
+			}
 		}
 		sess.resultCh <- res
 		close(sess.resultCh)
@@ -306,7 +326,7 @@ func (s *OAuthService) handleLoopbackCallback(sess *oauthSessionState, w http.Re
 		}
 		err := formatOAuthError(oauthErr, r.Form.Get("error_description"))
 		writePlainResponse(w, http.StatusBadRequest, "OAuth authorization failed. You may close this window.")
-		claimed.finish(OAuthResult{Err: err})
+		claimed.finishGraceful(OAuthResult{Err: err})
 		return
 	}
 
@@ -325,12 +345,12 @@ func (s *OAuthService) handleLoopbackCallback(sess *oauthSessionState, w http.Re
 	creds, err := s.exchangeAndSave(claimed.ctx, claimed, code)
 	if err != nil {
 		writePlainResponse(w, http.StatusInternalServerError, "Token exchange failed. Please return to the application.")
-		claimed.finish(OAuthResult{Err: err})
+		claimed.finishGraceful(OAuthResult{Err: err})
 		return
 	}
 
 	writePlainResponse(w, http.StatusOK, "Authorization complete. You may close this window.")
-	claimed.finish(OAuthResult{Credentials: creds})
+	claimed.finishGraceful(OAuthResult{Credentials: creds})
 }
 
 func (s *OAuthService) exchangeAndSave(ctx context.Context, sess *oauthSessionState, code string) (credentials.Credentials, error) {
@@ -505,11 +525,10 @@ func formatOAuthError(code, description string) error {
 func writePlainResponse(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Connection", "close")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(body))
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
 }
 
 func randomBase64URL(n int) (string, error) {

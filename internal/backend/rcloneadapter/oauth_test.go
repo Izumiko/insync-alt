@@ -217,8 +217,14 @@ func TestOAuthService_LoopbackFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET bad callback failed: %v", err)
 	}
-	_, _ = io.ReadAll(badResp.Body)
+	badBody, err := io.ReadAll(badResp.Body)
 	_ = badResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read bad callback body failed: %v", err)
+	}
+	if len(badBody) == 0 || badResp.ContentLength != int64(len(badBody)) {
+		t.Fatalf("bad callback body/Content-Length mismatch: len=%d ContentLength=%d", len(badBody), badResp.ContentLength)
+	}
 	if badResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("bad state status = %d, want 400", badResp.StatusCode)
 	}
@@ -234,8 +240,14 @@ func TestOAuthService_LoopbackFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET valid callback failed: %v", err)
 	}
-	_, _ = io.ReadAll(okResp.Body)
+	okBody, err := io.ReadAll(okResp.Body)
 	_ = okResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read valid callback body failed: %v", err)
+	}
+	if len(okBody) == 0 || okResp.ContentLength != int64(len(okBody)) {
+		t.Fatalf("valid callback body/Content-Length mismatch: len=%d ContentLength=%d", len(okBody), okResp.ContentLength)
+	}
 	if okResp.StatusCode != http.StatusOK {
 		t.Fatalf("valid callback status = %d, want 200", okResp.StatusCode)
 	}
