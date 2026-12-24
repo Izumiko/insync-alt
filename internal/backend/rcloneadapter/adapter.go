@@ -47,6 +47,7 @@ type Manager struct {
 	pollInterval    time.Duration
 
 	mu     sync.Mutex
+	credMu sync.Mutex
 	epoch  uint64
 	stores map[storeCacheKey]*Store
 }
@@ -154,12 +155,7 @@ func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping
 	}
 
 	cfgMap := NewMemoryConfigMap(cfgValues, func(tokenJSON string) error {
-		latest, err := m.credentials.Get(credKey)
-		if err != nil {
-			return err
-		}
-		latest.TokenJSON = tokenJSON
-		return m.credentials.Set(credKey, latest)
+		return m.persistTokenUpdate(credKey, tokenJSON)
 	})
 
 	fsCtx, ci := fs.AddConfig(ctx)
@@ -177,9 +173,21 @@ func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping
 	}
 
 	return &Store{
-		rfs:          rfs,
-		pollInterval: m.pollInterval,
+		rfs:             rfs,
+		lowLevelRetries: m.lowLevelRetries,
+		pollInterval:    m.pollInterval,
 	}, nil
+}
+
+func (m *Manager) persistTokenUpdate(credKey, tokenJSON string) error {
+	m.credMu.Lock()
+	defer m.credMu.Unlock()
+	latest, err := m.credentials.Get(credKey)
+	if err != nil {
+		return err
+	}
+	latest.TokenJSON = tokenJSON
+	return m.credentials.Set(credKey, latest)
 }
 
 func sanitizeFsName(accountID, remoteDriveID string) string {
@@ -203,8 +211,18 @@ func sanitizeFsName(accountID, remoteDriveID string) string {
 
 // Store implements backend.RemoteStore on top of an rclone fs.Fs instance.
 type Store struct {
-	rfs          fs.Fs
-	pollInterval time.Duration
+	rfs             fs.Fs
+	lowLevelRetries int
+	pollInterval    time.Duration
+}
+
+func (s *Store) opCtx(ctx context.Context) context.Context {
+	if s.lowLevelRetries <= 0 {
+		return ctx
+	}
+	opCtx, ci := fs.AddConfig(ctx)
+	ci.LowLevelRetries = s.lowLevelRetries
+	return opCtx
 }
 
 var _ backend.RemoteStore = (*Store)(nil)
@@ -222,6 +240,7 @@ func (s *Store) Capabilities() backend.Capabilities {
 
 // List recursively traverses remoteRelRoot in breadth-first order and returns sorted normalized entries.
 func (s *Store) List(ctx context.Context, remoteRelRoot string) ([]backend.RemoteEntry, error) {
+	ctx = s.opCtx(ctx)
 	root, err := normalizeRemoteRoot(remoteRelRoot)
 	if err != nil {
 		return nil, err
@@ -271,6 +290,7 @@ func (s *Store) List(ctx context.Context, remoteRelRoot string) ([]backend.Remot
 
 // Stat returns metadata for a file or directory at remoteRelPath, or backend.ErrNotFound.
 func (s *Store) Stat(ctx context.Context, remoteRelPath string) (backend.RemoteEntry, error) {
+	ctx = s.opCtx(ctx)
 	if remoteRelPath == "" || remoteRelPath == "." {
 		return backend.RemoteEntry{IsDir: true}, nil
 	}
@@ -315,6 +335,7 @@ func (s *Store) Stat(ctx context.Context, remoteRelPath string) (backend.RemoteE
 
 // Upload streams r to remoteRelPath while reporting transfer progress.
 func (s *Store) Upload(ctx context.Context, remoteRelPath string, r io.Reader, size int64, modTime time.Time, progress backend.ProgressFunc) (backend.RemoteEntry, error) {
+	ctx = s.opCtx(ctx)
 	if r == nil {
 		return backend.RemoteEntry{}, errors.New("rcloneadapter: upload reader must not be nil")
 	}
@@ -342,6 +363,7 @@ func (s *Store) Upload(ctx context.Context, remoteRelPath string, r io.Reader, s
 // Download streams remoteRelPath into w, resuming transient mid-stream failures with HTTP Range
 // requests after verifying size and modification time have not drifted.
 func (s *Store) Download(ctx context.Context, remoteRelPath string, w io.Writer, progress backend.ProgressFunc) (backend.RemoteEntry, error) {
+	ctx = s.opCtx(ctx)
 	if w == nil {
 		return backend.RemoteEntry{}, errors.New("rcloneadapter: download writer must not be nil")
 	}
@@ -415,6 +437,7 @@ func (s *Store) Download(ctx context.Context, remoteRelPath string, w io.Writer,
 
 // Move renames or moves a file or directory on the remote using server-side move features.
 func (s *Store) Move(ctx context.Context, fromRelPath, toRelPath string) (backend.RemoteEntry, error) {
+	ctx = s.opCtx(ctx)
 	fromRel, err := pathutil.NormalizeRelPath(fromRelPath)
 	if err != nil {
 		return backend.RemoteEntry{}, err
@@ -467,6 +490,7 @@ func (s *Store) moveDir(ctx context.Context, feats *fs.Features, fromRel, toRel 
 
 // Mkdir ensures the directory at remoteRelPath exists idempotently.
 func (s *Store) Mkdir(ctx context.Context, remoteRelPath string) (backend.RemoteEntry, error) {
+	ctx = s.opCtx(ctx)
 	rel, err := normalizeRemoteRoot(remoteRelPath)
 	if err != nil {
 		return backend.RemoteEntry{}, err
@@ -482,6 +506,7 @@ func (s *Store) Mkdir(ctx context.Context, remoteRelPath string) (backend.Remote
 
 // Delete removes a file or directory (recursively or via Purge), returning backend.ErrNotFound when missing.
 func (s *Store) Delete(ctx context.Context, remoteRelPath string) error {
+	ctx = s.opCtx(ctx)
 	rel, err := pathutil.NormalizeRelPath(remoteRelPath)
 	if err != nil {
 		return err
@@ -539,6 +564,7 @@ func (s *Store) WatchChanges(ctx context.Context) (<-chan backend.ChangeEvent, e
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = s.opCtx(ctx)
 	feats := s.rfs.Features()
 	if feats.ChangeNotify == nil {
 		return nil, errors.New("rcloneadapter: remote does not support change notifications")

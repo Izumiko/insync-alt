@@ -14,6 +14,7 @@ import (
 	webdavapi "github.com/rclone/rclone/backend/webdav/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/lib/pacer"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
 )
@@ -49,6 +50,12 @@ func mapError(err error) error {
 
 	if retryAt := fserrors.RetryAfterErrorTime(err); !retryAt.IsZero() {
 		d := time.Until(retryAt)
+		if d < 0 {
+			d = 0
+		}
+		return &backend.ErrRateLimit{RetryAfter: d, Err: err}
+	}
+	if d, ok := pacer.IsRetryAfter(err); ok {
 		if d < 0 {
 			d = 0
 		}

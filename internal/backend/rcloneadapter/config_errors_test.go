@@ -29,6 +29,7 @@ import (
 	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/oauthutil"
+	"github.com/rclone/rclone/lib/pacer"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
 )
@@ -655,6 +656,16 @@ func TestMapError_AndParseRetryAfter(t *testing.T) {
 				err:      fserrors.NewErrorRetryAfter(3 * time.Second),
 				minDelay: 1 * time.Second,
 				maxDelay: 4 * time.Second,
+			},
+			{
+				name:        "pacer RetryAfterError",
+				err:         pacer.RetryAfterError(errors.New("throttled"), 4*time.Second),
+				expectExact: 4 * time.Second,
+			},
+			{
+				name:        "pacer RetryAfterError negative clamped to zero",
+				err:         pacer.RetryAfterError(errors.New("throttled"), -2*time.Second),
+				expectExact: 0,
 			},
 			{
 				name: "googleapi 429 integer Retry-After",

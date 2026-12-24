@@ -3,6 +3,7 @@ package rcloneadapter
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -180,9 +181,13 @@ func (s *OAuthService) startOAuthWithConfig(ctx context.Context, req StartOAuthR
 		}
 	}
 
-	redirectURL := "http://" + DefaultOAuthListenAddr + "/"
+	var redirectURL string
 	if ln != nil && listenAddr != DefaultOAuthListenAddr {
 		redirectURL = "http://" + ln.Addr().String() + "/"
+	} else if oauthCfg.RedirectURL != "" && oauthCfg.RedirectURL != oauthutil.TitleBarRedirectURL {
+		redirectURL = oauthCfg.RedirectURL
+	} else {
+		redirectURL = "http://" + DefaultOAuthListenAddr + "/"
 	}
 	oauthCfg.RedirectURL = redirectURL
 
@@ -314,7 +319,7 @@ func (s *OAuthService) handleLoopbackCallback(sess *oauthSessionState, w http.Re
 		writePlainResponse(w, http.StatusBadRequest, "Invalid callback parameters.")
 		return
 	}
-	if r.Form.Get("state") != sess.state {
+	if !r.Form.Has("state") || subtle.ConstantTimeCompare([]byte(r.Form.Get("state")), []byte(sess.state)) != 1 {
 		writePlainResponse(w, http.StatusBadRequest, "OAuth state mismatch. Please retry authorization.")
 		return
 	}
@@ -502,7 +507,7 @@ func parseCodeOrCallbackURL(input, expectedState string) (string, error) {
 		return raw, nil
 	}
 
-	if state := query.Get("state"); state != "" && state != expectedState {
+	if query.Has("state") && subtle.ConstantTimeCompare([]byte(query.Get("state")), []byte(expectedState)) != 1 {
 		return "", errors.New("rcloneadapter: oauth state mismatch")
 	}
 	if oauthErr := query.Get("error"); oauthErr != "" {

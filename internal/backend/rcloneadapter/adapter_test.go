@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -817,9 +818,179 @@ func TestAdapter_WatchChangesBridge(t *testing.T) {
 	assertNoRcloneConf(t, rcloneConfPath)
 }
 
+type fakeCredentialStore struct {
+	mu      sync.Mutex
+	entries map[string]credentials.Credentials
+	inRMW   atomic.Int32
+	overlap atomic.Bool
+	onGet   func()
+}
+
+func (f *fakeCredentialStore) Get(key string) (credentials.Credentials, error) {
+	if f.inRMW.Add(1) > 1 {
+		f.overlap.Store(true)
+	}
+	if f.onGet != nil {
+		f.onGet()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	creds, ok := f.entries[key]
+	if !ok {
+		return credentials.Credentials{}, credentials.ErrNotFound
+	}
+	return creds, nil
+}
+
+func (f *fakeCredentialStore) Set(key string, creds credentials.Credentials) error {
+	defer f.inRMW.Add(-1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries[key] = creds
+	return nil
+}
+
+func (f *fakeCredentialStore) Delete(key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.entries, key)
+	return nil
+}
+
+func (f *fakeCredentialStore) ListKeys() ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := make([]string, 0, len(f.entries))
+	for k := range f.entries {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys, nil
+}
+
+func TestManager_ConcurrentTokenUpdateSerialized(t *testing.T) {
+	ws := newWebDAVTestServer(t, "alice", "secret-pass")
+	const credKey = "cred-shared"
+	fakeCreds := &fakeCredentialStore{
+		entries: map[string]credentials.Credentials{
+			credKey: {
+				TokenJSON:    `{"access_token":"t0"}`,
+				ClientID:     "shared-cid",
+				ClientSecret: "shared-secret",
+				Region:       "global",
+				WebDAVURL:    ws.server.URL,
+				WebDAVVendor: "other",
+				WebDAVUser:   ws.user,
+				WebDAVPass:   ws.pass,
+			},
+		},
+		onGet: func() {
+			time.Sleep(15 * time.Millisecond)
+		},
+	}
+	// Initial StoreFor Get calls Get without Set; reset inRMW before concurrent RMW check.
+	mgr, err := NewManager(ManagerOptions{Credentials: fakeCreds})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	acct := state.Account{
+		ID:            "acct-shared",
+		Provider:      "webdav",
+		CredentialKey: credKey,
+	}
+	s1, err := mgr.StoreFor(context.Background(), acct, state.Mapping{ID: "m1", AccountID: acct.ID, RemoteDriveID: "d1"})
+	if err != nil {
+		t.Fatalf("StoreFor(d1) failed: %v", err)
+	}
+	s2, err := mgr.StoreFor(context.Background(), acct, state.Mapping{ID: "m2", AccountID: acct.ID, RemoteDriveID: "d2"})
+	if err != nil {
+		t.Fatalf("StoreFor(d2) failed: %v", err)
+	}
+	if s1 == s2 {
+		t.Fatalf("expected distinct cached stores for different remoteDriveIDs sharing credKey")
+	}
+
+	fakeCreds.inRMW.Store(0)
+	fakeCreds.overlap.Store(false)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		tok := fmt.Sprintf(`{"access_token":"tok-%d"}`, i)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := mgr.persistTokenUpdate(credKey, tok); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("persistTokenUpdate error: %v", err)
+	}
+	if fakeCreds.overlap.Load() {
+		t.Fatalf("concurrent persistTokenUpdate calls overlapped in Get->Set cycle")
+	}
+	got := fakeCreds.entries[credKey]
+	if got.ClientID != "shared-cid" || got.ClientSecret != "shared-secret" || got.Region != "global" {
+		t.Fatalf("non-token credential metadata lost: %+v", got)
+	}
+	if !strings.HasPrefix(got.TokenJSON, `{"access_token":"tok-`) {
+		t.Fatalf("unexpected final TokenJSON: %q", got.TokenJSON)
+	}
+}
+
+func TestStore_OpCtxSetsLowLevelRetries(t *testing.T) {
+	var gotRetries []int
+	record := func(ctx context.Context) {
+		gotRetries = append(gotRetries, rclonefs.GetConfig(ctx).LowLevelRetries)
+	}
+	fake := &fakeDirOpsFs{
+		newObjErr: rclonefs.ErrorObjectNotFound,
+		listFn: func(ctx context.Context, _ string) (rclonefs.DirEntries, error) {
+			record(ctx)
+			return nil, nil
+		},
+		onCtx: record,
+	}
+	st := &Store{rfs: fake, lowLevelRetries: 1, pollInterval: time.Second}
+
+	// Sanity check plain context.Background() uses global default (> 1).
+	if def := rclonefs.GetConfig(context.Background()).LowLevelRetries; def == 1 {
+		t.Fatalf("expected global default LowLevelRetries != 1, got %d", def)
+	}
+
+	plain := context.Background()
+	_, _ = st.List(plain, "")
+	_, _ = st.Stat(plain, "missing.txt")
+	_, _ = st.Upload(plain, "file.txt", strings.NewReader("hi"), 2, time.Now(), nil)
+	_, _ = st.Download(plain, "missing.txt", io.Discard, nil)
+	_, _ = st.Move(plain, "a.txt", "b.txt")
+	_, _ = st.Mkdir(plain, "dir")
+	_ = st.Delete(plain, "missing.txt")
+	ctx, cancel := context.WithCancel(plain)
+	cancel()
+	_, _ = st.WatchChanges(ctx)
+
+	if len(gotRetries) < 8 {
+		t.Fatalf("expected >= 8 ctx observations, got %d: %v", len(gotRetries), gotRetries)
+	}
+	for i, r := range gotRetries {
+		if r != 1 {
+			t.Fatalf("call %d LowLevelRetries = %d, want 1 (all=%v)", i, r, gotRetries)
+		}
+	}
+}
+
 type fakeDirOpsFs struct {
 	newObjErr     error
 	listFn        func(ctx context.Context, dir string) (rclonefs.DirEntries, error)
+	onCtx         func(ctx context.Context)
 	movedSrc      string
 	movedDst      string
 	purgedDir     string
@@ -833,28 +1004,55 @@ func (f *fakeDirOpsFs) Precision() time.Duration { return time.Second }
 func (f *fakeDirOpsFs) Hashes() hash.Set         { return hash.Set(hash.None) }
 func (f *fakeDirOpsFs) Features() *rclonefs.Features {
 	return &rclonefs.Features{
-		DirMove: func(_ context.Context, _ rclonefs.Fs, srcRemote, dstRemote string) error {
+		DirMove: func(ctx context.Context, _ rclonefs.Fs, srcRemote, dstRemote string) error {
+			if f.onCtx != nil {
+				f.onCtx(ctx)
+			}
 			f.movedSrc = srcRemote
 			f.movedDst = dstRemote
 			return f.dirMoveResult
 		},
-		Purge: func(_ context.Context, dir string) error {
+		Purge: func(ctx context.Context, dir string) error {
+			if f.onCtx != nil {
+				f.onCtx(ctx)
+			}
 			f.purgedDir = dir
 			return nil
+		},
+		ChangeNotify: func(ctx context.Context, _ func(string, rclonefs.EntryType), _ <-chan time.Duration) {
+			if f.onCtx != nil {
+				f.onCtx(ctx)
+			}
 		},
 	}
 }
 func (f *fakeDirOpsFs) List(ctx context.Context, dir string) (rclonefs.DirEntries, error) {
 	return f.listFn(ctx, dir)
 }
-func (f *fakeDirOpsFs) NewObject(context.Context, string) (rclonefs.Object, error) {
+func (f *fakeDirOpsFs) NewObject(ctx context.Context, _ string) (rclonefs.Object, error) {
+	if f.onCtx != nil {
+		f.onCtx(ctx)
+	}
 	return nil, f.newObjErr
 }
-func (f *fakeDirOpsFs) Put(context.Context, io.Reader, rclonefs.ObjectInfo, ...rclonefs.OpenOption) (rclonefs.Object, error) {
+func (f *fakeDirOpsFs) Put(ctx context.Context, _ io.Reader, _ rclonefs.ObjectInfo, _ ...rclonefs.OpenOption) (rclonefs.Object, error) {
+	if f.onCtx != nil {
+		f.onCtx(ctx)
+	}
 	return nil, errors.New("not implemented")
 }
-func (f *fakeDirOpsFs) Mkdir(context.Context, string) error { return nil }
-func (f *fakeDirOpsFs) Rmdir(context.Context, string) error { return nil }
+func (f *fakeDirOpsFs) Mkdir(ctx context.Context, _ string) error {
+	if f.onCtx != nil {
+		f.onCtx(ctx)
+	}
+	return nil
+}
+func (f *fakeDirOpsFs) Rmdir(ctx context.Context, _ string) error {
+	if f.onCtx != nil {
+		f.onCtx(ctx)
+	}
+	return nil
+}
 
 func TestAdapter_StatPropagatesParentListError(t *testing.T) {
 	fake := &fakeDirOpsFs{

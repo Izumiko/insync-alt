@@ -148,6 +148,69 @@ func TestOAuthService_ExtractsRcloneEmbeddedDefaults(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves provider redirect urls for default listen addr", func(t *testing.T) {
+		vault, _, _ := openTestVault(t)
+		svc := NewOAuthService(vault)
+		wantRedirects := map[string]string{
+			"gdrive":   "http://127.0.0.1:53682/",
+			"drive":    "http://127.0.0.1:53682/",
+			"onedrive": oauthutil.RedirectLocalhostURL,
+			"dropbox":  oauthutil.RedirectLocalhostURL,
+		}
+		for _, provider := range []string{"gdrive", "drive", "onedrive", "dropbox"} {
+			want := wantRedirects[provider]
+			sess, err := svc.StartOAuth(ctx, StartOAuthRequest{
+				AccountKey: "acct-redir-" + provider,
+				Provider:   provider,
+				Headless:   true,
+			})
+			if err != nil {
+				t.Fatalf("StartOAuth(%q) failed: %v", provider, err)
+			}
+			t.Cleanup(func() { _ = svc.CancelOAuth(sess.SessionID) })
+			if sess.RedirectURL != want {
+				t.Fatalf("%s RedirectURL = %q, want %q", provider, sess.RedirectURL, want)
+			}
+			parsed, err := url.Parse(sess.AuthURL)
+			if err != nil {
+				t.Fatalf("%s parse AuthURL: %v", provider, err)
+			}
+			if got := parsed.Query().Get("redirect_uri"); got != want {
+				t.Fatalf("%s AuthURL redirect_uri = %q, want %q", provider, got, want)
+			}
+		}
+
+		// TitleBarRedirectURL or empty falls back to DefaultOAuthListenAddr.
+		for _, tc := range []struct {
+			name     string
+			redirect string
+		}{
+			{name: "empty", redirect: ""},
+			{name: "titlebar", redirect: oauthutil.TitleBarRedirectURL},
+		} {
+			sess, err := svc.startOAuthWithConfig(ctx, StartOAuthRequest{
+				AccountKey: "acct-redir-fallback-" + tc.name,
+				Provider:   "gdrive",
+				Headless:   true,
+			}, &oauthutil.Options{
+				OAuth2Config: &oauthutil.Config{
+					ClientID:    "cid",
+					AuthURL:     "https://auth.example.test/auth",
+					TokenURL:    "https://token.example.test/token",
+					RedirectURL: tc.redirect,
+				},
+			})
+			if err != nil {
+				t.Fatalf("startOAuthWithConfig(%s) failed: %v", tc.name, err)
+			}
+			t.Cleanup(func() { _ = svc.CancelOAuth(sess.SessionID) })
+			want := "http://" + DefaultOAuthListenAddr + "/"
+			if sess.RedirectURL != want {
+				t.Fatalf("%s fallback RedirectURL = %q, want %q", tc.name, sess.RedirectURL, want)
+			}
+		}
+	})
+
 	t.Run("rejects webdav", func(t *testing.T) {
 		if _, err := resolveOAuthConfig(ctx, StartOAuthRequest{Provider: "webdav"}); err == nil {
 			t.Fatalf("expected error for non-OAuth provider webdav")
@@ -212,26 +275,28 @@ func TestOAuthService_LoopbackFlow(t *testing.T) {
 		t.Fatalf("expected ephemeral bound RedirectURL, got %q", session.RedirectURL)
 	}
 
-	// Bad state must return HTTP 400 and must NOT finish the session.
-	badResp, err := http.Get(session.RedirectURL + "?code=bad-code&state=wrong-state")
-	if err != nil {
-		t.Fatalf("GET bad callback failed: %v", err)
-	}
-	badBody, err := io.ReadAll(badResp.Body)
-	_ = badResp.Body.Close()
-	if err != nil {
-		t.Fatalf("read bad callback body failed: %v", err)
-	}
-	if len(badBody) == 0 || badResp.ContentLength != int64(len(badBody)) {
-		t.Fatalf("bad callback body/Content-Length mismatch: len=%d ContentLength=%d", len(badBody), badResp.ContentLength)
-	}
-	if badResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("bad state status = %d, want 400", badResp.StatusCode)
-	}
-	select {
-	case res, ok := <-session.ResultCh:
-		t.Fatalf("session unexpectedly finished on bad state: res=%+v ok=%v", res, ok)
-	case <-time.After(50 * time.Millisecond):
+	// Bad state and explicit empty state must return HTTP 400 and must NOT finish the session.
+	for _, query := range []string{"?code=bad-code&state=wrong-state", "?code=abc&state="} {
+		badResp, err := http.Get(session.RedirectURL + query)
+		if err != nil {
+			t.Fatalf("GET bad callback %q failed: %v", query, err)
+		}
+		badBody, err := io.ReadAll(badResp.Body)
+		_ = badResp.Body.Close()
+		if err != nil {
+			t.Fatalf("read bad callback body failed: %v", err)
+		}
+		if len(badBody) == 0 || badResp.ContentLength != int64(len(badBody)) {
+			t.Fatalf("bad callback %q body/Content-Length mismatch: len=%d ContentLength=%d", query, len(badBody), badResp.ContentLength)
+		}
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("bad state %q status = %d, want 400", query, badResp.StatusCode)
+		}
+		select {
+		case res, ok := <-session.ResultCh:
+			t.Fatalf("session unexpectedly finished on bad state %q: res=%+v ok=%v", query, res, ok)
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 
 	// Matching state + code=abc must succeed with HTTP 200 and persist credentials.
@@ -435,28 +500,40 @@ func TestOAuthService_CompleteOAuth_CallbackURLAndStateCheck(t *testing.T) {
 	if session.Mode != "manual" {
 		t.Fatalf("session.Mode = %q, want %q", session.Mode, "manual")
 	}
-	if session.RedirectURL != "http://"+DefaultOAuthListenAddr+"/" {
-		t.Fatalf("RedirectURL = %q, want %q", session.RedirectURL, "http://"+DefaultOAuthListenAddr+"/")
+	if session.RedirectURL != oauthutil.RedirectLocalhostURL {
+		t.Fatalf("RedirectURL = %q, want %q", session.RedirectURL, oauthutil.RedirectLocalhostURL)
 	}
 
-	// Wrong state must fail without closing the session.
+	// Wrong state and explicit empty state must fail without closing the session.
 	if _, err := svc.CompleteOAuth(ctx, CompleteOAuthRequest{
 		SessionID:         session.SessionID,
-		CodeOrCallbackURL: "http://127.0.0.1:53682/?code=bad-code&state=wrong-state",
+		CodeOrCallbackURL: "http://localhost:53682/?code=bad-code&state=wrong-state",
 	}); err == nil {
 		t.Fatalf("expected error for wrong state")
+	}
+	if _, err := svc.CompleteOAuth(ctx, CompleteOAuthRequest{
+		SessionID:         session.SessionID,
+		CodeOrCallbackURL: "http://localhost:53682/?code=abc&state=",
+	}); err == nil {
+		t.Fatalf("expected error for explicit empty state=")
+	}
+	if _, err := svc.CompleteOAuth(ctx, CompleteOAuthRequest{
+		SessionID:         session.SessionID,
+		CodeOrCallbackURL: "?code=abc&state=",
+	}); err == nil {
+		t.Fatalf("expected error for query string with explicit empty state=")
 	}
 
 	// OAuth error parameter must fail without closing the session.
 	if _, err := svc.CompleteOAuth(ctx, CompleteOAuthRequest{
 		SessionID:         session.SessionID,
-		CodeOrCallbackURL: "http://127.0.0.1:53682/?error=access_denied&error_description=user+declined&state=" + url.QueryEscape(session.State),
+		CodeOrCallbackURL: "http://localhost:53682/?error=access_denied&error_description=user+declined&state=" + url.QueryEscape(session.State),
 	}); err == nil {
 		t.Fatalf("expected error for OAuth error callback URL")
 	}
 
 	// Valid callback URL must succeed and persist credentials.
-	validURL := "http://127.0.0.1:53682/?code=url-code&state=" + url.QueryEscape(session.State)
+	validURL := "http://localhost:53682/?code=url-code&state=" + url.QueryEscape(session.State)
 	creds, err := svc.CompleteOAuth(ctx, CompleteOAuthRequest{
 		SessionID:         session.SessionID,
 		CodeOrCallbackURL: validURL,

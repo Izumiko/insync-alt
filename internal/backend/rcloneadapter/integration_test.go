@@ -403,6 +403,21 @@ func assertNoRcloneFilesUnder(t *testing.T, rcloneConfPath string) {
 	}
 }
 
+func waitForMappingState(t *testing.T, coord *engine.Coordinator, mappingID, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		got := coord.MappingState(mappingID)
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mapping %q state = %q, want %q after %s", mappingID, got, want, timeout)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func fastTestBackoff() engine.BackoffPolicy {
 	return engine.BackoffPolicy{
 		BaseDelay:   10 * time.Millisecond,
@@ -491,9 +506,7 @@ func TestIntegration_TwoWaySyncWebDAV(t *testing.T) {
 	if len(conflicts) != 0 {
 		t.Fatalf("expected 0 pending conflicts, got %+v", conflicts)
 	}
-	if st := coord.MappingState(mp.ID); st != engine.StateIdle {
-		t.Fatalf("mapping state = %q, want %q", st, engine.StateIdle)
-	}
+	waitForMappingState(t, coord, mp.ID, engine.StateIdle, 2*time.Second)
 	assertNoTempLeftovers(t, localRoot)
 	assertNoRcloneFilesUnder(t, rcloneConfPath)
 }
@@ -624,6 +637,11 @@ func TestIntegration_LargeFileStreamingAndRangeResume(t *testing.T) {
 			}
 		}
 	}()
+	stopSub := sync.OnceFunc(func() {
+		unsub()
+		subWG.Wait()
+	})
+	defer stopSub()
 
 	ws.setFaults(func(s *faultyWebDAVServer) {
 		s.dropGetOnce = true
@@ -635,12 +653,9 @@ func TestIntegration_LargeFileStreamingAndRangeResume(t *testing.T) {
 
 	coord2 := startIntegrationCoordinator(t, ctx, store2, vault, bus, fastTestBackoff())
 	if err := coord2.TriggerScan(ctx, mp2.ID); err != nil {
-		unsub()
-		subWG.Wait()
 		t.Fatalf("TriggerScan(download resume): %v", err)
 	}
-	unsub()
-	subWG.Wait()
+	stopSub()
 
 	// Verify exact SHA-256 match.
 	gotData, err := os.ReadFile(filepath.Join(localDst, "large.bin"))
@@ -707,6 +722,9 @@ func TestIntegration_RateLimit429Transient503AndAuth401(t *testing.T) {
 	}
 
 	// Inject one-shot 429 (Retry-After: 1) on PUT and one-shot 503 on GET.
+	// Note: rclone's webdav.Object.updateSimple sleeps a hardcoded 1s on any PUT error
+	// (it does not honor Retry-After inside webdav); engine.Coordinator retries after
+	// fastTestBackoff().
 	ws.setFaults(func(s *faultyWebDAVServer) {
 		s.inject429PutOnce = true
 		s.retryAfter429 = "1"
@@ -726,9 +744,7 @@ func TestIntegration_RateLimit429Transient503AndAuth401(t *testing.T) {
 	}
 	assertRemoteBytes(t, ctx, ws, "upload-retry.txt", []byte("uploaded-after-429"))
 	assertLocalBytes(t, localRoot, "download-retry.txt", []byte("downloaded-after-503"))
-	if st := coord.MappingState(mp.ID); st != engine.StateIdle {
-		t.Fatalf("mapping state after recovery = %q, want %q", st, engine.StateIdle)
-	}
+	waitForMappingState(t, coord, mp.ID, engine.StateIdle, 2*time.Second)
 
 	// Inject persistent 401 and verify ErrAuthRequired + StateDegraded.
 	ws.setFaults(func(s *faultyWebDAVServer) {
