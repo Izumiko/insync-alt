@@ -39,6 +39,10 @@ const (
 // StoreFactory constructs a RemoteStore bound to an account and mapping.
 type StoreFactory func(ctx context.Context, account state.Account, mapping state.Mapping) (backend.RemoteStore, error)
 
+type targetedRemoteLister interface {
+	ListTargets(ctx context.Context, remoteRelRoot string, includePaths []string) ([]backend.RemoteEntry, error)
+}
+
 // Options configures a Coordinator instance.
 type Options struct {
 	Store                 *state.Store
@@ -817,6 +821,9 @@ func (c *Coordinator) ResolveConflict(ctx context.Context, conflictID, resolutio
 	if mapping.Mode == state.ModeBackup && resolution == "keep_remote" {
 		return fmt.Errorf("engine: keep_remote resolution is forbidden on backup mapping %q", mapping.ID)
 	}
+	if mapping.Mode == state.ModeDownload && resolution == "keep_local" {
+		return fmt.Errorf("engine: keep_local resolution is forbidden on download mapping %q", mapping.ID)
+	}
 
 	return c.sendActorCmd(ctx, conflict.MappingID, mappingCmd{
 		kind:       cmdResolveConflict,
@@ -1440,16 +1447,37 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 
 	remoteRoot := normalizeRemoteRoot(m.RemoteRoot)
 	var rawRemote []backend.RemoteEntry
-	if err := withRetry(passCtx, a.coord.backoff, func() error {
-		var listErr error
-		rawRemote, listErr = remote.List(passCtx, remoteRoot)
-		if remoteRoot != "" && errors.Is(listErr, backend.ErrNotFound) {
-			rawRemote = nil
-			return nil
+	if m.SelectiveDefault == state.SelectiveDefaultExclude {
+		includePaths := selectiveIncludeTargets(selectiveRules, a.coord.caseInsensitiveFS)
+		if len(includePaths) > 0 {
+			if err := withRetry(passCtx, a.coord.backoff, func() error {
+				var listErr error
+				if tl, ok := remote.(targetedRemoteLister); ok {
+					rawRemote, listErr = tl.ListTargets(passCtx, remoteRoot, includePaths)
+				} else {
+					rawRemote, listErr = listTargetsFallback(passCtx, remote, remoteRoot, includePaths)
+				}
+				if remoteRoot != "" && errors.Is(listErr, backend.ErrNotFound) {
+					rawRemote = nil
+					return nil
+				}
+				return listErr
+			}); err != nil {
+				return a.failPass(runCtx, m, triggerMode, err)
+			}
 		}
-		return listErr
-	}); err != nil {
-		return a.failPass(runCtx, m, triggerMode, err)
+	} else {
+		if err := withRetry(passCtx, a.coord.backoff, func() error {
+			var listErr error
+			rawRemote, listErr = remote.List(passCtx, remoteRoot)
+			if remoteRoot != "" && errors.Is(listErr, backend.ErrNotFound) {
+				rawRemote = nil
+				return nil
+			}
+			return listErr
+		}); err != nil {
+			return a.failPass(runCtx, m, triggerMode, err)
+		}
 	}
 
 	remoteEntries := make([]backend.RemoteEntry, 0, len(rawRemote))
@@ -1575,6 +1603,19 @@ func (a *mappingActor) failPass(runCtx context.Context, m state.Mapping, trigger
 		ev = saved
 	}
 	a.coord.bus.PublishActivity(ev)
+
+	if m.Mode == state.ModeTwoWay && errors.Is(err, backend.ErrPermissionDenied) {
+		hintEv := state.ActivityEvent{
+			MappingID: m.ID,
+			Kind:      "warning",
+			Message:   "remote appears read-only (permission denied); consider switching this mapping mode to download",
+			CreatedAt: now,
+		}
+		if saved, appErr := a.coord.store.AppendActivity(runCtx, hintEv); appErr == nil {
+			hintEv = saved
+		}
+		a.coord.bus.PublishActivity(hintEv)
+	}
 	return false, err
 }
 
@@ -1592,6 +1633,9 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 	}
 	if m.Mode == state.ModeBackup && resolution == "keep_remote" {
 		return fmt.Errorf("engine: keep_remote resolution is forbidden on backup mapping %q", m.ID)
+	}
+	if m.Mode == state.ModeDownload && resolution == "keep_local" {
+		return fmt.Errorf("engine: keep_local resolution is forbidden on download mapping %q", m.ID)
 	}
 
 	if err := a.coord.batchWriter.Flush(ctx); err != nil {
@@ -1748,16 +1792,7 @@ func (a *mappingActor) executeConflictResolution(
 		if a.coord.caseInsensitiveFS && remote.Capabilities().CaseSensitive {
 			if !remoteNormOnce {
 				remoteNormOnce = true
-				var listed []backend.RemoteEntry
-				listErr := withRetry(ctx, a.coord.backoff, func() error {
-					var lErr error
-					listed, lErr = remote.List(ctx, remoteListRoot)
-					if remoteListRoot != "" && errors.Is(lErr, backend.ErrNotFound) {
-						listed = nil
-						return nil
-					}
-					return lErr
-				})
+				listed, listErr := listRemoteLevelOrSubtree(ctx, a.coord.backoff, remote, remoteListRoot)
 				if listErr != nil {
 					existsErr = listErr
 					return false
@@ -1779,6 +1814,9 @@ func (a *mappingActor) executeConflictResolution(
 
 	switch resolution {
 	case "keep_local":
+		if m.Mode == state.ModeDownload {
+			return fmt.Errorf("engine: keep_local resolution is forbidden on download mapping %q", m.ID)
+		}
 		if c.Kind == planner.ConflictPathCaseCollision {
 			if hasRemote {
 				if err := sess.executeDeleteRemote(ctx, planner.Action{RelPath: c.RelPath, IsDir: remEntry.IsDir}); err != nil {
@@ -1820,6 +1858,9 @@ func (a *mappingActor) executeConflictResolution(
 
 	case "keep_remote":
 		if c.Kind == planner.ConflictPathCaseCollision {
+			if m.Mode == state.ModeDownload {
+				return a.resolveDownloadKeepRemoteCaseCollision(ctx, sess, remote, remoteRoot, remoteListRoot, c, hasRemote, remEntry)
+			}
 			return a.resolveKeepRemoteCaseCollision(ctx, sess, remote, remoteRoot, c, hasRemote, remEntry)
 		}
 		if !hasRemote {
@@ -1870,8 +1911,43 @@ func (a *mappingActor) executeConflictResolution(
 			return sess.executeUpload(ctx, c.RelPath)
 		}
 
-		// Two-way keep_both:
+		// Two-way / Download keep_both:
 		if c.Kind == planner.ConflictPathCaseCollision {
+			if m.Mode == state.ModeDownload {
+				if !hasRemote {
+					return sess.deleteBase(ctx, c.RelPath)
+				}
+				copyRel := pathutil.LocalConflictName(c.RelPath, a.coord.hostname, a.coord.now().UTC(), existsOnEither)
+				if existsErr != nil {
+					return existsErr
+				}
+				if remEntry.IsDir {
+					copyAbs := localAbsPath(m.LocalRoot, copyRel)
+					if err := os.MkdirAll(copyAbs, 0o755); err != nil {
+						return fmt.Errorf("mkdir case-collision target %q: %w", copyRel, err)
+					}
+					_ = applyLocalModTime(copyAbs, remEntry.ModTime)
+					sess.markTouchedLocalDir(copyRel)
+					return sess.upsertCollisionBase(ctx, c.RelPath, "case_collision_resolved", remEntry)
+				}
+				tmpPath, dlMeta, dlHash, bytesWritten, dlErr := sess.downloadToVerifiedTemp(ctx, c.RelPath, copyRel, &remEntry)
+				if dlErr != nil {
+					return dlErr
+				}
+				cleanupTmp := true
+				defer func() {
+					if cleanupTmp {
+						_ = os.Remove(tmpPath)
+					}
+				}()
+				dstPath := localAbsPath(m.LocalRoot, copyRel)
+				if err := sess.commitDownloadedTemp(tmpPath, dstPath, copyRel); err != nil {
+					return err
+				}
+				cleanupTmp = false
+				dlMeta = fillCollisionRemoteMeta(dlMeta, &remEntry, dlHash, bytesWritten)
+				return sess.upsertCollisionBase(ctx, c.RelPath, "case_collision_resolved", dlMeta)
+			}
 			if !hasRemote {
 				return nil
 			}
@@ -1941,6 +2017,115 @@ func (a *mappingActor) executeConflictResolution(
 		return sess.deleteBase(ctx, c.RelPath)
 	}
 	return nil
+}
+
+func (a *mappingActor) resolveDownloadKeepRemoteCaseCollision(
+	ctx context.Context,
+	sess *executionSession,
+	remote backend.RemoteStore,
+	remoteRoot string,
+	remoteListRoot string,
+	c state.Conflict,
+	hasRemote bool,
+	remEntry backend.RemoteEntry,
+) error {
+	primary, foundPrimary, err := a.findCaseCollisionPrimary(ctx, sess, remote, remoteRoot, remoteListRoot, c)
+	if err != nil {
+		return err
+	}
+	if foundPrimary {
+		if _, locErr := resolveExistingCaseInsensitivePath(sess.mapping.LocalRoot, primary.RelPath); errors.Is(locErr, os.ErrNotExist) {
+			if primary.IsDir {
+				if err := sess.executeMkdirLocal(ctx, planner.Action{RelPath: primary.RelPath, IsDir: true, Remote: &primary}); err != nil {
+					return err
+				}
+				sess.markNeedsRescan()
+			} else {
+				if err := sess.executeDownload(ctx, primary.RelPath, primary.RelPath, &primary); err != nil {
+					return err
+				}
+			}
+		} else if locErr != nil {
+			return locErr
+		}
+	}
+
+	if !hasRemote {
+		return sess.deleteBase(ctx, c.RelPath)
+	}
+	return sess.upsertCollisionBase(ctx, c.RelPath, "case_collision_ignored", remEntry)
+}
+
+func (a *mappingActor) findCaseCollisionPrimary(
+	ctx context.Context,
+	sess *executionSession,
+	remote backend.RemoteStore,
+	remoteRoot string,
+	remoteListRoot string,
+	c state.Conflict,
+) (backend.RemoteEntry, bool, error) {
+	listed, err := listRemoteLevelOrSubtree(ctx, a.coord.backoff, remote, remoteListRoot)
+	if err != nil {
+		return backend.RemoteEntry{}, false, err
+	}
+	var candidates []backend.RemoteEntry
+	for _, item := range listed {
+		rel, ok := trimRemoteRel(remoteRoot, item.RelPath)
+		if !ok || rel == "" || rel == c.RelPath {
+			continue
+		}
+		if pathutil.NormKey(rel) != c.NormKey {
+			continue
+		}
+		item.RelPath = rel
+		item.NormKey = pathutil.NormKey(rel)
+		candidates = append(candidates, item)
+	}
+	if len(candidates) == 0 {
+		return backend.RemoteEntry{}, false, nil
+	}
+	slices.SortFunc(candidates, func(x, y backend.RemoteEntry) int {
+		px := collisionCandidatePriority(sess, x.RelPath)
+		py := collisionCandidatePriority(sess, y.RelPath)
+		if px != py {
+			return px - py
+		}
+		return strings.Compare(x.RelPath, y.RelPath)
+	})
+	return candidates[0], true, nil
+}
+
+func collisionCandidatePriority(sess *executionSession, relPath string) int {
+	if b, ok := sess.getBase(relPath); ok {
+		if !strings.HasPrefix(b.SyncState, "case_collision_") {
+			return 0
+		}
+		return 3
+	}
+	return 2
+}
+
+func listRemoteLevelOrSubtree(
+	ctx context.Context,
+	backoff BackoffPolicy,
+	remote backend.RemoteStore,
+	remoteListRoot string,
+) ([]backend.RemoteEntry, error) {
+	var listed []backend.RemoteEntry
+	err := withRetry(ctx, backoff, func() error {
+		var lErr error
+		if dl, ok := remote.(backend.DirLister); ok {
+			listed, lErr = dl.ListDir(ctx, remoteListRoot)
+		} else {
+			listed, lErr = remote.List(ctx, remoteListRoot)
+		}
+		if remoteListRoot != "" && errors.Is(lErr, backend.ErrNotFound) {
+			listed = nil
+			return nil
+		}
+		return lErr
+	})
+	return listed, err
 }
 
 func (a *mappingActor) resolveKeepRemoteCaseCollision(
@@ -2332,4 +2517,143 @@ func sweepStagingTempFiles(localRoot string) ([]string, error) {
 	}
 	slices.Sort(leftoverSwaps)
 	return leftoverSwaps, nil
+}
+
+func selectiveIncludeTargets(rules []state.SelectiveRule, caseInsensitive bool) []string {
+	if len(rules) == 0 {
+		return nil
+	}
+	var rels []string
+	for _, r := range rules {
+		if r.Rule != state.SelectiveInclude {
+			continue
+		}
+		rel, err := pathutil.NormalizeRelPath(r.RelPath)
+		if err != nil || rel == "" {
+			continue
+		}
+		rels = append(rels, rel)
+	}
+	if len(rels) == 0 {
+		return nil
+	}
+	slices.Sort(rels)
+
+	byKey := make(map[string]string, len(rels))
+	for _, rel := range rels {
+		k := keyForFS(rel, caseInsensitive)
+		if _, exists := byKey[k]; !exists {
+			byKey[k] = rel
+		}
+	}
+
+	out := make([]string, 0, len(byKey))
+	for k, rel := range byKey {
+		hasAncestor := false
+		for i := 0; i < len(k); i++ {
+			if k[i] == '/' {
+				if _, ok := byKey[k[:i]]; ok {
+					hasAncestor = true
+					break
+				}
+			}
+		}
+		if !hasAncestor {
+			out = append(out, rel)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func listTargetsFallback(
+	ctx context.Context,
+	remote backend.RemoteStore,
+	remoteRoot string,
+	includePaths []string,
+) ([]backend.RemoteEntry, error) {
+	if len(includePaths) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{})
+	seenAncestors := make(map[string]struct{})
+	var out []backend.RemoteEntry
+	addEntry := func(e backend.RemoteEntry) {
+		if e.RelPath == "" {
+			return
+		}
+		if _, ok := seen[e.RelPath]; ok {
+			return
+		}
+		seen[e.RelPath] = struct{}{}
+		out = append(out, e)
+	}
+
+	for _, incPath := range includePaths {
+		fullInc := joinRemoteRel(remoteRoot, incPath)
+		entry, err := remote.Stat(ctx, fullInc)
+		if errors.Is(err, backend.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if entry.RelPath == "" {
+			entry.RelPath = fullInc
+			entry.NormKey = pathutil.NormKey(fullInc)
+		}
+		addEntry(entry)
+
+		if entry.IsDir {
+			sub, err := remote.List(ctx, fullInc)
+			if err != nil && !errors.Is(err, backend.ErrNotFound) {
+				return nil, err
+			}
+			for _, item := range sub {
+				addEntry(item)
+			}
+		}
+
+		if dir := parentRel(incPath); dir != "" {
+			parts := strings.Split(dir, "/")
+			for i := 1; i <= len(parts); i++ {
+				ancRel := strings.Join(parts[:i], "/")
+				fullAnc := joinRemoteRel(remoteRoot, ancRel)
+				if _, ok := seenAncestors[fullAnc]; ok {
+					continue
+				}
+				seenAncestors[fullAnc] = struct{}{}
+				if _, ok := seen[fullAnc]; ok {
+					continue
+				}
+				ancEntry, ancErr := remote.Stat(ctx, fullAnc)
+				if errors.Is(ancErr, backend.ErrNotFound) {
+					addEntry(backend.RemoteEntry{
+						RelPath: fullAnc,
+						NormKey: pathutil.NormKey(fullAnc),
+						IsDir:   true,
+					})
+					continue
+				}
+				if ancErr != nil {
+					return nil, ancErr
+				}
+				if ancEntry.RelPath == "" {
+					ancEntry.RelPath = fullAnc
+					ancEntry.NormKey = pathutil.NormKey(fullAnc)
+				}
+				if ancEntry.IsDir {
+					addEntry(ancEntry)
+				}
+			}
+		}
+	}
+
+	slices.SortFunc(out, func(a, b backend.RemoteEntry) int {
+		if c := strings.Compare(a.RelPath, b.RelPath); c != 0 {
+			return c
+		}
+		return strings.Compare(a.RemoteID, b.RemoteID)
+	})
+	return out, nil
 }
