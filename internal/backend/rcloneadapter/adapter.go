@@ -53,13 +53,15 @@ type storeCacheKey struct {
 // Manager builds and caches backend.RemoteStore instances keyed by
 // (account_id, remote_drive_id, remote_drive_type, remote_root_id).
 type Manager struct {
-	credentials        credentials.CredentialStore
-	lowLevelRetries    int
-	pollInterval       time.Duration
-	oneDriveGraphBase  func(region string) string
-	oneDriveHTTPClient *http.Client
-	gdriveBaseURL      func() string
-	gdriveHTTPClient   *http.Client
+	credentials         credentials.CredentialStore
+	lowLevelRetries     int
+	pollInterval        time.Duration
+	oneDriveGraphBase   func(region string) string
+	oneDriveHTTPClient  *http.Client
+	gdriveBaseURL       func() string
+	gdriveHTTPClient    *http.Client
+	dropboxURLGenerator func(hostType, namespace, route string) string
+	dropboxHTTPClient   *http.Client
 
 	mu     sync.Mutex
 	credMu sync.Mutex
@@ -176,7 +178,14 @@ func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping
 	}
 
 	if mapping.RemoteDriveType == "shared_with_me" && mapping.RemoteRootID == "" {
-		return m.buildSharedWithMeStore(ctx, rcloneName, account, mapping, creds, proxyCfg)
+		switch rcloneName {
+		case "onedrive":
+			return newOneDriveSharedStore(ctx, m, account, mapping, creds, proxyCfg)
+		case "dropbox":
+			return newDropboxSharedStore(ctx, m, account, mapping, creds, proxyCfg)
+		default:
+			return m.buildSharedWithMeStore(ctx, rcloneName, account, mapping, creds, proxyCfg)
+		}
 	}
 
 	return m.buildRcloneStore(ctx, rcloneName, account, mapping.RemoteDriveID, mapping.RemoteDriveType, mapping.RemoteRootID, creds, proxyCfg, proxyURL, nil)
@@ -200,6 +209,9 @@ func (m *Manager) buildRcloneStore(
 	}
 	for k, v := range extraCfg {
 		cfgValues[k] = v
+	}
+	if rcloneName == "onedrive" && cfgValues["drive_id"] != "" && cfgValues["root_folder_id"] != "" && !strings.Contains(cfgValues["root_folder_id"], "#") {
+		cfgValues["root_folder_id"] = cfgValues["drive_id"] + "#" + cfgValues["root_folder_id"]
 	}
 
 	credKey := account.CredentialKey

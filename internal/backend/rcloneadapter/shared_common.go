@@ -269,6 +269,13 @@ func listTargetsGeneric(
 		return nil, nil
 	}
 
+	keyFor := func(rel string) string {
+		if caseInsensitive {
+			return pathutil.NormKey(rel)
+		}
+		return rel
+	}
+
 	seen := make(map[string]struct{})
 	seenAncestors := make(map[string]struct{})
 	var out []backend.RemoteEntry
@@ -276,10 +283,11 @@ func listTargetsGeneric(
 		if e.RelPath == "" {
 			return
 		}
-		if _, ok := seen[e.RelPath]; ok {
+		k := keyFor(e.RelPath)
+		if _, ok := seen[k]; ok {
 			return
 		}
-		seen[e.RelPath] = struct{}{}
+		seen[k] = struct{}{}
 		out = append(out, e)
 	}
 
@@ -316,11 +324,12 @@ func listTargetsGeneric(
 		for i := 1; i <= len(parts); i++ {
 			ancRel := strings.Join(parts[:i], "/")
 			fullAnc := joinRemoteRel(root, ancRel)
-			if _, ok := seenAncestors[fullAnc]; ok {
+			ancKey := keyFor(fullAnc)
+			if _, ok := seenAncestors[ancKey]; ok {
 				continue
 			}
-			seenAncestors[fullAnc] = struct{}{}
-			if _, ok := seen[fullAnc]; ok {
+			seenAncestors[ancKey] = struct{}{}
+			if _, ok := seen[ancKey]; ok {
 				continue
 			}
 			ancEntry, ancErr := store.Stat(ctx, fullAnc)
