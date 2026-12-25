@@ -499,7 +499,95 @@ func TestOneDriveSharedStore(t *testing.T) {
 		curArchiveTime    = t1
 		curArchiveData    = archivePayload
 		rangeHeaders      []string
+		cdnDropsRemaining int
+		cdnDropAt         int
+		cdnRangeHeaders   []string
+		cdnAuthHeaders    []string
 	)
+
+	var cdnSrv *httptest.Server
+	cdnSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			mu.Lock()
+			cdnAuthHeaders = append(cdnAuthHeaders, auth)
+			mu.Unlock()
+			http.Error(w, "Authorization header must not be sent to pre-auth CDN", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/hop1":
+			http.Redirect(w, r, cdnSrv.URL+"/blob?tempauth=preauth-tok", http.StatusFound)
+			return
+		case "/blob":
+			if r.URL.Query().Get("tempauth") != "preauth-tok" {
+				http.Error(w, "missing tempauth", http.StatusForbidden)
+				return
+			}
+			mu.Lock()
+			rng := r.Header.Get("Range")
+			if rng != "" {
+				cdnRangeHeaders = append(cdnRangeHeaders, rng)
+			}
+			shouldDrop := cdnDropsRemaining > 0
+			if shouldDrop {
+				cdnDropsRemaining--
+			}
+			dAt := cdnDropAt
+			mu.Unlock()
+
+			start := 0
+			end := len(archivePayload) - 1
+			status := http.StatusOK
+			if rng != "" {
+				if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err != nil {
+					if _, err2 := fmt.Sscanf(rng, "bytes=%d-", &start); err2 != nil {
+						http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
+						return
+					}
+					end = len(archivePayload) - 1
+				}
+				if start < 0 || start >= len(archivePayload) || end >= len(archivePayload) || start > end {
+					http.Error(w, "range out of bounds", http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				status = http.StatusPartialContent
+			}
+			slice := archivePayload[start : end+1]
+			if shouldDrop {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				cut := dAt
+				if cut > len(slice) {
+					cut = len(slice) / 2
+				}
+				if status == http.StatusPartialContent {
+					_, _ = fmt.Fprintf(buf, "HTTP/1.1 206 Partial Content\r\nContent-Length: %d\r\nContent-Range: bytes %d-%d/%d\r\n\r\n", len(slice), start, end, len(archivePayload))
+				} else {
+					_, _ = fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nAccept-Ranges: bytes\r\n\r\n", len(slice))
+				}
+				_, _ = buf.Write(slice[:cut])
+				_ = buf.Flush()
+				return
+			}
+			if status == http.StatusPartialContent {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(archivePayload)))
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+			w.WriteHeader(status)
+			_, _ = w.Write(slice)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdnSrv.Close()
 
 	var apiTLS *httptest.Server
 	apiTLS = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -652,6 +740,23 @@ func TestOneDriveSharedStore(t *testing.T) {
 								"size":                 0,
 								"lastModifiedDateTime": t1.Format(time.RFC3339),
 								"file":                 map[string]any{},
+								"parentReference": map[string]any{
+									"driveId":   "drv-files-1",
+									"driveType": "personal",
+								},
+							},
+						},
+						{
+							"id":   "top-cdn",
+							"name": "cdn-redirect.bin",
+							"remoteItem": map[string]any{
+								"id":                   "cdn-file-1",
+								"name":                 "cdn-redirect.bin",
+								"size":                 len(archivePayload),
+								"lastModifiedDateTime": t1.Format(time.RFC3339),
+								"file": map[string]any{
+									"hashes": map[string]any{"sha256Hash": archiveSHA},
+								},
 								"parentReference": map[string]any{
 									"driveId":   "drv-files-1",
 									"driveType": "personal",
@@ -883,6 +988,24 @@ func TestOneDriveSharedStore(t *testing.T) {
 			w.WriteHeader(status)
 			_, _ = w.Write(slice)
 
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/drives/drv-files-1/items/cdn-file-1":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                   "cdn-file-1",
+				"name":                 "cdn-redirect.bin",
+				"size":                 len(archivePayload),
+				"lastModifiedDateTime": t1.Format(time.RFC3339),
+				"file": map[string]any{
+					"hashes": map[string]any{"sha256Hash": archiveSHA},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1.0/drives/drv-files-1/items/cdn-file-1/content":
+			if r.Header.Get("Authorization") != "Bearer od-swm-tok" {
+				http.Error(w, "unauthorized graph content request", http.StatusUnauthorized)
+				return
+			}
+			http.Redirect(w, r, cdnSrv.URL+"/hop1", http.StatusFound)
+
 		default:
 			http.NotFound(w, r)
 		}
@@ -944,6 +1067,7 @@ func TestOneDriveSharedStore(t *testing.T) {
 		"ReadOnlyTeam",
 		"UntouchedDir",
 		"archive.bin",
+		"cdn-redirect.bin",
 		"docs [b9998887]",
 		"empty.txt",
 		"readme [9f8e7d6c].md",
@@ -1058,6 +1182,35 @@ func TestOneDriveSharedStore(t *testing.T) {
 		}
 		if !slices.Equal(ranges, wantRanges) {
 			t.Fatalf("Range headers = %v, want %v", ranges, wantRanges)
+		}
+	})
+
+	t.Run("302 redirect strips Authorization and preserves Range across pre-auth CDN hops", func(t *testing.T) {
+		mu.Lock()
+		cdnDropsRemaining = 1
+		cdnDropAt = 48 * 1024
+		cdnRangeHeaders = nil
+		cdnAuthHeaders = nil
+		mu.Unlock()
+
+		var buf bytes.Buffer
+		got, err := st.Download(baseCtx, "cdn-redirect.bin", &buf, nil)
+		if err != nil {
+			t.Fatalf("Download(cdn-redirect.bin): %v", err)
+		}
+		if !bytes.Equal(buf.Bytes(), archivePayload) || got.ContentHash != archiveSHA {
+			t.Fatalf("redirected download mismatch: len=%d entry=%+v", buf.Len(), got)
+		}
+		mu.Lock()
+		authSeen := slices.Clone(cdnAuthHeaders)
+		ranges := slices.Clone(cdnRangeHeaders)
+		mu.Unlock()
+		if len(authSeen) != 0 {
+			t.Fatalf("CDN must never receive Authorization header, got %v", authSeen)
+		}
+		wantRanges := []string{fmt.Sprintf("bytes=%d-%d", 48*1024, archiveSize-1)}
+		if !slices.Equal(ranges, wantRanges) {
+			t.Fatalf("CDN Range headers = %v, want %v", ranges, wantRanges)
 		}
 	})
 
@@ -1213,6 +1366,17 @@ func TestOneDriveSharedStore(t *testing.T) {
 		}))
 		defer tokenSrv.Close()
 
+		directCDNSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if auth := r.Header.Get("Authorization"); auth != "" {
+				http.Error(w, "Authorization header leaked to direct CDN", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Length", "2")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer directCDNSrv.Close()
+
 		directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
@@ -1247,6 +1411,23 @@ func TestOneDriveSharedStore(t *testing.T) {
 						},
 					}},
 				})
+			case "/v1.0/drives/drv-other/items/rem-direct-1":
+				if r.Header.Get("Authorization") != "Bearer "+tok2 {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":   "rem-direct-1",
+					"name": "ok.txt",
+					"size": 2,
+					"file": map[string]any{},
+				})
+			case "/v1.0/drives/drv-other/items/rem-direct-1/content":
+				if r.Header.Get("Authorization") != "Bearer "+tok2 {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				http.Redirect(w, r, directCDNSrv.URL+"/ok?tempauth=direct", http.StatusFound)
 			default:
 				http.NotFound(w, r)
 			}
@@ -1306,6 +1487,13 @@ func TestOneDriveSharedStore(t *testing.T) {
 		}
 		if len(gotDirEntries) != 1 || gotDirEntries[0].RelPath != "ok.txt" {
 			t.Fatalf("unexpected direct sharedWithMe entries: %+v", gotDirEntries)
+		}
+		var directDL bytes.Buffer
+		if _, err := dirStore.Download(context.Background(), "ok.txt", &directDL, nil); err != nil {
+			t.Fatalf("Download(ok.txt under ProxyModeDirect with 302 redirect): %v", err)
+		}
+		if directDL.String() != "ok" {
+			t.Fatalf("direct redirected download = %q, want %q", directDL.String(), "ok")
 		}
 
 		reopened2, err := credentials.OpenVault(vaultPath, credentials.NewEnvKeyProvider("INSYNC_ALT_MASTER_KEY", nil))

@@ -21,9 +21,14 @@ import (
 	"insync-alt/internal/state"
 
 	onedriveapi "github.com/rclone/rclone/backend/onedrive/api"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fshttp"
 )
 
-const maxFollowedSharePointSites = 20
+const (
+	maxFollowedSharePointSites   = 20
+	maxOneDriveContentRedirects  = 10
+)
 
 func (m *Manager) oneDriveBaseURL(creds credentials.Credentials) string {
 	graphBase := oneDriveGraphEndpoint(creds.Region)
@@ -415,6 +420,7 @@ type oneDriveSharedStore struct {
 	account          state.Account
 	mapping          state.Mapping
 	httpClient       *http.Client
+	unauthClient     *http.Client
 	baseURL          string
 	defaultDriveType string
 
@@ -431,6 +437,38 @@ var (
 	_ backend.TargetedLister = (*oneDriveSharedStore)(nil)
 )
 
+func stopHTTPRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func newOneDriveUnauthHTTPClient(ctx context.Context, mgr *Manager, proxyCfg ProxyConfig) (*http.Client, error) {
+	if mgr.oneDriveHTTPClient != nil {
+		cp := *mgr.oneDriveHTTPClient
+		cp.CheckRedirect = stopHTTPRedirects
+		return &cp, nil
+	}
+	var base *http.Client
+	if proxyCfg.Mode == ProxyModeDirect {
+		var err error
+		base, err = NewProxyHTTPClient(proxyCfg)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		proxyURL, err := BuildProxyURL(proxyCfg)
+		if err != nil {
+			return nil, err
+		}
+		fsCtx, ci := fs.AddConfig(ctx)
+		ci.LowLevelRetries = mgr.lowLevelRetries
+		ci.HTTPProxy = proxyURL
+		base = fshttp.NewClient(fsCtx)
+	}
+	cp := *base
+	cp.CheckRedirect = stopHTTPRedirects
+	return &cp, nil
+}
+
 func newOneDriveSharedStore(
 	ctx context.Context,
 	mgr *Manager,
@@ -441,6 +479,10 @@ func newOneDriveSharedStore(
 ) (*oneDriveSharedStore, error) {
 	fsName := sanitizeFsName(account.ID, mapping.RemoteDriveID, mapping.RemoteDriveType, mapping.RemoteRootID)
 	httpClient, err := mgr.oauthHTTPClient(ctx, fsName, account.CredentialKey, "onedrive", creds, proxyCfg, nil, mgr.oneDriveHTTPClient)
+	if err != nil {
+		return nil, err
+	}
+	unauthClient, err := newOneDriveUnauthHTTPClient(ctx, mgr, proxyCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -460,6 +502,7 @@ func newOneDriveSharedStore(
 		account:          account,
 		mapping:          mapping,
 		httpClient:       httpClient,
+		unauthClient:     unauthClient,
 		baseURL:          mgr.oneDriveBaseURL(creds),
 		defaultDriveType: defaultDT,
 		topItems:         make(map[string]sharedTopItem),
@@ -1310,23 +1353,80 @@ func (o *oneDriveSharedStore) getDriveItemByID(ctx context.Context, driveID, ite
 	return raw, nil
 }
 
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
 func (o *oneDriveSharedStore) openContentStream(ctx context.Context, driveID, itemID string, startOffset, totalSize int64) (io.ReadCloser, error) {
 	endpoint := o.itemEndpoint(driveID, itemID) + "/content"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("rcloneadapter: build onedrive download request: %w", err)
 	}
+	var rangeHeader string
 	if startOffset > 0 {
 		if totalSize > startOffset {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, totalSize-1))
+			rangeHeader = fmt.Sprintf("bytes=%d-%d", startOffset, totalSize-1)
 		} else {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", startOffset))
+			rangeHeader = fmt.Sprintf("bytes=%d-", startOffset)
 		}
+		req.Header.Set("Range", rangeHeader)
 	}
 
-	resp, err := o.httpClient.Do(req)
+	authClient := *o.httpClient
+	authClient.CheckRedirect = stopHTTPRedirects
+
+	graphURL := req.URL
+	client := &authClient
+	usedUnauth := false
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, mapError(err)
+	}
+
+	for redirects := 0; isRedirectStatus(resp.StatusCode); redirects++ {
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		_ = resp.Body.Close()
+
+		if redirects >= maxOneDriveContentRedirects {
+			return nil, fmt.Errorf("%w: too many redirects downloading onedrive content", backend.ErrTransient)
+		}
+		if loc == "" {
+			return nil, errors.New("rcloneadapter: onedrive download redirect missing Location header")
+		}
+		nextURL, parseErr := req.URL.Parse(loc)
+		if parseErr != nil {
+			return nil, fmt.Errorf("rcloneadapter: invalid redirect URL from onedrive download: %w", parseErr)
+		}
+		if !usedUnauth && (!strings.EqualFold(nextURL.Host, graphURL.Host) ||
+			!strings.EqualFold(nextURL.Scheme, graphURL.Scheme) ||
+			nextURL.Query().Has("tempauth")) {
+			usedUnauth = true
+			client = o.unauthClient
+		}
+
+		nextReq, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, nextURL.String(), nil)
+		if reqErr != nil {
+			return nil, fmt.Errorf("rcloneadapter: build onedrive redirected download request: %w", reqErr)
+		}
+		if rangeHeader != "" {
+			nextReq.Header.Set("Range", rangeHeader)
+		}
+		resp, err = client.Do(nextReq)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		req = nextReq
 	}
 
 	if startOffset > 0 && resp.StatusCode == http.StatusOK {
