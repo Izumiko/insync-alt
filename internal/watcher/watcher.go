@@ -675,6 +675,9 @@ func (w *Watcher) walkAndWatch(ctx context.Context, startAbs, startRel string, e
 			}
 			if relPath != "" {
 				w.watchedDirs[relPath] = struct{}{}
+				if fid, err := FileID(curAbs); err == nil && fid != "" {
+					w.knownFileID[relPath] = fid
+				}
 				if emitCreate {
 					w.recordCreate(relPath, true, now)
 				}
@@ -682,8 +685,13 @@ func (w *Watcher) walkAndWatch(ctx context.Context, startAbs, startRel string, e
 			return nil
 		}
 
-		if emitCreate && relPath != "" {
-			w.recordCreate(relPath, false, now)
+		if relPath != "" {
+			if fid, err := FileID(curAbs); err == nil && fid != "" {
+				w.knownFileID[relPath] = fid
+			}
+			if emitCreate {
+				w.recordCreate(relPath, false, now)
+			}
 		}
 		return nil
 	})

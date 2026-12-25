@@ -316,6 +316,11 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 		cancelCall()
 	}()
 
+	const maxConcurrentConnCalls = 32
+	sem := make(chan struct{}, maxConcurrentConnCalls)
+	var connWg sync.WaitGroup
+	defer connWg.Wait()
+
 	handledAny := false
 	for {
 		raw, err := cc.codec.ReadRawFrame()
@@ -323,6 +328,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 			if errors.Is(err, io.EOF) {
 				return
 			}
+			cancelCall()
 			if errors.Is(err, net.ErrClosed) || callCtx.Err() != nil || s.ctx.Err() != nil {
 				return
 			}
@@ -383,40 +389,74 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) {
 			continue
 		}
 
-		start := time.Now()
-		res, postWrite, rpcErr := handler(callCtx, cc, req.Params)
-		latencyMS := time.Since(start).Milliseconds()
-
-		code := 0
-		if rpcErr != nil {
-			code = rpcErr.Code
-			if code == ipc.CodeInternalError {
-				s.logger.Error("ipc rpc", "method", req.Method, "code", code, "latency_ms", latencyMS, "error", redactMessage(rpcErr.Message))
-			} else {
-				s.logger.Info("ipc rpc", "method", req.Method, "code", code, "latency_ms", latencyMS)
-			}
-		} else {
-			s.logger.Info("ipc rpc", "method", req.Method, "code", code, "latency_ms", latencyMS)
-		}
-
-		writeOK := true
-		if hasIDField {
-			var writeErr error
-			if rpcErr != nil {
-				writeErr = writeError(cc.codec, respID, rpcErr)
-			} else {
-				writeErr = writeResult(cc.codec, respID, res)
-			}
-			if writeErr != nil {
-				writeOK = false
-			}
-		}
-		if postWrite != nil {
-			postWrite(writeOK)
-		}
-		if !writeOK {
+		select {
+		case sem <- struct{}{}:
+		case <-callCtx.Done():
+			return
+		case <-s.ctx.Done():
+			cancelCall()
 			return
 		}
+
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			<-sem
+			cancelCall()
+			return
+		}
+		connWg.Add(1)
+		s.wg.Add(1)
+		s.mu.Unlock()
+
+		callMethod := req.Method
+		callParams := append(json.RawMessage(nil), req.Params...)
+		callID := respID
+		wantResp := hasIDField
+
+		go func() {
+			defer func() {
+				<-sem
+				connWg.Done()
+				s.wg.Done()
+			}()
+
+			start := time.Now()
+			res, postWrite, rpcErr := handler(callCtx, cc, callParams)
+			latencyMS := time.Since(start).Milliseconds()
+
+			code := 0
+			if rpcErr != nil {
+				code = rpcErr.Code
+				if code == ipc.CodeInternalError {
+					s.logger.Error("ipc rpc", "method", callMethod, "code", code, "latency_ms", latencyMS, "error", redactMessage(rpcErr.Message))
+				} else {
+					s.logger.Info("ipc rpc", "method", callMethod, "code", code, "latency_ms", latencyMS)
+				}
+			} else {
+				s.logger.Info("ipc rpc", "method", callMethod, "code", code, "latency_ms", latencyMS)
+			}
+
+			writeOK := true
+			if wantResp {
+				var writeErr error
+				if rpcErr != nil {
+					writeErr = writeError(cc.codec, callID, rpcErr)
+				} else {
+					writeErr = writeResult(cc.codec, callID, res)
+				}
+				if writeErr != nil {
+					writeOK = false
+				}
+			}
+			if postWrite != nil {
+				postWrite(writeOK)
+			}
+			if !writeOK {
+				cancelCall()
+				_ = conn.Close()
+			}
+		}()
 	}
 }
 

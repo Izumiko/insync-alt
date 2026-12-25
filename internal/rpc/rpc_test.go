@@ -1064,7 +1064,7 @@ func TestRPC_ConflictsActivityAndSyncControls(t *testing.T) {
 	// activity.list with limit & offset pagination.
 	baseTime := time.Now().UTC().Add(-10 * time.Minute)
 	for i := 0; i < 5; i++ {
-		if err := h.store.AppendActivity(context.Background(), state.ActivityEvent{
+		if _, err := h.store.AppendActivity(context.Background(), state.ActivityEvent{
 			MappingID: mp.ID,
 			RelPath:   fmt.Sprintf("f%d.txt", i),
 			Kind:      "upload",
@@ -2016,5 +2016,603 @@ func TestRPC_MappingUpdateRollbackOnReloadFailure(t *testing.T) {
 	}
 	if data, ok := dav.readFile("good-remote/still-active.txt"); !ok || string(data) != "rolled-back-ok" {
 		t.Fatalf("expected file uploaded via restored actor, got (%q, %v)", string(data), ok)
+	}
+}
+
+type gatingRemoteStore struct {
+	backend.RemoteStore
+	gate        *atomic.Bool
+	enteredOnce *atomic.Bool
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (g *gatingRemoteStore) List(ctx context.Context, remoteRelRoot string) ([]backend.RemoteEntry, error) {
+	if g.gate.Load() && g.enteredOnce.CompareAndSwap(false, true) {
+		close(g.entered)
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return g.RemoteStore.List(ctx, remoteRelRoot)
+}
+
+func TestRPC_ConcurrentRequestsOnSingleConnection(t *testing.T) {
+	dataDir := t.TempDir()
+	openRes, err := state.Open(context.Background(), filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	store := openRes.Store
+	t.Cleanup(func() { _ = store.Close() })
+
+	rawKey := bytes.Repeat([]byte{0x61}, 32)
+	keyEnv := "INSYNC_ALT_RPC_CONC_KEY_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	t.Setenv(keyEnv, base64.StdEncoding.EncodeToString(rawKey))
+	vault, err := credentials.OpenVault(filepath.Join(dataDir, "credentials.enc"), credentials.NewEnvKeyProvider(keyEnv, nil))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	mgr, err := rcloneadapter.NewManager(rcloneadapter.ManagerOptions{Credentials: vault, LowLevelRetries: 1})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	var gate, enteredOnce atomic.Bool
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	baseFactory := mgr.StoreFactory()
+	factory := func(ctx context.Context, acct state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
+		inner, err := baseFactory(ctx, acct, mapping)
+		if err != nil {
+			return nil, err
+		}
+		return &gatingRemoteStore{
+			RemoteStore: inner,
+			gate:        &gate,
+			enteredOnce: &enteredOnce,
+			entered:     entered,
+			release:     release,
+		}, nil
+	}
+
+	coord, err := engine.NewCoordinator(engine.Options{
+		Store:                 store,
+		StoreFactory:          factory,
+		ProgressBus:           engine.NewProgressBus(),
+		WorkerCount:           2,
+		DebounceWindow:        100 * time.Millisecond,
+		ReconcileInterval:     10 * time.Minute,
+		TolerateStartupErrors: true,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(context.Background()); err != nil {
+		t.Fatalf("coord.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = coord.Stop(context.Background()) })
+
+	endpoint := filepath.Join(dataDir, "conc.sock")
+	if os.PathSeparator == '\\' {
+		endpoint = `\\.\pipe\insync-alt-rpc-conc-` + uuid.NewString()
+	}
+	srv, err := rpc.NewServer(rpc.Options{
+		Store:        store,
+		Vault:        vault,
+		StoreFactory: factory,
+		Coordinator:  coord,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := ipc.Listen(endpoint)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(serveCtx, ln) }()
+	client, err := ipc.DialClient(context.Background(), endpoint)
+	if err != nil {
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+		t.Fatalf("DialClient: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+	})
+
+	dav := newTestDAVServer(t, "alice", "conc-pass")
+	var acctRes ipc.AddWebDAVResult
+	if err := client.Call(context.Background(), ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+		URL:      dav.server.URL,
+		User:     "alice",
+		Password: "conc-pass",
+	}, &acctRes); err != nil {
+		t.Fatalf("add webdav: %v", err)
+	}
+
+	localDir := filepath.Join(t.TempDir(), "local")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	var mp ipc.MappingInfo
+	if err := client.Call(context.Background(), ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:  acctRes.Account.ID,
+		LocalRoot:  localDir,
+		RemoteRoot: "conc-remote",
+		Mode:       state.ModeTwoWay,
+	}, &mp); err != nil {
+		t.Fatalf("mapping.create: %v", err)
+	}
+	if err := client.Call(context.Background(), ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil); err != nil {
+		t.Fatalf("warm sync.trigger_scan: %v", err)
+	}
+
+	gate.Store(true)
+	scanDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		scanDone <- client.Call(ctx, ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for sync.trigger_scan to block in List")
+	}
+
+	// While sync.trigger_scan is blocked on this same IPC connection, daemon.ping must complete immediately.
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer pingCancel()
+	var pingRes ipc.PingResult
+	if err := client.Call(pingCtx, ipc.MethodDaemonPing, nil, &pingRes); err != nil {
+		close(release)
+		t.Fatalf("concurrent daemon.ping blocked/failed while trigger_scan active: %v", err)
+	}
+	if !pingRes.OK {
+		close(release)
+		t.Fatalf("ping OK = false")
+	}
+
+	// mapping.pause on the same connection must also complete promptly without head-of-line blocking.
+	pauseCtx, pauseCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer pauseCancel()
+	var pausedInfo ipc.MappingInfo
+	if err := client.Call(pauseCtx, ipc.MethodMappingPause, ipc.MappingIDParams{MappingID: mp.ID}, &pausedInfo); err != nil {
+		close(release)
+		t.Fatalf("concurrent mapping.pause failed while trigger_scan active: %v", err)
+	}
+	if !pausedInfo.Paused {
+		close(release)
+		t.Fatalf("expected Paused=true, got %+v", pausedInfo)
+	}
+
+	close(release)
+	select {
+	case <-scanDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for blocked sync.trigger_scan to unwind")
+	}
+}
+
+func TestRPC_MappingUpdateRootChangeResetsStateWithoutDeletingFiles(t *testing.T) {
+	h := newRPCHarness(t)
+	dav := newTestDAVServer(t, "alice", "root-pass")
+	acct := h.addWebDAVAccount("Root Reset", dav.server.URL, "alice", "root-pass")
+
+	localA := filepath.Join(t.TempDir(), "localA")
+	localB := filepath.Join(t.TempDir(), "localB")
+	for _, d := range []string{localA, localB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(localA, "a.txt"), []byte("from-localA"), 0o644); err != nil {
+		t.Fatalf("WriteFile a.txt: %v", err)
+	}
+	dav.writeFile(t, "rem/r.txt", []byte("from-remote"))
+
+	var mp ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:  acct.ID,
+		LocalRoot:  localA,
+		RemoteRoot: "rem",
+		Mode:       state.ModeTwoWay,
+	}, &mp)
+	h.mustCall(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil)
+
+	if _, ok := dav.readFile("rem/a.txt"); !ok {
+		t.Fatal("expected rem/a.txt uploaded before root update")
+	}
+	if _, err := h.store.CreateConflict(context.Background(), state.Conflict{
+		ID:        uuid.NewString(),
+		MappingID: mp.ID,
+		RelPath:   "stale.txt",
+		NormKey:   "stale.txt",
+		Kind:      "both_modified",
+		Status:    state.ConflictPending,
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("CreateConflict: %v", err)
+	}
+
+	// Switch LocalRoot from localA to empty localB while keeping RemoteRoot unchanged.
+	h.mustCall(ipc.MethodMappingUpdate, ipc.MappingUpdateParams{
+		MappingID: mp.ID,
+		LocalRoot: &localB,
+	}, &mp)
+
+	conflicts, err := h.store.ListConflicts(context.Background(), mp.ID, "")
+	if err != nil {
+		t.Fatalf("ListConflicts: %v", err)
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("expected stale conflicts cleared on root change, got %+v", conflicts)
+	}
+
+	h.mustCall(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil)
+
+	for _, rel := range []string{"a.txt", "r.txt"} {
+		if _, ok := dav.readFile("rem/" + rel); !ok {
+			t.Fatalf("unchanged remote file rem/%s was deleted during root change", rel)
+		}
+		if _, err := os.Stat(filepath.Join(localB, rel)); err != nil {
+			t.Fatalf("expected rem/%s downloaded into new local root %s: %v", rel, localB, err)
+		}
+	}
+}
+
+func TestRPC_MappingResumeAndEmptyGlobalPauseEvents(t *testing.T) {
+	h := newRPCHarness(t)
+	sub, err := ipc.DialClient(context.Background(), h.endpoint)
+	if err != nil {
+		t.Fatalf("DialClient sub: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Close() })
+
+	var subRes ipc.SubscribeResult
+	if err := sub.Call(context.Background(), ipc.MethodDaemonSubscribe, ipc.SubscribeParams{
+		Events: []string{ipc.EventStateChanged},
+	}, &subRes); err != nil {
+		t.Fatalf("daemon.subscribe: %v", err)
+	}
+
+	waitGlobalState := func(want string) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev, ok := <-sub.Events():
+				if !ok {
+					t.Fatalf("subscription closed waiting for global state %q", want)
+				}
+				if ev.Method != ipc.EventStateChanged {
+					continue
+				}
+				var sc ipc.StateChangedEvent
+				if err := json.Unmarshal(ev.Params, &sc); err != nil {
+					t.Fatalf("unmarshal StateChangedEvent: %v", err)
+				}
+				if sc.MappingID == "" && sc.State == want {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for global event.state_changed %q", want)
+			}
+		}
+	}
+
+	// Zero-mapping sync.pause_all / sync.resume_all still emits global state events.
+	h.mustCall(ipc.MethodSyncPauseAll, nil, nil)
+	waitGlobalState("paused")
+
+	var st ipc.DaemonStatusResult
+	h.mustCall(ipc.MethodDaemonStatus, nil, &st)
+	if !st.GlobalPaused || st.State != "paused" {
+		t.Fatalf("after pause_all got GlobalPaused=%v State=%q", st.GlobalPaused, st.State)
+	}
+
+	h.mustCall(ipc.MethodSyncResumeAll, nil, nil)
+	waitGlobalState("idle")
+
+	h.mustCall(ipc.MethodDaemonStatus, nil, &st)
+	if st.GlobalPaused || st.State != "idle" {
+		t.Fatalf("after resume_all got GlobalPaused=%v State=%q", st.GlobalPaused, st.State)
+	}
+
+	// Per-mapping resume after pause_all must clear GlobalPaused.
+	dav := newTestDAVServer(t, "alice", "gp-pass")
+	acct := h.addWebDAVAccount("GP", dav.server.URL, "alice", "gp-pass")
+	localDir := filepath.Join(t.TempDir(), "local")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	var mp ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:  acct.ID,
+		LocalRoot:  localDir,
+		RemoteRoot: "gp-rem",
+		Mode:       state.ModeTwoWay,
+	}, &mp)
+
+	h.mustCall(ipc.MethodSyncPauseAll, nil, nil)
+	h.mustCall(ipc.MethodMappingResume, ipc.MappingIDParams{MappingID: mp.ID}, &mp)
+	if mp.Paused {
+		t.Fatalf("expected resumed mapping Paused=false, got %+v", mp)
+	}
+
+	h.mustCall(ipc.MethodDaemonStatus, nil, &st)
+	if st.GlobalPaused || st.State == "paused" {
+		t.Fatalf("expected GlobalPaused cleared after mapping.resume, got GlobalPaused=%v State=%q", st.GlobalPaused, st.State)
+	}
+}
+
+type dirListerMockRemote struct {
+	listCalls    atomic.Int32
+	listDirCalls atomic.Int32
+}
+
+func (m *dirListerMockRemote) Capabilities() backend.Capabilities {
+	return backend.Capabilities{}
+}
+
+func (m *dirListerMockRemote) List(_ context.Context, _ string) ([]backend.RemoteEntry, error) {
+	m.listCalls.Add(1)
+	return []backend.RemoteEntry{
+		{RelPath: "docs/sub", NormKey: "docs/sub", IsDir: true},
+		{RelPath: "docs/sub/deep.txt", NormKey: "docs/sub/deep.txt", Size: 4},
+		{RelPath: "docs/top.txt", NormKey: "docs/top.txt", Size: 3},
+	}, nil
+}
+
+func (m *dirListerMockRemote) ListDir(_ context.Context, _ string) ([]backend.RemoteEntry, error) {
+	m.listDirCalls.Add(1)
+	return []backend.RemoteEntry{
+		{RelPath: "docs/sub", NormKey: "docs/sub", IsDir: true},
+		{RelPath: "docs/top.txt", NormKey: "docs/top.txt", Size: 3},
+	}, nil
+}
+
+func (m *dirListerMockRemote) Stat(_ context.Context, _ string) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, backend.ErrNotFound
+}
+
+func (m *dirListerMockRemote) Upload(_ context.Context, _ string, _ io.Reader, _ int64, _ time.Time, _ backend.ProgressFunc) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, errors.New("unused")
+}
+
+func (m *dirListerMockRemote) Download(_ context.Context, _ string, _ io.Writer, _ backend.ProgressFunc) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, errors.New("unused")
+}
+
+func (m *dirListerMockRemote) Move(_ context.Context, _, _ string) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, errors.New("unused")
+}
+
+func (m *dirListerMockRemote) Mkdir(_ context.Context, _ string) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, errors.New("unused")
+}
+
+func (m *dirListerMockRemote) Delete(_ context.Context, _ string) error {
+	return errors.New("unused")
+}
+
+func (m *dirListerMockRemote) WatchChanges(_ context.Context) (<-chan backend.ChangeEvent, error) {
+	return nil, errors.New("unsupported")
+}
+
+func TestRPC_RemoteListTreeUsesDirListerWhenNonRecursive(t *testing.T) {
+	dataDir := t.TempDir()
+	openRes, err := state.Open(context.Background(), filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	store := openRes.Store
+	t.Cleanup(func() { _ = store.Close() })
+
+	rawKey := bytes.Repeat([]byte{0x65}, 32)
+	keyEnv := "INSYNC_ALT_DL_KEY_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	t.Setenv(keyEnv, base64.StdEncoding.EncodeToString(rawKey))
+	vault, err := credentials.OpenVault(filepath.Join(dataDir, "credentials.enc"), credentials.NewEnvKeyProvider(keyEnv, nil))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+
+	mockRemote := &dirListerMockRemote{}
+	factory := func(_ context.Context, _ state.Account, _ state.Mapping) (backend.RemoteStore, error) {
+		return mockRemote, nil
+	}
+	coord, err := engine.NewCoordinator(engine.Options{
+		Store:        store,
+		StoreFactory: factory,
+		ProgressBus:  engine.NewProgressBus(),
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(context.Background()); err != nil {
+		t.Fatalf("coord.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = coord.Stop(context.Background()) })
+
+	endpoint := filepath.Join(dataDir, "dl.sock")
+	if os.PathSeparator == '\\' {
+		endpoint = `\\.\pipe\insync-alt-rpc-dl-` + uuid.NewString()
+	}
+	srv, err := rpc.NewServer(rpc.Options{
+		Store:        store,
+		Vault:        vault,
+		StoreFactory: factory,
+		Coordinator:  coord,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := ipc.Listen(endpoint)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(serveCtx, ln) }()
+	client, err := ipc.DialClient(context.Background(), endpoint)
+	if err != nil {
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+		t.Fatalf("DialClient: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+	})
+
+	acctID := uuid.NewString()
+	if err := vault.Set("acct-"+acctID, credentials.Credentials{TokenJSON: `{}`}); err != nil {
+		t.Fatalf("vault.Set: %v", err)
+	}
+	if _, err := store.CreateAccount(context.Background(), state.Account{
+		ID:            acctID,
+		Provider:      "onedrive",
+		DisplayName:   "Mock DirLister",
+		CredentialKey: "acct-" + acctID,
+		Status:        "active",
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	var nonRec ipc.RemoteListTreeResult
+	if err := client.Call(context.Background(), ipc.MethodRemoteListTree, ipc.RemoteListTreeParams{
+		AccountID: acctID,
+		Path:      "docs",
+		Recursive: false,
+	}, &nonRec); err != nil {
+		t.Fatalf("remote.list_tree non-recursive: %v", err)
+	}
+	if mockRemote.listDirCalls.Load() != 1 || mockRemote.listCalls.Load() != 0 {
+		t.Fatalf("expected ListDir=1 List=0, got ListDir=%d List=%d", mockRemote.listDirCalls.Load(), mockRemote.listCalls.Load())
+	}
+	if len(nonRec.Entries) != 2 {
+		t.Fatalf("non-recursive entries len = %d, want 2: %+v", len(nonRec.Entries), nonRec.Entries)
+	}
+
+	var rec ipc.RemoteListTreeResult
+	if err := client.Call(context.Background(), ipc.MethodRemoteListTree, ipc.RemoteListTreeParams{
+		AccountID: acctID,
+		Path:      "docs",
+		Recursive: true,
+	}, &rec); err != nil {
+		t.Fatalf("remote.list_tree recursive: %v", err)
+	}
+	if mockRemote.listCalls.Load() != 1 {
+		t.Fatalf("expected List=1 on recursive call, got %d", mockRemote.listCalls.Load())
+	}
+	if len(rec.Entries) != 3 {
+		t.Fatalf("recursive entries len = %d, want 3: %+v", len(rec.Entries), rec.Entries)
+	}
+}
+
+func TestRPC_ActivityAddedEventsCarryPositiveID(t *testing.T) {
+	h := newRPCHarness(t)
+	sub, err := ipc.DialClient(context.Background(), h.endpoint)
+	if err != nil {
+		t.Fatalf("DialClient sub: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Close() })
+
+	var subRes ipc.SubscribeResult
+	if err := sub.Call(context.Background(), ipc.MethodDaemonSubscribe, ipc.SubscribeParams{
+		Events: []string{ipc.EventActivityAdded},
+	}, &subRes); err != nil {
+		t.Fatalf("daemon.subscribe: %v", err)
+	}
+
+	tokSrv := newOAuthTokenServer(t, "act-tok-1", "act-ref-1")
+	var startRes ipc.StartOAuthResult
+	h.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
+		Provider:    "dropbox",
+		DisplayName: "Activity Test",
+		AuthURL:     tokSrv.URL + "/auth",
+		TokenURL:    tokSrv.URL + "/token",
+		Headless:    true,
+	}, &startRes)
+
+	var doneRes ipc.CompleteOAuthResult
+	h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         startRes.SessionID,
+		CodeOrCallbackURL: "auth-code-1",
+	}, &doneRes)
+
+	waitActivity := func(wantKind string) ipc.ActivityAddedEvent {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev, ok := <-sub.Events():
+				if !ok {
+					t.Fatalf("subscription closed waiting for %q", wantKind)
+				}
+				if ev.Method != ipc.EventActivityAdded {
+					continue
+				}
+				var actEv ipc.ActivityAddedEvent
+				if err := json.Unmarshal(ev.Params, &actEv); err != nil {
+					t.Fatalf("unmarshal ActivityAddedEvent: %v", err)
+				}
+				if actEv.Activity.Kind == wantKind {
+					return actEv
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for activity %q", wantKind)
+			}
+		}
+	}
+
+	connEv := waitActivity("account_connected")
+	if connEv.Activity.ID <= 0 {
+		t.Fatalf("expected connected Activity.ID > 0, got %+v", connEv.Activity)
+	}
+
+	reauthSrv := newOAuthTokenServer(t, "act-tok-2", "act-ref-2")
+	var reauthRes ipc.AccountReauthResult
+	h.mustCall(ipc.MethodAccountReauth, ipc.AccountReauthParams{
+		AccountID: doneRes.Account.ID,
+		AuthURL:   reauthSrv.URL + "/auth",
+		TokenURL:  reauthSrv.URL + "/token",
+		Headless:  true,
+	}, &reauthRes)
+
+	var reauthDone ipc.CompleteOAuthResult
+	h.mustCall(ipc.MethodAccountCompleteOAuth, ipc.CompleteOAuthParams{
+		SessionID:         reauthRes.OAuth.SessionID,
+		CodeOrCallbackURL: "auth-code-2",
+	}, &reauthDone)
+
+	reauthEv := waitActivity("account_reauthed")
+	if reauthEv.Activity.ID <= connEv.Activity.ID {
+		t.Fatalf("expected reauth Activity.ID (%d) > connected ID (%d)", reauthEv.Activity.ID, connEv.Activity.ID)
+	}
+
+	var listRes ipc.ActivityListResult
+	h.mustCall(ipc.MethodActivityList, ipc.ActivityListParams{Limit: 10}, &listRes)
+	found := map[int64]bool{}
+	for _, it := range listRes.Activities {
+		found[it.ID] = true
+	}
+	if !found[connEv.Activity.ID] || !found[reauthEv.Activity.ID] {
+		t.Fatalf("activity.list missing event IDs %d / %d: %+v", connEv.Activity.ID, reauthEv.Activity.ID, listRes.Activities)
 	}
 }

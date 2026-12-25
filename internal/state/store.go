@@ -589,6 +589,81 @@ func (s *Store) UpdateMapping(ctx context.Context, m Mapping) (Mapping, error) {
 	return m, nil
 }
 
+// UpdateMappingStatus updates only the runtime status column for mappingID without clobbering
+// other configuration columns such as conflict_policy or paused.
+func (s *Store) UpdateMappingStatus(ctx context.Context, mappingID, status string) error {
+	if strings.TrimSpace(mappingID) == "" {
+		return fmt.Errorf("%w: mapping_id cannot be empty", ErrInvalidArgument)
+	}
+	if strings.TrimSpace(status) == "" {
+		return fmt.Errorf("%w: mapping status cannot be empty", ErrInvalidArgument)
+	}
+	res, err := s.writer.ExecContext(ctx, `
+		UPDATE mappings SET status = ?, updated_at_ns = ? WHERE id = ?;`,
+		status, toUnixNano(time.Now().UTC()), mappingID,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetMappingPaused updates only the paused and status columns for mappingID.
+func (s *Store) SetMappingPaused(ctx context.Context, mappingID string, paused bool, status string) error {
+	if strings.TrimSpace(mappingID) == "" {
+		return fmt.Errorf("%w: mapping_id cannot be empty", ErrInvalidArgument)
+	}
+	if strings.TrimSpace(status) == "" {
+		return fmt.Errorf("%w: mapping status cannot be empty", ErrInvalidArgument)
+	}
+	res, err := s.writer.ExecContext(ctx, `
+		UPDATE mappings SET paused = ?, status = ?, updated_at_ns = ? WHERE id = ?;`,
+		boolToInt(paused), status, toUnixNano(time.Now().UTC()), mappingID,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ResetMappingState removes persisted 3-way snapshot entries, conflicts, and sync metadata
+// for mappingID in a single transaction while preserving the mapping configuration and rules.
+func (s *Store) ResetMappingState(ctx context.Context, mappingID string) error {
+	if strings.TrimSpace(mappingID) == "" {
+		return fmt.Errorf("%w: mapping_id cannot be empty", ErrInvalidArgument)
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM entries WHERE mapping_id = ?;`, mappingID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM conflicts WHERE mapping_id = ?;`, mappingID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mapping_sync_state WHERE mapping_id = ?;`, mappingID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func scanMapping(sc rowScanner) (Mapping, error) {
 	var m Mapping
 	var backupDel, paused int
@@ -1095,27 +1170,35 @@ func (s *Store) GetMappingSyncState(ctx context.Context, mappingID string) (Mapp
 	return st, nil
 }
 
-// AppendActivity appends an activity event to activity_events.
-func (s *Store) AppendActivity(ctx context.Context, ev ActivityEvent) error {
+// AppendActivity appends an activity event to activity_events and returns it with its assigned ID.
+func (s *Store) AppendActivity(ctx context.Context, ev ActivityEvent) (ActivityEvent, error) {
 	if strings.TrimSpace(ev.Kind) == "" {
-		return fmt.Errorf("%w: activity kind cannot be empty", ErrInvalidArgument)
+		return ActivityEvent{}, fmt.Errorf("%w: activity kind cannot be empty", ErrInvalidArgument)
 	}
 	if ev.RelPath != "" {
 		rel, err := pathutil.NormalizeRelPath(ev.RelPath)
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+			return ActivityEvent{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 		}
 		ev.RelPath = rel
 	}
 	if ev.CreatedAt.IsZero() {
 		ev.CreatedAt = time.Now().UTC()
 	}
-	_, err := s.writer.ExecContext(ctx, `
+	res, err := s.writer.ExecContext(ctx, `
 		INSERT INTO activity_events (mapping_id, rel_path, kind, message, created_at_ns)
 		VALUES (?, ?, ?, ?, ?);`,
 		ev.MappingID, ev.RelPath, ev.Kind, ev.Message, toUnixNano(ev.CreatedAt),
 	)
-	return err
+	if err != nil {
+		return ActivityEvent{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return ActivityEvent{}, err
+	}
+	ev.ID = id
+	return ev, nil
 }
 
 // ListActivities returns activities ordered newest-first, optionally filtered by mappingID and limit.

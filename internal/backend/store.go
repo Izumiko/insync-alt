@@ -73,6 +73,12 @@ type ChangeEvent struct {
 // ProgressFunc receives byte-transfer progress during uploads and downloads.
 type ProgressFunc func(written, total int64)
 
+// DirLister is optionally implemented by RemoteStores that can list a single directory level
+// without traversing subdirectories.
+type DirLister interface {
+	ListDir(ctx context.Context, remoteRelRoot string) ([]RemoteEntry, error)
+}
+
 // RemoteStore defines the provider-agnostic contract for remote cloud storage backends.
 type RemoteStore interface {
 	Capabilities() Capabilities

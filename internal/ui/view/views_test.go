@@ -2095,3 +2095,198 @@ func TestRulesTab_ReconnectOnSelectedMappingKeepsGlobalEditsAfterSwitch(t *testi
 		t.Fatalf("owned writes detected: %v", ow)
 	}
 }
+
+func TestAccountsTab_OAuthLoopbackAutoPollAndCancel(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("auto-closes dialog on new authorized loopback account", func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			accounts []ipc.AccountInfo
+		)
+
+		h := newViewTestHarness(t, TabAccounts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Method {
+			case ipc.MethodDaemonSubscribe:
+				return ipc.SubscribeResult{Subscribed: true}, nil
+			case ipc.MethodDaemonStatus:
+				return ipc.DaemonStatusResult{State: "idle", AccountCount: len(accounts)}, nil
+			case ipc.MethodAccountList:
+				return ipc.AccountListResult{Accounts: slices.Clone(accounts)}, nil
+			case ipc.MethodMappingList:
+				return ipc.MappingListResult{}, nil
+			case ipc.MethodConflictList:
+				return ipc.ConflictListResult{}, nil
+			case ipc.MethodActivityList:
+				return ipc.ActivityListResult{}, nil
+			case ipc.MethodAccountStartOAuth:
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					mu.Lock()
+					accounts = []ipc.AccountInfo{{
+						ID:          "acc-loop-1",
+						Provider:    "onedrive",
+						DisplayName: "Loopback User",
+						Status:      "active",
+						CreatedAt:   now,
+						UpdatedAt:   now,
+					}}
+					mu.Unlock()
+				}()
+				return ipc.StartOAuthResult{
+					SessionID:   "sess-loop-1",
+					AccountID:   "acc-loop-1",
+					Mode:        "loopback",
+					AuthURL:     "https://login.example.com/auth",
+					RedirectURL: "http://127.0.0.1:53682/",
+				}, nil
+			default:
+				return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+			}
+		})
+
+		if err := h.tt.Click("Add Account"); err != nil {
+			t.Fatalf("click Add Account: %v", err)
+		}
+		if err := h.tt.Click("Start Authorization"); err != nil {
+			t.Fatalf("click Start Authorization: %v", err)
+		}
+
+		waitUntil(t, 4*time.Second, "loopback poller auto-closes dialog", func() bool {
+			h.tt.Frame()
+			return !h.tt.HasText("Complete Authorization") && h.tt.HasText("Account authorized.")
+		})
+		if got := h.client.Snapshot().Accounts; len(got) != 1 || got[0].ID != "acc-loop-1" {
+			t.Fatalf("expected polled account acc-loop-1, got %+v", got)
+		}
+		h.assertCleanGraph()
+	})
+
+	t.Run("auto-closes reauth dialog when UpdatedAt advances", func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			accounts = []ipc.AccountInfo{{
+				ID:          "acc-reauth-1",
+				Provider:    "dropbox",
+				DisplayName: "Existing Dropbox",
+				Status:      "auth_required",
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}}
+		)
+
+		h := newViewTestHarness(t, TabAccounts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Method {
+			case ipc.MethodDaemonSubscribe:
+				return ipc.SubscribeResult{Subscribed: true}, nil
+			case ipc.MethodDaemonStatus:
+				return ipc.DaemonStatusResult{State: "degraded", AccountCount: len(accounts)}, nil
+			case ipc.MethodAccountList:
+				return ipc.AccountListResult{Accounts: slices.Clone(accounts)}, nil
+			case ipc.MethodMappingList:
+				return ipc.MappingListResult{}, nil
+			case ipc.MethodConflictList:
+				return ipc.ConflictListResult{}, nil
+			case ipc.MethodActivityList:
+				return ipc.ActivityListResult{}, nil
+			case ipc.MethodAccountReauth:
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					mu.Lock()
+					accounts[0].Status = "active"
+					accounts[0].UpdatedAt = now.Add(2 * time.Second)
+					mu.Unlock()
+				}()
+				return ipc.AccountReauthResult{
+					Account: accounts[0],
+					OAuth: &ipc.StartOAuthResult{
+						SessionID:   "sess-reauth-loop",
+						AccountID:   "acc-reauth-1",
+						Mode:        "loopback",
+						AuthURL:     "https://dropbox.example.com/auth",
+						RedirectURL: "http://127.0.0.1:53682/",
+					},
+				}, nil
+			default:
+				return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+			}
+		})
+
+		if err := h.tt.Click("Reauth"); err != nil {
+			t.Fatalf("click Reauth: %v", err)
+		}
+		if err := h.tt.Click("Start Authorization"); err != nil {
+			t.Fatalf("click Start Authorization: %v", err)
+		}
+
+		waitUntil(t, 4*time.Second, "reauth loopback poller auto-closes dialog", func() bool {
+			h.tt.Frame()
+			return !h.tt.HasText("Complete Authorization") && h.tt.HasText("Account authorized.")
+		})
+		if got := h.client.Snapshot().Accounts[0]; got.Status != "active" {
+			t.Fatalf("expected reauthed status active, got %+v", got)
+		}
+		h.assertCleanGraph()
+	})
+
+	t.Run("stops polling when dialog canceled", func(t *testing.T) {
+		var listCalls atomic.Int32
+		h := newViewTestHarness(t, TabAccounts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+			switch req.Method {
+			case ipc.MethodDaemonSubscribe:
+				return ipc.SubscribeResult{Subscribed: true}, nil
+			case ipc.MethodDaemonStatus:
+				return ipc.DaemonStatusResult{State: "idle"}, nil
+			case ipc.MethodAccountList:
+				listCalls.Add(1)
+				return ipc.AccountListResult{}, nil
+			case ipc.MethodMappingList:
+				return ipc.MappingListResult{}, nil
+			case ipc.MethodConflictList:
+				return ipc.ConflictListResult{}, nil
+			case ipc.MethodActivityList:
+				return ipc.ActivityListResult{}, nil
+			case ipc.MethodAccountStartOAuth:
+				return ipc.StartOAuthResult{
+					SessionID:   "sess-cancel",
+					AccountID:   "acc-cancel",
+					Mode:        "loopback",
+					AuthURL:     "https://login.example.com/auth",
+					RedirectURL: "http://127.0.0.1:53682/",
+				}, nil
+			default:
+				return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+			}
+		})
+
+		if err := h.tt.Click("Add Account"); err != nil {
+			t.Fatalf("click Add Account: %v", err)
+		}
+		if err := h.tt.Click("Start Authorization"); err != nil {
+			t.Fatalf("click Start Authorization: %v", err)
+		}
+		waitUntil(t, 2*time.Second, "loopback session open", func() bool {
+			h.tt.Frame()
+			return h.tt.HasText("Open in Browser")
+		})
+		if err := h.tt.Click("Cancel"); err != nil {
+			t.Fatalf("click Cancel: %v", err)
+		}
+		waitUntil(t, 2*time.Second, "dialog closed", func() bool {
+			h.tt.Frame()
+			return !h.tt.HasText("Open in Browser")
+		})
+
+		time.Sleep(50 * time.Millisecond)
+		baseline := listCalls.Load()
+		time.Sleep(700 * time.Millisecond)
+		if got := listCalls.Load(); got != baseline {
+			t.Fatalf("expected OAuth loopback poller stopped after Cancel: baseline=%d, later=%d", baseline, got)
+		}
+		h.assertCleanGraph()
+	})
+}

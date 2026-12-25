@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	rclonefs "github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/hash"
 	"golang.org/x/net/webdav"
+	"golang.org/x/oauth2"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -1103,4 +1105,163 @@ func TestAdapter_MoveAndDeleteUseRawDirRemote(t *testing.T) {
 	if fake.purgedDir != nfdDir {
 		t.Fatalf("Purge called with %q, want %q", fake.purgedDir, nfdDir)
 	}
+}
+
+func TestStore_ListDir_NonRecursive(t *testing.T) {
+	modTime := time.Date(2026, 12, 24, 5, 0, 0, 0, time.UTC)
+	var listedDirs []string
+	fake := &fakeDirOpsFs{
+		listFn: func(_ context.Context, dir string) (rclonefs.DirEntries, error) {
+			listedDirs = append(listedDirs, dir)
+			if dir != "" {
+				return rclonefs.DirEntries{
+					&fakeMetaObject{remote: dir + "/nested.txt", size: 10, modTime: modTime, id: "nested-1"},
+				}, nil
+			}
+			return rclonefs.DirEntries{
+				rclonefs.NewDir("sub", modTime),
+				&fakeMetaObject{remote: "top.txt", size: 5, modTime: modTime, id: "top-1"},
+			}, nil
+		},
+	}
+	st := &Store{rfs: fake, pollInterval: time.Second}
+
+	got, err := st.ListDir(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListDir failed: %v", err)
+	}
+	if !slices.Equal(listedDirs, []string{""}) {
+		t.Fatalf("ListDir invoked rfs.List on %v, want single call [\"\"]", listedDirs)
+	}
+	var gotPaths []string
+	for _, e := range got {
+		gotPaths = append(gotPaths, e.RelPath)
+	}
+	if !slices.Equal(gotPaths, []string{"sub", "top.txt"}) {
+		t.Fatalf("ListDir paths = %v, want [sub top.txt]", gotPaths)
+	}
+}
+
+func TestManager_OneDrivePrimaryDriveAutoDiscovery(t *testing.T) {
+	vault, _, rcloneConfPath := openTestVault(t)
+	ctx := context.Background()
+
+	var meDriveCalls atomic.Int32
+	var rootCalls atomic.Int32
+	var childrenCalls atomic.Int32
+	odSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth := r.Header.Get("Authorization"); auth != "Bearer od-access-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1.0/me/drive":
+			meDriveCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":        "discovered-drive-123",
+				"driveType": "personal",
+			})
+		case "/v1.0/drives/discovered-drive-123/root":
+			rootCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":   "root-folder-1",
+				"name": "root",
+				"folder": map[string]any{
+					"childCount": 1,
+				},
+			})
+		case "/v1.0/drives/discovered-drive-123/items/root-folder-1/children":
+			childrenCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{{
+					"id":   "file-1",
+					"name": "hello.txt",
+					"size": 5,
+					"file": map[string]any{},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer odSrv.Close()
+
+	tokJSON, err := json.Marshal(&oauth2.Token{
+		AccessToken:  "od-access-token",
+		RefreshToken: "od-refresh-token",
+		TokenType:    "Bearer",
+		Expiry:       time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("marshal token: %v", err)
+	}
+
+	acct := state.Account{
+		ID:            "acct-od-1",
+		Provider:      "onedrive",
+		DisplayName:   "OneDrive Test",
+		CredentialKey: "cred-od-1",
+	}
+	if err := vault.Set(acct.CredentialKey, credentials.Credentials{
+		TokenJSON: string(tokJSON),
+		Region:    "global",
+		Extra: map[string]string{
+			"tenant_url":         odSrv.URL,
+			"tenant_api_version": "v1.0",
+		},
+	}); err != nil {
+		t.Fatalf("vault.Set: %v", err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{Credentials: vault})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.oneDriveGraphBase = func(string) string { return odSrv.URL }
+	mgr.oneDriveHTTPClient = odSrv.Client()
+
+	st, err := mgr.StoreFor(ctx, acct, state.Mapping{
+		ID:        "map-od-1",
+		AccountID: acct.ID,
+	})
+	if err != nil {
+		t.Fatalf("StoreFor(onedrive) failed: %v", err)
+	}
+
+	entries, err := st.ListDir(ctx, "")
+	if err != nil {
+		t.Fatalf("ListDir failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].RelPath != "hello.txt" {
+		t.Fatalf("unexpected OneDrive entries: %+v", entries)
+	}
+	if meDriveCalls.Load() != 1 {
+		t.Fatalf("expected 1 /v1.0/me/drive call, got %d", meDriveCalls.Load())
+	}
+	if rootCalls.Load() == 0 || childrenCalls.Load() == 0 {
+		t.Fatalf("expected root and children Graph calls, got root=%d children=%d", rootCalls.Load(), childrenCalls.Load())
+	}
+
+	persisted, err := vault.Get(acct.CredentialKey)
+	if err != nil {
+		t.Fatalf("vault.Get: %v", err)
+	}
+	if persisted.DriveID != "discovered-drive-123" || persisted.DriveType != "personal" {
+		t.Fatalf("expected DriveID/DriveType persisted in vault, got %q / %q", persisted.DriveID, persisted.DriveType)
+	}
+
+	// Second StoreFor after cache invalidation uses persisted DriveID/DriveType without calling /me/drive again.
+	mgr.InvalidateAccount(acct.ID)
+	if _, err := mgr.StoreFor(ctx, acct, state.Mapping{
+		ID:        "map-od-1",
+		AccountID: acct.ID,
+	}); err != nil {
+		t.Fatalf("second StoreFor(onedrive) failed: %v", err)
+	}
+	if meDriveCalls.Load() != 1 {
+		t.Fatalf("expected /v1.0/me/drive NOT to be called again when DriveID/DriveType are persisted, got %d", meDriveCalls.Load())
+	}
+
+	assertNoRcloneConf(t, rcloneConfPath)
 }

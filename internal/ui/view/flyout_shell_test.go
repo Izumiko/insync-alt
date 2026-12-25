@@ -601,3 +601,136 @@ func TestShellOverviewBannerAndActions(t *testing.T) {
 		t.Fatalf("expected mapping error text in overview after Retry Errors; texts=%v", tt.Texts())
 	}
 }
+
+func TestEffectiveStateAndTrayMenuRetryForOffline(t *testing.T) {
+	if got := effectiveState(ipcclient.Snapshot{
+		Connected: false,
+		Status:    ipc.DaemonStatusResult{State: "offline", GlobalPaused: true},
+	}); got != "disconnected" {
+		t.Fatalf("disconnected effectiveState = %q, want disconnected", got)
+	}
+
+	if got := effectiveState(ipcclient.Snapshot{
+		Connected: true,
+		Status:    ipc.DaemonStatusResult{State: "offline", GlobalPaused: true},
+	}); got != "offline" {
+		t.Fatalf("explicit state effectiveState = %q, want offline", got)
+	}
+
+	if got := effectiveState(ipcclient.Snapshot{
+		Connected: true,
+		Status:    ipc.DaemonStatusResult{State: "", GlobalPaused: true},
+	}); got != "paused" {
+		t.Fatalf("fallback paused effectiveState = %q, want paused", got)
+	}
+
+	client := ipcclient.New(ipcclient.Options{Endpoint: "tray-menu-test", NoAutostart: true})
+	vs := newViewState(client, Options{Version: "test"})
+	tc := &trayController{vs: vs}
+	tc.menu = newTrayMenu(tc, nil, nil, nil)
+	retryItem := tc.menu.ItemByID("retry")
+	if retryItem == nil {
+		t.Fatal("expected tray retry menu item")
+	}
+
+	for _, tcCase := range []struct {
+		name      string
+		connected bool
+		state     string
+		wantRetry bool
+	}{
+		{name: "idle", connected: true, state: "idle", wantRetry: false},
+		{name: "degraded", connected: true, state: "degraded", wantRetry: true},
+		{name: "offline", connected: true, state: "offline", wantRetry: true},
+		{name: "offline_disconnected", connected: false, state: "offline", wantRetry: false},
+	} {
+		tc.syncMenu(ipcclient.Snapshot{
+			Connected: tcCase.connected,
+			Status:    ipc.DaemonStatusResult{State: tcCase.state},
+		})
+		if got := retryItem.IsEnabled(); got != tcCase.wantRetry {
+			t.Fatalf("case %s: retryItem.IsEnabled() = %v, want %v", tcCase.name, got, tcCase.wantRetry)
+		}
+	}
+}
+
+func TestShellOverviewShowsRetryErrorsWhenOffline(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	clientConn, serverConn := net.Pipe()
+	srv := startMockIPCServer(serverConn, func(req ipc.Request) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{
+				State:        "offline",
+				Version:      "0.1.0",
+				AccountCount: 1,
+				MappingCount: 1,
+			}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-1", Provider: "webdav", DisplayName: "DAV", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{Mappings: []ipc.MappingInfo{{
+				ID: "map-1", AccountID: "acc-1", LocalRoot: "/local/docs", RemoteRoot: "Docs",
+				Mode: "two_way", Status: "offline", LastError: "dial tcp: lookup failed", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodSyncRetryAll:
+			return map[string]any{"ok": true}, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+	t.Cleanup(srv.close)
+
+	client := ipcclient.New(ipcclient.Options{
+		Endpoint:    "pipe://test-shell-offline",
+		NoAutostart: true,
+		Dial: func(context.Context, string) (*ipc.Client, error) {
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	if err := client.Start(context.Background()); err != nil {
+		t.Fatalf("client.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	vs := newViewState(client, Options{Version: "0.1.0"})
+	var uiCtx *ui.Context
+	root := mainView(vs)
+	tt := ui.NewTester(func() {
+		uiCtx = ui.Current()
+		root()
+	}, 980, 680)
+	t.Cleanup(tt.Close)
+
+	unsub := client.Subscribe(func(snap ipcclient.Snapshot) {
+		uiCtx.Post(func() {
+			vs.applySnapshot(snap)
+		})
+	})
+	t.Cleanup(unsub)
+
+	waitUntil(t, 2*time.Second, "offline Retry Errors button visible", func() bool {
+		tt.Frame()
+		return tt.HasText("Retry Errors")
+	})
+
+	if err := tt.Click("Retry Errors"); err != nil {
+		t.Fatalf("click Retry Errors when offline: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "sync.retry_all called", func() bool {
+		return srv.hasMethod(ipc.MethodSyncRetryAll)
+	})
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+}

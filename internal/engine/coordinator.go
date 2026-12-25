@@ -33,6 +33,7 @@ const (
 	activityRetentionRows    = 10000
 	activityRetentionAge     = 30 * 24 * time.Hour
 	maxFollowupRescans       = 3
+	maxPendingWatchEvents    = 128
 )
 
 // StoreFactory constructs a RemoteStore bound to an account and mapping.
@@ -73,6 +74,7 @@ type mappingCmd struct {
 type mappingActor struct {
 	coord          *Coordinator
 	mappingID      string
+	localRoot      string
 	remoteMu       sync.Mutex
 	remote         backend.RemoteStore
 	watch          *watcher.Watcher
@@ -80,8 +82,11 @@ type mappingActor struct {
 	initialState   string
 	initialErr     string
 
-	triggerCh chan struct{}
-	cmdCh     chan mappingCmd
+	triggerMu           sync.Mutex
+	pendingForceTrigger bool
+	pendingWatchEvents  []watcher.Event
+	triggerCh           chan struct{}
+	cmdCh               chan mappingCmd
 
 	actorCtx       context.Context
 	actorCancel    context.CancelFunc
@@ -300,10 +305,11 @@ func (c *Coordinator) buildActor(
 			Message:   fmt.Sprintf("leftover swap staging entry %q preserved for manual recovery", swapName),
 			CreatedAt: c.now().UTC(),
 		}
-		if appErr := c.store.AppendActivity(dbCtx, ev); appErr != nil {
+		saved, appErr := c.store.AppendActivity(dbCtx, ev)
+		if appErr != nil {
 			return nil, nil, fmt.Errorf("engine: record swap staging warning for %q: %w", swapName, appErr)
 		}
-		pendingActivities = append(pendingActivities, ev)
+		pendingActivities = append(pendingActivities, saved)
 	}
 
 	actorCtx, actorCancel := context.WithCancel(runCtx)
@@ -358,6 +364,7 @@ func (c *Coordinator) buildActor(
 	actor := &mappingActor{
 		coord:          c,
 		mappingID:      m.ID,
+		localRoot:      m.LocalRoot,
 		remote:         remote,
 		watch:          w,
 		unsyncWarnings: make(map[string]string),
@@ -444,6 +451,10 @@ func (c *Coordinator) AddMapping(ctx context.Context, mappingID string) error {
 }
 
 func (c *Coordinator) addMappingLocked(ctx context.Context, mappingID string) error {
+	return c.startMappingLocked(ctx, mappingID, false, false)
+}
+
+func (c *Coordinator) startMappingLocked(ctx context.Context, mappingID string, resetState, allowMissing bool) error {
 	c.mu.RLock()
 	if !c.started || c.stopped {
 		c.mu.RUnlock()
@@ -458,6 +469,9 @@ func (c *Coordinator) addMappingLocked(ctx context.Context, mappingID string) er
 
 	m, err := c.store.GetMapping(ctx, mappingID)
 	if err != nil {
+		if allowMissing && errors.Is(err, state.ErrNotFound) {
+			return nil
+		}
 		return err
 	}
 	acct, err := c.store.GetAccount(ctx, m.AccountID)
@@ -468,6 +482,12 @@ func (c *Coordinator) addMappingLocked(ctx context.Context, mappingID string) er
 	actor, pendingActivities, err := c.buildActor(ctx, runCtx, acct, m)
 	if err != nil {
 		return err
+	}
+	if resetState {
+		if err := c.store.ResetMappingState(ctx, m.ID); err != nil {
+			_ = actor.cancelAndCloseWatch()
+			return err
+		}
 	}
 
 	c.mu.Lock()
@@ -544,6 +564,14 @@ func (c *Coordinator) removeMappingLocked(ctx context.Context, mappingID string)
 // ReloadMapping restarts the actor for mappingID from current Store state.
 // If mappingID no longer exists in Store, it is left removed.
 func (c *Coordinator) ReloadMapping(ctx context.Context, mappingID string) error {
+	return c.ReloadMappingWithReset(ctx, mappingID, false)
+}
+
+// ReloadMappingWithReset restarts the actor for mappingID from current Store state,
+// optionally resetting persisted snapshot entries, conflicts, and sync metadata
+// after the replacement actor has been constructed cleanly.
+// If mappingID no longer exists in Store, it is left removed.
+func (c *Coordinator) ReloadMappingWithReset(ctx context.Context, mappingID string, resetState bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -555,13 +583,7 @@ func (c *Coordinator) ReloadMapping(ctx context.Context, mappingID string) error
 	if err := c.removeMappingLocked(ctx, mappingID); err != nil {
 		return err
 	}
-	if _, err := c.store.GetMapping(ctx, mappingID); err != nil {
-		if errors.Is(err, state.ErrNotFound) {
-			return nil
-		}
-		return err
-	}
-	return c.addMappingLocked(ctx, mappingID)
+	return c.startMappingLocked(ctx, mappingID, resetState, true)
 }
 
 // ReloadAllMappings reconciles live actors against all mappings currently persisted in Store.
@@ -887,12 +909,10 @@ func (c *Coordinator) persistRestingMappingStatus(ctx context.Context, mapping s
 	if ctx.Err() != nil {
 		return
 	}
-	if mapping.Status == st && mapping.Paused == (st == StatePaused) {
+	if mapping.Status == st {
 		return
 	}
-	mapping.Status = st
-	mapping.Paused = st == StatePaused
-	_, _ = c.store.UpdateMapping(ctx, mapping)
+	_ = c.store.UpdateMappingStatus(ctx, mapping.ID, st)
 }
 
 func (c *Coordinator) buildIgnoreMatcher(ctx context.Context, mappingID string) (*ignore.Matcher, error) {
@@ -929,9 +949,113 @@ func (c *Coordinator) resolveConflictPolicy(ctx context.Context, m state.Mapping
 }
 
 func (a *mappingActor) enqueueTrigger() {
+	a.triggerMu.Lock()
+	a.pendingForceTrigger = true
 	select {
 	case a.triggerCh <- struct{}{}:
 	default:
+	}
+	a.triggerMu.Unlock()
+}
+
+func (a *mappingActor) enqueueWatchTrigger(ev watcher.Event) {
+	a.triggerMu.Lock()
+	if !a.pendingForceTrigger {
+		if len(a.pendingWatchEvents) >= maxPendingWatchEvents {
+			a.pendingForceTrigger = true
+			a.pendingWatchEvents = nil
+		} else {
+			a.pendingWatchEvents = append(a.pendingWatchEvents, ev)
+		}
+	}
+	select {
+	case a.triggerCh <- struct{}{}:
+	default:
+	}
+	a.triggerMu.Unlock()
+}
+
+func (a *mappingActor) drainTrigger() {
+	a.triggerMu.Lock()
+	a.pendingForceTrigger = false
+	a.pendingWatchEvents = nil
+	select {
+	case <-a.triggerCh:
+	default:
+	}
+	a.triggerMu.Unlock()
+}
+
+func (a *mappingActor) shouldRunTriggeredPass(ctx context.Context) bool {
+	a.triggerMu.Lock()
+	force := a.pendingForceTrigger
+	events := a.pendingWatchEvents
+	a.pendingForceTrigger = false
+	a.pendingWatchEvents = nil
+	a.triggerMu.Unlock()
+
+	if force {
+		return true
+	}
+	if len(events) == 0 {
+		return false
+	}
+	for _, ev := range events {
+		if !a.isAlreadySyncedWatchEvent(ctx, ev) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *mappingActor) isAlreadySyncedWatchEvent(ctx context.Context, ev watcher.Event) bool {
+	if ev.RelPath == "" || a.localRoot == "" {
+		return false
+	}
+	absPath := filepath.Join(a.localRoot, filepath.FromSlash(ev.RelPath))
+	switch ev.Kind {
+	case watcher.EventCreate, watcher.EventModify:
+		entry, err := a.coord.store.GetEntry(ctx, a.mappingID, ev.RelPath)
+		if err != nil || entry.SyncState != "synced" {
+			return false
+		}
+		info, err := os.Lstat(absPath)
+		if err != nil || isSpecialOrSymlink(info.Mode()) {
+			return false
+		}
+		if info.IsDir() {
+			if ev.Kind != watcher.EventCreate || entry.Kind != state.EntryKindDir {
+				return false
+			}
+			fid, err := watcher.FileID(absPath)
+			return err == nil && fid != "" && fid == entry.LocalFileID
+		}
+		if entry.Kind != state.EntryKindFile ||
+			info.Size() != entry.Size ||
+			toUnixNano(info.ModTime()) != entry.LocalMtimeNS ||
+			entry.ContentHash == "" ||
+			info.Size() > 4<<20 {
+			return false
+		}
+		fid, err := watcher.FileID(absPath)
+		if err != nil || fid == "" || fid != entry.LocalFileID {
+			return false
+		}
+		sum, err := watcher.ComputeSHA256(absPath)
+		return err == nil && sum == entry.ContentHash
+
+	case watcher.EventDelete:
+		if ev.IsDir {
+			return false
+		}
+		if _, err := a.coord.store.GetEntry(ctx, a.mappingID, ev.RelPath); !errors.Is(err, state.ErrNotFound) {
+			return false
+		}
+		_, err := os.Lstat(absPath)
+		return errors.Is(err, os.ErrNotExist)
+
+	default:
+		return false
 	}
 }
 
@@ -1048,12 +1172,12 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 		select {
 		case <-runCtx.Done():
 			return
-		case _, ok := <-watchEvents:
+		case ev, ok := <-watchEvents:
 			if !ok {
 				watchEvents = nil
 				continue
 			}
-			a.enqueueTrigger()
+			a.enqueueWatchTrigger(ev)
 		case warn, ok := <-watchWarnings:
 			if !ok {
 				watchWarnings = nil
@@ -1070,7 +1194,9 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 				Message:   msg,
 				CreatedAt: a.coord.now().UTC(),
 			}
-			_ = a.coord.store.AppendActivity(runCtx, ev)
+			if saved, appErr := a.coord.store.AppendActivity(runCtx, ev); appErr == nil {
+				ev = saved
+			}
 			a.coord.bus.PublishActivity(ev)
 			if strings.Contains(warn.Reason, "overflow") {
 				a.enqueueTrigger()
@@ -1121,6 +1247,9 @@ func (a *mappingActor) runLoop(runCtx context.Context) {
 			if a.paused.Load() {
 				continue
 			}
+			if !a.shouldRunTriggeredPass(runCtx) {
+				continue
+			}
 			_ = a.runReconcile(runCtx, "full_reconcile")
 		}
 	}
@@ -1130,23 +1259,14 @@ func (a *mappingActor) handleCmd(runCtx context.Context, cmd mappingCmd) {
 	switch cmd.kind {
 	case cmdPause:
 		a.paused.Store(true)
-		m, err := a.coord.store.GetMapping(runCtx, a.mappingID)
-		if err == nil {
-			m.Paused = true
-			m.Status = StatePaused
-			_, err = a.coord.store.UpdateMapping(runCtx, m)
-		}
+		a.drainTrigger()
+		err := a.coord.store.SetMappingPaused(runCtx, a.mappingID, true, StatePaused)
 		a.setState(StatePaused, "")
 		cmd.done <- err
 
 	case cmdResume:
 		a.paused.Store(false)
-		m, err := a.coord.store.GetMapping(runCtx, a.mappingID)
-		if err == nil {
-			m.Paused = false
-			m.Status = StateIdle
-			_, err = a.coord.store.UpdateMapping(runCtx, m)
-		}
+		err := a.coord.store.SetMappingPaused(runCtx, a.mappingID, false, StateIdle)
 		if err != nil {
 			cmd.done <- err
 			return
@@ -1220,6 +1340,7 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 	}
 
 	a.setState(StateScanning, "")
+	a.drainTrigger()
 
 	remote, err := a.ensureRemote(passCtx)
 	if err != nil {
@@ -1263,7 +1384,9 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 			Message:   msg,
 			CreatedAt: a.coord.now().UTC(),
 		}
-		_ = a.coord.store.AppendActivity(passCtx, ev)
+		if saved, appErr := a.coord.store.AppendActivity(passCtx, ev); appErr == nil {
+			ev = saved
+		}
 		a.coord.bus.PublishActivity(ev)
 	}
 
@@ -1404,7 +1527,9 @@ func (a *mappingActor) failPass(runCtx context.Context, m state.Mapping, trigger
 		Message:   err.Error(),
 		CreatedAt: now,
 	}
-	_ = a.coord.store.AppendActivity(runCtx, ev)
+	if saved, appErr := a.coord.store.AppendActivity(runCtx, ev); appErr == nil {
+		ev = saved
+	}
 	a.coord.bus.PublishActivity(ev)
 	return false, err
 }
@@ -1618,13 +1743,24 @@ func (a *mappingActor) executeConflictResolution(
 		}
 		if !hasLocal {
 			if hasRemote {
-				return sess.executeDeleteRemote(ctx, planner.Action{RelPath: c.RelPath, IsDir: remEntry.IsDir})
+				if err := sess.executeDeleteRemote(ctx, planner.Action{RelPath: c.RelPath, IsDir: remEntry.IsDir}); err != nil {
+					return err
+				}
+				if remEntry.IsDir {
+					return sess.deleteBaseSubtree(ctx, c.RelPath)
+				}
+				return nil
 			}
-			return sess.deleteBase(ctx, c.RelPath)
+			return sess.deleteBaseSubtree(ctx, c.RelPath)
 		}
 		if hasRemote && remEntry.IsDir != localInfo.IsDir() {
 			if err := sess.executeDeleteRemote(ctx, planner.Action{RelPath: c.RelPath, IsDir: remEntry.IsDir}); err != nil {
 				return err
+			}
+			if remEntry.IsDir {
+				if err := sess.deleteBaseSubtree(ctx, c.RelPath); err != nil {
+					return err
+				}
 			}
 		}
 		if localInfo.IsDir() {
@@ -1646,11 +1782,11 @@ func (a *mappingActor) executeConflictResolution(
 					if err := os.RemoveAll(localDiskPath); err != nil {
 						return err
 					}
-					return sess.deleteBase(ctx, c.RelPath)
+					return sess.deleteBaseSubtree(ctx, c.RelPath)
 				}
 				return sess.executeDeleteLocal(ctx, planner.Action{RelPath: c.RelPath, IsDir: false})
 			}
-			return sess.deleteBase(ctx, c.RelPath)
+			return sess.deleteBaseSubtree(ctx, c.RelPath)
 		}
 		if hasLocal && localInfo.IsDir() != remEntry.IsDir {
 			return a.replaceLocalTypeForKeepRemote(ctx, sess, localDiskPath, localInfo.IsDir(), c.RelPath, remEntry)
@@ -1792,6 +1928,7 @@ func (a *mappingActor) resolveKeepRemoteCaseCollision(
 			if err := os.RemoveAll(p); err != nil {
 				return err
 			}
+			return sess.deleteBaseSubtree(ctx, c.RelPath)
 		} else if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -1952,6 +2089,12 @@ func (a *mappingActor) replaceLocalTypeForKeepRemote(
 			return err
 		}
 		tmpPath = ""
+		if localIsDir {
+			if err := sess.deleteBaseSubtree(ctx, relPath); err != nil {
+				restoreBackup()
+				return err
+			}
+		}
 		if err := sess.upsertDownloadedBase(ctx, relPath, dstPath, dlMeta, dlHash, bytesWritten); err != nil {
 			restoreBackup()
 			return err
@@ -1991,6 +2134,11 @@ func (a *mappingActor) clearCollidingRemoteCasings(ctx context.Context, sess *ex
 		if pathutil.NormKey(rel) == c.NormKey && rel != c.RelPath {
 			if err := sess.executeDeleteRemote(ctx, planner.Action{RelPath: rel, IsDir: r.IsDir}); err != nil {
 				return err
+			}
+			if r.IsDir {
+				if err := sess.deleteBaseSubtree(ctx, rel); err != nil {
+					return err
+				}
 			}
 		}
 	}

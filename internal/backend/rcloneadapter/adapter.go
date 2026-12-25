@@ -2,9 +2,12 @@ package rcloneadapter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -16,9 +19,13 @@ import (
 	"insync-alt/internal/pathutil"
 	"insync-alt/internal/state"
 
+	onedriveapi "github.com/rclone/rclone/backend/onedrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/lib/oauthutil"
 )
 
 const (
@@ -42,9 +49,11 @@ type storeCacheKey struct {
 
 // Manager builds and caches *Store instances keyed by (account_id, remote_drive_id).
 type Manager struct {
-	credentials     credentials.CredentialStore
-	lowLevelRetries int
-	pollInterval    time.Duration
+	credentials        credentials.CredentialStore
+	lowLevelRetries    int
+	pollInterval       time.Duration
+	oneDriveGraphBase  func(region string) string
+	oneDriveHTTPClient *http.Client
 
 	mu     sync.Mutex
 	credMu sync.Mutex
@@ -167,7 +176,14 @@ func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping
 	}
 
 	fsName := sanitizeFsName(account.ID, mapping.RemoteDriveID)
-	rfs, err := ri.NewFs(fsCtx, fsName, "", cfgMap)
+	rcloneCfg := buildRcloneConfigMap(ri, cfgMap)
+	if rcloneName == "onedrive" && (cfgValues["drive_id"] == "" || cfgValues["drive_type"] == "") {
+		if err := m.discoverOneDriveDrive(fsCtx, fsName, credKey, creds, mapping.RemoteDriveID, cfgValues, cfgMap, rcloneCfg); err != nil {
+			return nil, err
+		}
+	}
+
+	rfs, err := ri.NewFs(fsCtx, fsName, "", rcloneCfg)
 	if err != nil {
 		return nil, mapError(err)
 	}
@@ -177,6 +193,172 @@ func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping
 		lowLevelRetries: m.lowLevelRetries,
 		pollInterval:    m.pollInterval,
 	}, nil
+}
+
+func buildRcloneConfigMap(ri *fs.RegInfo, memMap *MemoryConfigMap) *configmap.Map {
+	cfgMap := configmap.New()
+	cfgMap.AddSetter(memMap)
+	cfgMap.AddGetter(memMap, configmap.PriorityConfig)
+	if ri != nil {
+		cfgMap.AddGetter(optionsDefaultGetter{options: ri.Options}, configmap.PriorityDefault)
+	}
+	return cfgMap
+}
+
+func oneDriveGraphEndpoint(region string) string {
+	switch strings.ToLower(strings.TrimSpace(region)) {
+	case "us":
+		return "https://graph.microsoft.us"
+	case "de":
+		return "https://graph.microsoft.de"
+	case "cn":
+		return "https://microsoftgraph.chinacloudapi.cn"
+	default:
+		return "https://graph.microsoft.com"
+	}
+}
+
+func (m *Manager) discoverOneDriveDrive(
+	ctx context.Context,
+	fsName string,
+	credKey string,
+	creds credentials.Credentials,
+	mappingDriveID string,
+	cfgValues map[string]string,
+	memMap *MemoryConfigMap,
+	rcloneCfg *configmap.Map,
+) error {
+	oauthOpts, err := resolveOAuthConfig(ctx, StartOAuthRequest{
+		Provider:     "onedrive",
+		ClientID:     creds.ClientID,
+		ClientSecret: creds.ClientSecret,
+		AuthURL:      creds.AuthURL,
+		TokenURL:     creds.TokenURL,
+		Region:       creds.Region,
+		Tenant:       creds.Tenant,
+	})
+	if err != nil {
+		return err
+	}
+
+	baseClient := m.oneDriveHTTPClient
+	if baseClient == nil {
+		baseClient = fshttp.NewClient(ctx)
+	}
+	httpClient, _, err := oauthutil.NewClientWithBaseClient(ctx, fsName, rcloneCfg, oauthOpts.OAuth2Config, baseClient)
+	if err != nil {
+		return mapError(fmt.Errorf("rcloneadapter: configure onedrive oauth client: %w", err))
+	}
+
+	graphBase := oneDriveGraphEndpoint(creds.Region)
+	if m.oneDriveGraphBase != nil {
+		graphBase = m.oneDriveGraphBase(creds.Region)
+	}
+	endpointPath := "/v1.0/me/drive"
+	if mappingDriveID != "" {
+		endpointPath = "/v1.0/drives/" + url.PathEscape(mappingDriveID)
+	}
+	endpoint := strings.TrimRight(graphBase, "/") + endpointPath
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("rcloneadapter: build onedrive drive discovery request: %w", err)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return mapError(err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return mapError(err)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return mapOneDriveDiscoveryHTTPError(resp, body)
+	}
+
+	var payload struct {
+		ID        string `json:"id"`
+		DriveType string `json:"driveType"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return fmt.Errorf("rcloneadapter: decode onedrive drive discovery response: %w", err)
+	}
+
+	driveID := cfgValues["drive_id"]
+	if driveID == "" {
+		driveID = strings.TrimSpace(payload.ID)
+	}
+	driveType := cfgValues["drive_type"]
+	if driveType == "" {
+		driveType = strings.TrimSpace(payload.DriveType)
+	}
+	if driveID == "" || driveType == "" {
+		return errors.New("rcloneadapter: onedrive drive discovery response missing id or driveType")
+	}
+
+	memMap.Set("drive_id", driveID)
+	memMap.Set("drive_type", driveType)
+	if mappingDriveID == "" {
+		return m.persistOneDriveDriveInfo(credKey, driveID, driveType)
+	}
+	return nil
+}
+
+func mapOneDriveDiscoveryHTTPError(resp *http.Response, body []byte) error {
+	var odErr onedriveapi.Error
+	_ = json.Unmarshal(body, &odErr)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return &backend.ErrRateLimit{
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			Err:        &odErr,
+		}
+	}
+	if odErr.ErrorInfo.Code != "" {
+		if mapped := mapError(&odErr); mapped != &odErr {
+			return mapped
+		}
+	}
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return fmt.Errorf("%w: onedrive drive discovery returned %s", backend.ErrAuthRequired, resp.Status)
+	case http.StatusForbidden:
+		return fmt.Errorf("%w: onedrive drive discovery returned %s", backend.ErrPermissionDenied, resp.Status)
+	case http.StatusNotFound:
+		return fmt.Errorf("%w: onedrive drive discovery returned %s", backend.ErrNotFound, resp.Status)
+	default:
+		if isTransientHTTPStatus(resp.StatusCode) {
+			return fmt.Errorf("%w: onedrive drive discovery returned %s", backend.ErrTransient, resp.Status)
+		}
+		if odErr.ErrorInfo.Code == "" {
+			odErr.ErrorInfo.Code = resp.Status
+		}
+		return fmt.Errorf("rcloneadapter: onedrive drive discovery failed: %w", &odErr)
+	}
+}
+
+func (m *Manager) persistOneDriveDriveInfo(credKey, driveID, driveType string) error {
+	m.credMu.Lock()
+	defer m.credMu.Unlock()
+	latest, err := m.credentials.Get(credKey)
+	if err != nil {
+		return err
+	}
+	changed := false
+	if latest.DriveID == "" && driveID != "" {
+		latest.DriveID = driveID
+		changed = true
+	}
+	if latest.DriveType == "" && driveType != "" {
+		latest.DriveType = driveType
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return m.credentials.Set(credKey, latest)
 }
 
 func (m *Manager) persistTokenUpdate(credKey, tokenJSON string) error {
@@ -225,7 +407,10 @@ func (s *Store) opCtx(ctx context.Context) context.Context {
 	return opCtx
 }
 
-var _ backend.RemoteStore = (*Store)(nil)
+var (
+	_ backend.RemoteStore = (*Store)(nil)
+	_ backend.DirLister   = (*Store)(nil)
+)
 
 // Capabilities reports the optional features and semantics exposed by the underlying rclone Fs.
 func (s *Store) Capabilities() backend.Capabilities {
@@ -236,6 +421,36 @@ func (s *Store) Capabilities() backend.Capabilities {
 		SupportsHash:         s.rfs.Hashes().Contains(hash.SHA256),
 		CaseSensitive:        !feats.CaseInsensitive,
 	}
+}
+
+// ListDir lists a single directory level at remoteRelRoot without descending into subdirectories.
+func (s *Store) ListDir(ctx context.Context, remoteRelRoot string) ([]backend.RemoteEntry, error) {
+	ctx = s.opCtx(ctx)
+	root, err := normalizeRemoteRoot(remoteRelRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	entries, err := s.rfs.List(ctx, root)
+	if err != nil {
+		return nil, mapError(err)
+	}
+
+	out := make([]backend.RemoteEntry, 0, len(entries))
+	for _, entry := range entries {
+		re, _, ok, err := s.dirEntryToRemoteEntry(ctx, entry)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, re)
+		}
+	}
+
+	slices.SortFunc(out, func(a, b backend.RemoteEntry) int {
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
+	return out, nil
 }
 
 // List recursively traverses remoteRelRoot in breadth-first order and returns sorted normalized entries.
@@ -260,24 +475,19 @@ func (s *Store) List(ctx context.Context, remoteRelRoot string) ([]backend.Remot
 		}
 
 		for _, entry := range entries {
-			switch e := entry.(type) {
-			case fs.Directory:
-				re, err := s.dirToRemoteEntry(ctx, e)
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, re)
-				subDir := e.Remote()
+			re, subDir, ok, err := s.dirEntryToRemoteEntry(ctx, entry)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			out = append(out, re)
+			if re.IsDir {
 				if _, seen := visited[subDir]; !seen {
 					visited[subDir] = struct{}{}
 					queue = append(queue, subDir)
 				}
-			case fs.Object:
-				re, err := s.objectToRemoteEntry(ctx, e)
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, re)
 			}
 		}
 	}
@@ -286,6 +496,25 @@ func (s *Store) List(ctx context.Context, remoteRelRoot string) ([]backend.Remot
 		return strings.Compare(a.RelPath, b.RelPath)
 	})
 	return out, nil
+}
+
+func (s *Store) dirEntryToRemoteEntry(ctx context.Context, entry fs.DirEntry) (backend.RemoteEntry, string, bool, error) {
+	switch e := entry.(type) {
+	case fs.Directory:
+		re, err := s.dirToRemoteEntry(ctx, e)
+		if err != nil {
+			return backend.RemoteEntry{}, "", false, err
+		}
+		return re, e.Remote(), true, nil
+	case fs.Object:
+		re, err := s.objectToRemoteEntry(ctx, e)
+		if err != nil {
+			return backend.RemoteEntry{}, "", false, err
+		}
+		return re, "", true, nil
+	default:
+		return backend.RemoteEntry{}, "", false, nil
+	}
 }
 
 // Stat returns metadata for a file or directory at remoteRelPath, or backend.ErrNotFound.

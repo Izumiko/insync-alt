@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -475,6 +476,14 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 			return !disposed && modal.Peek() == req
 		}
 
+		var pollCancel context.CancelFunc
+		stopPoll := func() {
+			if pollCancel != nil {
+				pollCancel()
+				pollCancel = nil
+			}
+		}
+
 		clearSecrets := func() {
 			clientSecret.Set("")
 			codeOrURL.Set("")
@@ -483,10 +492,12 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 		}
 		ui.OnCleanup(func() {
 			disposed = true
+			stopPoll()
 			clearSecrets()
 		})
 
 		closeDialog := func() {
+			stopPoll()
 			clearSecrets()
 			if modal.Peek() == req {
 				modal.Set(nil)
@@ -541,8 +552,16 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 						sec := clientSecret.Peek()
 						hl := headless.Peek()
 						clientSecret.Set("")
+						stopPoll()
 						dialogErr.Set("")
 						working.Set(true)
+
+						beforeUpdated := req.account.UpdatedAt
+						beforeAccts := vs.client.Snapshot().Accounts
+						beforeIDs := make(map[string]struct{}, len(beforeAccts))
+						for _, a := range beforeAccts {
+							beforeIDs[a.ID] = struct{}{}
+						}
 
 						go func() {
 							var (
@@ -590,6 +609,62 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 									return
 								}
 								oauthSession.Set(sess)
+								if sess.Mode == "loopback" {
+									stopPoll()
+									pollCtx, cancel := context.WithCancel(context.Background())
+									pollCancel = cancel
+									targetID := sess.AccountID
+									isReauth := req.reauth
+									reauthAccID := req.account.ID
+									client := vs.client
+									go func() {
+										ticker := time.NewTicker(500 * time.Millisecond)
+										defer ticker.Stop()
+										for {
+											select {
+											case <-pollCtx.Done():
+												return
+											case <-ticker.C:
+											}
+											if err := client.Refresh(pollCtx); err != nil {
+												if pollCtx.Err() != nil {
+													return
+												}
+												continue
+											}
+											snap := client.Snapshot()
+											authorized := false
+											for _, a := range snap.Accounts {
+												if isReauth {
+													if a.ID == reauthAccID && a.UpdatedAt.After(beforeUpdated) {
+														authorized = true
+														break
+													}
+													continue
+												}
+												if targetID != "" && a.ID == targetID {
+													authorized = true
+													break
+												}
+												if _, existed := beforeIDs[a.ID]; !existed {
+													authorized = true
+													break
+												}
+											}
+											if authorized {
+												c.Post(func() {
+													if !isCurrentDialog() {
+														return
+													}
+													stopPoll()
+													closeDialog()
+													vs.setInfo("Account authorized.")
+												})
+												return
+											}
+										}
+									}()
+								}
 							})
 						}()
 					})
@@ -652,6 +727,7 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 									return
 								}
 								c := ui.Current()
+								stopPoll()
 								dialogErr.Set("")
 								working.Set(true)
 								go func() {

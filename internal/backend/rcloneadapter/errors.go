@@ -11,6 +11,8 @@ import (
 
 	"insync-alt/internal/backend"
 
+	dropboxauth "github.com/dropbox/dropbox-sdk-go-unofficial/v6/dropbox/auth"
+	onedriveapi "github.com/rclone/rclone/backend/onedrive/api"
 	webdavapi "github.com/rclone/rclone/backend/webdav/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
@@ -107,6 +109,46 @@ func mapError(err error) error {
 		}
 	}
 
+	var odErr *onedriveapi.Error
+	if errors.As(err, &odErr) && odErr != nil {
+		switch strings.ToLower(strings.TrimSpace(odErr.ErrorInfo.Code)) {
+		case "invalidauthenticationtoken", "unauthenticated":
+			return fmt.Errorf("%w: %w", backend.ErrAuthRequired, err)
+		case "accessdenied":
+			return fmt.Errorf("%w: %w", backend.ErrPermissionDenied, err)
+		case "itemnotfound":
+			return fmt.Errorf("%w: %w", backend.ErrNotFound, err)
+		case "activitylimitreached", "throttledrequest":
+			return &backend.ErrRateLimit{Err: err}
+		case "servicenotavailable", "generalexception", "resourcemodified":
+			return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+		}
+	}
+
+	var dbxRate dropboxauth.RateLimitAPIError
+	if errors.As(err, &dbxRate) {
+		return mapDropboxRateLimit(err, dbxRate.RateLimitError)
+	}
+	var dbxRatePtr *dropboxauth.RateLimitAPIError
+	if errors.As(err, &dbxRatePtr) && dbxRatePtr != nil {
+		return mapDropboxRateLimit(err, dbxRatePtr.RateLimitError)
+	}
+	var dbxAuthAPI dropboxauth.AuthAPIError
+	var dbxAuthAPIPtr *dropboxauth.AuthAPIError
+	if errors.As(err, &dbxAuthAPI) || (errors.As(err, &dbxAuthAPIPtr) && dbxAuthAPIPtr != nil) {
+		return fmt.Errorf("%w: %w", backend.ErrAuthRequired, err)
+	}
+	var dbxAccess dropboxauth.AccessAPIError
+	var dbxAccessPtr *dropboxauth.AccessAPIError
+	if errors.As(err, &dbxAccess) || (errors.As(err, &dbxAccessPtr) && dbxAccessPtr != nil) {
+		return fmt.Errorf("%w: %w", backend.ErrPermissionDenied, err)
+	}
+	var dbxServer dropboxauth.ServerError
+	var dbxServerPtr *dropboxauth.ServerError
+	if errors.As(err, &dbxServer) || (errors.As(err, &dbxServerPtr) && dbxServerPtr != nil) {
+		return fmt.Errorf("%w: %w", backend.ErrTransient, err)
+	}
+
 	var oauthErr *oauth2.RetrieveError
 	if errors.As(err, &oauthErr) && oauthErr.Response != nil {
 		switch oauthErr.Response.StatusCode {
@@ -160,4 +202,12 @@ func isGoogleRateLimit(gErr *googleapi.Error) bool {
 		}
 	}
 	return false
+}
+
+func mapDropboxRateLimit(err error, rl *dropboxauth.RateLimitError) error {
+	var retryAfter time.Duration
+	if rl != nil && rl.RetryAfter > 0 {
+		retryAfter = time.Duration(rl.RetryAfter) * time.Second
+	}
+	return &backend.ErrRateLimit{RetryAfter: retryAfter, Err: err}
 }

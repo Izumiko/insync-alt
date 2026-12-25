@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"insync-alt/internal/backend"
 	"insync-alt/internal/ignore"
 	"insync-alt/internal/pathutil"
 	"insync-alt/internal/state"
@@ -124,6 +125,11 @@ func (s *Server) handleMappingCreate(ctx context.Context, _ *connState, rawParam
 		_ = s.store.DeleteMapping(ctx, created.ID)
 		return nil, nil, toRPCError(err, secrets...)
 	}
+	if !created.Paused {
+		if err := s.store.SetSetting(ctx, "global_paused", "false"); err != nil {
+			return nil, nil, toRPCError(err)
+		}
+	}
 	return s.buildMappingInfo(ctx, created, secrets...), nil, nil
 }
 
@@ -191,8 +197,12 @@ func (s *Server) handleMappingUpdate(ctx context.Context, _ *connState, rawParam
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
+	rootsChanged := prev.LocalRoot != updated.LocalRoot ||
+		prev.RemoteRoot != updated.RemoteRoot ||
+		prev.RemoteDriveID != updated.RemoteDriveID ||
+		prev.RemoteDriveType != updated.RemoteDriveType
 	secrets := s.accountSecrets(ctx, updated.AccountID)
-	if err := s.coord.ReloadMapping(ctx, updated.ID); err != nil {
+	if err := s.coord.ReloadMappingWithReset(ctx, updated.ID, rootsChanged); err != nil {
 		var rollbackErrs []error
 		if _, rbErr := s.store.UpdateMapping(s.ctx, prev); rbErr != nil {
 			rollbackErrs = append(rollbackErrs, rbErr)
@@ -203,6 +213,11 @@ func (s *Server) handleMappingUpdate(ctx context.Context, _ *connState, rawParam
 			return nil, nil, toRPCError(errors.Join(append([]error{err}, rollbackErrs...)...), secrets...)
 		}
 		return nil, nil, toRPCError(err, secrets...)
+	}
+	if !updated.Paused {
+		if err := s.store.SetSetting(ctx, "global_paused", "false"); err != nil {
+			return nil, nil, toRPCError(err)
+		}
 	}
 	return s.buildMappingInfo(ctx, updated, secrets...), nil, nil
 }
@@ -269,6 +284,9 @@ func (s *Server) handleMappingResume(ctx context.Context, _ *connState, rawParam
 	if err := s.coord.ResumeMapping(ctx, mappingID); err != nil {
 		return nil, nil, toRPCError(err, secrets...)
 	}
+	if err := s.store.SetSetting(ctx, "global_paused", "false"); err != nil {
+		return nil, nil, toRPCError(err)
+	}
 	m, err := s.store.GetMapping(ctx, mappingID)
 	if err != nil {
 		return nil, nil, toRPCError(err)
@@ -308,7 +326,16 @@ func (s *Server) handleRemoteListTree(ctx context.Context, _ *connState, rawPara
 		return nil, nil, toRPCError(err, secrets...)
 	}
 
-	rawEntries, err := remote.List(ctx, basePath)
+	var rawEntries []backend.RemoteEntry
+	if !params.Recursive {
+		if dl, ok := remote.(backend.DirLister); ok {
+			rawEntries, err = dl.ListDir(ctx, basePath)
+		} else {
+			rawEntries, err = remote.List(ctx, basePath)
+		}
+	} else {
+		rawEntries, err = remote.List(ctx, basePath)
+	}
 	if err != nil {
 		return nil, nil, toRPCError(err, secrets...)
 	}

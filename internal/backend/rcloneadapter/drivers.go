@@ -45,10 +45,22 @@ func BuildConfigValues(rcloneName string, creds credentials.Credentials, remoteD
 		setIfNonEmpty(cfg, "team_drive", remoteDriveID)
 	case "onedrive":
 		setOAuthValues(cfg, creds)
-		setIfNonEmpty(cfg, "drive_id", remoteDriveID)
-		setIfNonEmpty(cfg, "drive_type", remoteDriveType)
+		driveID := remoteDriveID
+		if driveID == "" {
+			driveID = creds.DriveID
+		}
+		driveType := remoteDriveType
+		if driveType == "" {
+			driveType = creds.DriveType
+		}
+		setIfNonEmpty(cfg, "drive_id", driveID)
+		setIfNonEmpty(cfg, "drive_type", driveType)
 		setIfNonEmpty(cfg, "region", creds.Region)
 		setIfNonEmpty(cfg, "tenant", creds.Tenant)
+		if creds.Extra != nil {
+			setIfNonEmpty(cfg, "tenant_url", creds.Extra["tenant_url"])
+			setIfNonEmpty(cfg, "tenant_api_version", creds.Extra["tenant_api_version"])
+		}
 	case "dropbox":
 		setOAuthValues(cfg, creds)
 	case "webdav":

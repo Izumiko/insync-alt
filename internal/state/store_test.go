@@ -442,7 +442,7 @@ func TestActivity_PruneRetention(t *testing.T) {
 		31 * 24 * time.Hour,
 	}
 	for i, d := range oldOffsets {
-		if err := s.AppendActivity(ctx, state.ActivityEvent{
+		if _, err := s.AppendActivity(ctx, state.ActivityEvent{
 			MappingID: "map-1",
 			RelPath:   fmt.Sprintf("old-%d.txt", i),
 			Kind:      "upload",
@@ -456,7 +456,7 @@ func TestActivity_PruneRetention(t *testing.T) {
 	// 12 recent entries (12h ago .. 1h ago)
 	for i := 0; i < 12; i++ {
 		age := time.Duration(12-i) * time.Hour
-		if err := s.AppendActivity(ctx, state.ActivityEvent{
+		if _, err := s.AppendActivity(ctx, state.ActivityEvent{
 			MappingID: "map-1",
 			RelPath:   fmt.Sprintf("recent-%02d.txt", i),
 			Kind:      "upload",
@@ -843,5 +843,122 @@ func TestStore_GetAndUpdateAccount(t *testing.T) {
 		CredentialKey: "   ",
 	}); !errors.Is(err, state.ErrInvalidArgument) {
 		t.Fatalf("UpdateAccount empty CredentialKey err = %v, want ErrInvalidArgument", err)
+	}
+}
+
+func TestStore_TargetedMappingUpdatesResetAndActivityID(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	acc, m1 := seedAccountAndMapping(t, s, `D:\Sync\M1`)
+	m2, err := s.CreateMapping(ctx, state.Mapping{
+		ID:             "map-2",
+		AccountID:      acc.ID,
+		LocalRoot:      `D:\Sync\M2`,
+		RemoteRoot:     "/M2",
+		ConflictPolicy: state.PolicyQueue,
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping m2: %v", err)
+	}
+
+	// UpdateMappingStatus updates only status without touching ConflictPolicy or Paused.
+	m1.ConflictPolicy = state.PolicyAutoRename
+	m1.Paused = true
+	if _, err := s.UpdateMapping(ctx, m1); err != nil {
+		t.Fatalf("UpdateMapping m1: %v", err)
+	}
+	if err := s.UpdateMappingStatus(ctx, m1.ID, "syncing"); err != nil {
+		t.Fatalf("UpdateMappingStatus: %v", err)
+	}
+	gotM1, err := s.GetMapping(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("GetMapping m1: %v", err)
+	}
+	if gotM1.Status != "syncing" || gotM1.ConflictPolicy != state.PolicyAutoRename || !gotM1.Paused {
+		t.Fatalf("UpdateMappingStatus clobbered fields: %+v", gotM1)
+	}
+	if err := s.UpdateMappingStatus(ctx, "missing", "idle"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("UpdateMappingStatus missing err = %v, want ErrNotFound", err)
+	}
+
+	// SetMappingPaused updates paused + status without touching ConflictPolicy.
+	if err := s.SetMappingPaused(ctx, m1.ID, false, "idle"); err != nil {
+		t.Fatalf("SetMappingPaused: %v", err)
+	}
+	gotM1, err = s.GetMapping(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("GetMapping m1 after unpause: %v", err)
+	}
+	if gotM1.Paused || gotM1.Status != "idle" || gotM1.ConflictPolicy != state.PolicyAutoRename {
+		t.Fatalf("SetMappingPaused mismatch: %+v", gotM1)
+	}
+
+	// Seed entries, conflicts, sync_state, selective_rules, ignore_rules on m1 and m2.
+	for _, mid := range []string{m1.ID, m2.ID} {
+		if err := s.UpsertEntry(ctx, state.Entry{MappingID: mid, RelPath: "a.txt", Kind: state.EntryKindFile}); err != nil {
+			t.Fatalf("UpsertEntry(%s): %v", mid, err)
+		}
+		if _, err := s.CreateConflict(ctx, state.Conflict{MappingID: mid, RelPath: "a.txt", Kind: "local_edit_remote_edit"}); err != nil {
+			t.Fatalf("CreateConflict(%s): %v", mid, err)
+		}
+		if err := s.UpsertMappingSyncState(ctx, state.MappingSyncState{MappingID: mid, LastMode: "full_reconcile"}); err != nil {
+			t.Fatalf("UpsertMappingSyncState(%s): %v", mid, err)
+		}
+	}
+	if err := s.SetSelectiveRules(ctx, m1.ID, []state.SelectiveRule{{RelPath: "Keep", Rule: state.SelectiveInclude}}); err != nil {
+		t.Fatalf("SetSelectiveRules: %v", err)
+	}
+	if err := s.SetIgnoreRules(ctx, m1.ID, []state.IgnoreRule{{Pattern: "*.tmp"}}); err != nil {
+		t.Fatalf("SetIgnoreRules: %v", err)
+	}
+
+	if err := s.ResetMappingState(ctx, m1.ID); err != nil {
+		t.Fatalf("ResetMappingState(m1): %v", err)
+	}
+
+	if entries, err := s.ListEntries(ctx, m1.ID); err != nil || len(entries) != 0 {
+		t.Fatalf("m1 entries after reset = (%d, %v), want (0, nil)", len(entries), err)
+	}
+	if conflicts, err := s.ListConflicts(ctx, m1.ID, ""); err != nil || len(conflicts) != 0 {
+		t.Fatalf("m1 conflicts after reset = (%d, %v), want (0, nil)", len(conflicts), err)
+	}
+	if _, err := s.GetMappingSyncState(ctx, m1.ID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("m1 sync_state after reset err = %v, want ErrNotFound", err)
+	}
+	// Rules on m1 and state on m2 must remain intact.
+	if rules, err := s.ListSelectiveRules(ctx, m1.ID); err != nil || len(rules) != 1 {
+		t.Fatalf("m1 selective_rules after reset = (%d, %v), want 1", len(rules), err)
+	}
+	if ign, err := s.ListIgnoreRules(ctx, m1.ID); err != nil || len(ign) != 1 {
+		t.Fatalf("m1 ignore_rules after reset = (%d, %v), want 1", len(ign), err)
+	}
+	if entries2, err := s.ListEntries(ctx, m2.ID); err != nil || len(entries2) != 1 {
+		t.Fatalf("m2 entries affected by m1 reset: (%d, %v)", len(entries2), err)
+	}
+	if conflicts2, err := s.ListConflicts(ctx, m2.ID, ""); err != nil || len(conflicts2) != 1 {
+		t.Fatalf("m2 conflicts affected by m1 reset: (%d, %v)", len(conflicts2), err)
+	}
+	if _, err := s.GetMappingSyncState(ctx, m2.ID); err != nil {
+		t.Fatalf("m2 sync_state affected by m1 reset: %v", err)
+	}
+
+	// AppendActivity returns monotonically increasing ID > 0 matching ListActivities.
+	ev1, err := s.AppendActivity(ctx, state.ActivityEvent{MappingID: m1.ID, RelPath: "one.txt", Kind: "upload", Message: "first"})
+	if err != nil {
+		t.Fatalf("AppendActivity 1: %v", err)
+	}
+	ev2, err := s.AppendActivity(ctx, state.ActivityEvent{MappingID: m1.ID, RelPath: "two.txt", Kind: "upload", Message: "second"})
+	if err != nil {
+		t.Fatalf("AppendActivity 2: %v", err)
+	}
+	if ev1.ID <= 0 || ev2.ID <= ev1.ID {
+		t.Fatalf("expected strictly increasing positive IDs, got ev1=%d ev2=%d", ev1.ID, ev2.ID)
+	}
+	listed, err := s.ListActivities(ctx, m1.ID, 10)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("ListActivities = (%d, %v), want 2", len(listed), err)
+	}
+	if listed[0].ID != ev2.ID || listed[1].ID != ev1.ID {
+		t.Fatalf("ListActivities IDs [%d %d] != expected [%d %d]", listed[0].ID, listed[1].ID, ev2.ID, ev1.ID)
 	}
 }

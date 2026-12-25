@@ -39,6 +39,8 @@ type Credentials struct {
 	WebDAVBearerToken string            `json:"webdav_bearer_token,omitempty"`
 	Region            string            `json:"region,omitempty"`
 	Tenant            string            `json:"tenant,omitempty"`
+	DriveID           string            `json:"drive_id,omitempty"`
+	DriveType         string            `json:"drive_type,omitempty"`
 	Extra             map[string]string `json:"extra,omitempty"`
 }
 
@@ -54,7 +56,7 @@ func (c Credentials) GoString() string {
 
 func (c Credentials) redactedSummary(prefix string) string {
 	return fmt.Sprintf(
-		"%s{client_id:%q auth_url:%q token_url:%q webdav_url:%q webdav_vendor:%q webdav_user:%q region:%q tenant:%q token_json:%s client_secret:%s webdav_pass:%s webdav_bearer_token:%s extra_keys:%d}",
+		"%s{client_id:%q auth_url:%q token_url:%q webdav_url:%q webdav_vendor:%q webdav_user:%q region:%q tenant:%q drive_id:%q drive_type:%q token_json:%s client_secret:%s webdav_pass:%s webdav_bearer_token:%s extra_keys:%d}",
 		prefix,
 		c.ClientID,
 		c.AuthURL,
@@ -64,6 +66,8 @@ func (c Credentials) redactedSummary(prefix string) string {
 		c.WebDAVUser,
 		c.Region,
 		c.Tenant,
+		c.DriveID,
+		c.DriveType,
 		redactedMarker(c.TokenJSON),
 		redactedMarker(c.ClientSecret),
 		redactedMarker(c.WebDAVPass),

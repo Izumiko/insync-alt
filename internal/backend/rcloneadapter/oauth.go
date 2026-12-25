@@ -26,7 +26,10 @@ import (
 )
 
 // DefaultOAuthListenAddr is the standard loopback callback address used by rclone OAuth apps.
-const DefaultOAuthListenAddr = "127.0.0.1:53682"
+const (
+	DefaultOAuthListenAddr    = "127.0.0.1:53682"
+	defaultOAuthSessionTimeout = 10 * time.Minute
+)
 
 // StartOAuthRequest describes the parameters needed to initiate an OAuth2 authorization flow.
 type StartOAuthRequest struct {
@@ -68,9 +71,10 @@ type CompleteOAuthRequest struct {
 // OAuthService coordinates loopback and manual OAuth2 authorization flows using rclone's
 // embedded backend OAuth configurations without touching rclone.conf.
 type OAuthService struct {
-	creds    credentials.CredentialStore
-	mu       sync.Mutex
-	sessions map[string]*oauthSessionState
+	creds          credentials.CredentialStore
+	mu             sync.Mutex
+	sessions       map[string]*oauthSessionState
+	sessionTimeout time.Duration
 }
 
 type oauthSessionState struct {
@@ -135,9 +139,17 @@ func (g optionsDefaultGetter) Get(key string) (string, bool) {
 // NewOAuthService returns an OAuthService that persists exchanged credentials to creds.
 func NewOAuthService(creds credentials.CredentialStore) *OAuthService {
 	return &OAuthService{
-		creds:    creds,
-		sessions: make(map[string]*oauthSessionState),
+		creds:          creds,
+		sessions:       make(map[string]*oauthSessionState),
+		sessionTimeout: defaultOAuthSessionTimeout,
 	}
+}
+
+// SetSessionTimeout overrides the automatic expiration timeout applied to new OAuth sessions.
+func (s *OAuthService) SetSessionTimeout(d time.Duration) {
+	s.mu.Lock()
+	s.sessionTimeout = d
+	s.mu.Unlock()
 }
 
 // StartOAuth resolves the provider's OAuth2 configuration from rclone's driver registry and
@@ -219,7 +231,17 @@ func (s *OAuthService) startOAuthWithConfig(ctx context.Context, req StartOAuthR
 	oauth2Conf := oauthCfg.MakeOauth2Config()
 	authURL := oauth2Conf.AuthCodeURL(state, authOpts...)
 
-	sessionCtx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	timeout := s.sessionTimeout
+	s.mu.Unlock()
+
+	var sessionCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		sessionCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		sessionCtx, cancel = context.WithCancel(ctx)
+	}
 	sess := &oauthSessionState{
 		id:           sessionID,
 		req:          req,

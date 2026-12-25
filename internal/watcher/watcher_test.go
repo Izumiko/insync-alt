@@ -1431,3 +1431,34 @@ func TestWatcher_OverflowWarningDeliveredAfterFullWarningsCh(t *testing.T) {
 		t.Fatalf("received %d filler warnings before overflow, want %d", fillerCount, cap(w.warningsCh))
 	}
 }
+
+func TestWatcher_PreExistingFileRenameEmitsEventRename(t *testing.T) {
+	root := t.TempDir()
+	oldPath := filepath.Join(root, "existing.txt")
+	if err := os.WriteFile(oldPath, []byte("pre-existing content"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	w, err := New(root, nil, 80*time.Millisecond)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := w.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	newPath := filepath.Join(root, "renamed.txt")
+	if err := os.Rename(oldPath, newPath); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+
+	ev, _ := waitForMatchingEvent(t, w.Events(), 3*time.Second, func(e Event) bool {
+		return e.RelPath == "renamed.txt"
+	})
+	if ev.Kind != EventRename || ev.OldRelPath != "existing.txt" {
+		t.Fatalf("got event %+v, want EventRename from existing.txt -> renamed.txt", ev)
+	}
+}

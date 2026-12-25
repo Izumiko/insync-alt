@@ -170,6 +170,7 @@ func applyNotification(snap *Snapshot, notif ipc.Notification, activityLimit int
 			snap.Mappings[idx].Paused = true
 		} else if ev.State != "" {
 			snap.Mappings[idx].Paused = false
+			snap.Status.GlobalPaused = false
 		}
 		snap.Status.Mappings = cloneMappings(snap.Mappings)
 		snap.Status.State = aggregateDaemonState(snap.Status.GlobalPaused, snap.Mappings)

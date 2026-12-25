@@ -27,74 +27,7 @@ func newTrayController(
 	onQuit func(),
 ) (*trayController, error) {
 	tc := &trayController{vs: vs}
-
-	tc.menu = mygo.NewMenu([]*mygo.MenuItem{
-		{ID: "status", Label: "Disconnected", Disabled: true},
-		mygo.Separator(),
-		{
-			ID:    "panel",
-			Label: "Show Quick Panel",
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				if onShowPanel != nil {
-					onShowPanel()
-				}
-			},
-		},
-		{
-			ID:    "dashboard",
-			Label: "Open Dashboard",
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				if onOpenDashboard != nil {
-					onOpenDashboard(TabOverview)
-				}
-			},
-		},
-		mygo.Separator(),
-		{
-			ID:    "toggle_pause",
-			Label: "Pause All",
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				tc.togglePauseAll()
-			},
-		},
-		{
-			ID:       "conflicts",
-			Label:    "Conflicts (0)",
-			Disabled: true,
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				if onOpenDashboard != nil {
-					onOpenDashboard(TabConflicts)
-				}
-			},
-		},
-		{
-			ID:    "scan",
-			Label: "Scan Now",
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				tc.runClientAction(func(ctx context.Context) error {
-					return tc.vs.client.TriggerScan(ctx, "")
-				})
-			},
-		},
-		{
-			ID:       "retry",
-			Label:    "Retry Errors",
-			Disabled: true,
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				tc.runClientAction(tc.vs.client.RetryAll)
-			},
-		},
-		mygo.Separator(),
-		{
-			ID:    "quit",
-			Label: "Quit UI (syncd keeps running)",
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				if onQuit != nil {
-					onQuit()
-				}
-			},
-		},
-	})
+	tc.menu = newTrayMenu(tc, onShowPanel, onOpenDashboard, onQuit)
 
 	var initialSnap ipcclient.Snapshot
 	if vs.client != nil {
@@ -180,27 +113,110 @@ func (tc *trayController) runClientAction(fn func(context.Context) error) {
 	}()
 }
 
+func newTrayMenu(
+	tc *trayController,
+	onShowPanel func(),
+	onOpenDashboard func(int),
+	onQuit func(),
+) *mygo.Menu {
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{ID: "status", Label: "Disconnected", Disabled: true},
+		mygo.Separator(),
+		{
+			ID:    "panel",
+			Label: "Show Quick Panel",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if onShowPanel != nil {
+					onShowPanel()
+				}
+			},
+		},
+		{
+			ID:    "dashboard",
+			Label: "Open Dashboard",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if onOpenDashboard != nil {
+					onOpenDashboard(TabOverview)
+				}
+			},
+		},
+		mygo.Separator(),
+		{
+			ID:    "toggle_pause",
+			Label: "Pause All",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				tc.togglePauseAll()
+			},
+		},
+		{
+			ID:       "conflicts",
+			Label:    "Conflicts (0)",
+			Disabled: true,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if onOpenDashboard != nil {
+					onOpenDashboard(TabConflicts)
+				}
+			},
+		},
+		{
+			ID:    "scan",
+			Label: "Scan Now",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				tc.runClientAction(func(ctx context.Context) error {
+					return tc.vs.client.TriggerScan(ctx, "")
+				})
+			},
+		},
+		{
+			ID:       "retry",
+			Label:    "Retry Errors",
+			Disabled: true,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				tc.runClientAction(tc.vs.client.RetryAll)
+			},
+		},
+		mygo.Separator(),
+		{
+			ID:    "quit",
+			Label: "Quit UI (syncd keeps running)",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if onQuit != nil {
+					onQuit()
+				}
+			},
+		},
+	})
+}
+
 func (tc *trayController) sync(snap ipcclient.Snapshot) {
-	if tc.tray == nil || tc.menu == nil {
+	if tc.tray != nil {
+		state := effectiveState(snap)
+		pending := snap.PendingConflictCount()
+		hasConflicts := pending > 0
+
+		if state != tc.lastState || hasConflicts != tc.lastHasConflicts {
+			if err := tc.tray.SetIcon(StateIconPNG(state, pending), false); err == nil {
+				tc.lastState = state
+				tc.lastHasConflicts = hasConflicts
+			}
+		}
+
+		if tip := formatTrayToolTip(snap); tip != tc.lastTip {
+			tc.tray.SetToolTip(tip)
+			tc.lastTip = tip
+		}
+	}
+	tc.syncMenu(snap)
+}
+
+func (tc *trayController) syncMenu(snap ipcclient.Snapshot) {
+	if tc.menu == nil {
 		return
 	}
 	state := effectiveState(snap)
 	pending := snap.PendingConflictCount()
-	hasConflicts := pending > 0
 	friendly := friendlyState(snap)
-	connected := snap.Connected && tc.vs.client != nil
-
-	if state != tc.lastState || hasConflicts != tc.lastHasConflicts {
-		if err := tc.tray.SetIcon(StateIconPNG(state, pending), false); err == nil {
-			tc.lastState = state
-			tc.lastHasConflicts = hasConflicts
-		}
-	}
-
-	if tip := formatTrayToolTip(snap); tip != tc.lastTip {
-		tc.tray.SetToolTip(tip)
-		tc.lastTip = tip
-	}
+	connected := snap.Connected && tc.vs != nil && tc.vs.client != nil
 
 	if item := tc.menu.ItemByID("status"); item != nil {
 		item.SetLabel(friendly)
@@ -221,7 +237,7 @@ func (tc *trayController) sync(snap ipcclient.Snapshot) {
 		item.SetEnabled(connected)
 	}
 	if item := tc.menu.ItemByID("retry"); item != nil {
-		item.SetEnabled(connected && state == "degraded")
+		item.SetEnabled(connected && (state == "degraded" || state == "offline"))
 	}
 }
 

@@ -979,3 +979,96 @@ func TestConcurrentStartCloseNoRace(t *testing.T) {
 		}
 	}
 }
+
+func TestState_PerMappingNonPausedEventClearsGlobalPaused(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	clientConn, serverConn := net.Pipe()
+	srv := startMockConnServer(serverConn, func(req ipc.Request, _ *ipc.Codec) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{
+				State:        "paused",
+				GlobalPaused: true,
+				MappingCount: 1,
+				AccountCount: 1,
+			}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{ID: "a1", Provider: "webdav", Status: "active"}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{Mappings: []ipc.MappingInfo{{
+				ID:        "m1",
+				AccountID: "a1",
+				LocalRoot: "/tmp/sync",
+				Mode:      "two_way",
+				Paused:    true,
+				Status:    "paused",
+				CreatedAt: now,
+				UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		default:
+			return struct{}{}, nil
+		}
+	})
+	defer srv.close()
+
+	c := New(Options{
+		Endpoint:    "state-global-paused-clear",
+		NoAutostart: true,
+		Dial: func(context.Context, string) (*ipc.Client, error) {
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	defer func() { _ = c.Close() }()
+
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	initSnap := c.Snapshot()
+	if !initSnap.Status.GlobalPaused || initSnap.Status.State != "paused" {
+		t.Fatalf("initial snap GlobalPaused=%v State=%q, want true/paused", initSnap.Status.GlobalPaused, initSnap.Status.State)
+	}
+
+	// Resuming mapping m1 via per-mapping event must clear GlobalPaused and update aggregated State.
+	if err := srv.notify(ipc.EventStateChanged, ipc.StateChangedEvent{
+		MappingID:  "m1",
+		State:      "idle",
+		OccurredAt: now,
+	}); err != nil {
+		t.Fatalf("notify m1 idle: %v", err)
+	}
+	waitFor(t, 2*time.Second, "GlobalPaused cleared on idle mapping event", func() bool {
+		s := c.Snapshot()
+		return !s.Status.GlobalPaused && s.Status.State == "idle" && len(s.Mappings) == 1 && !s.Mappings[0].Paused
+	})
+
+	// Global pause event sets GlobalPaused, then an active degraded/offline mapping event clears it.
+	if err := srv.notify(ipc.EventStateChanged, ipc.StateChangedEvent{
+		MappingID:  "",
+		State:      "paused",
+		OccurredAt: now,
+	}); err != nil {
+		t.Fatalf("notify global paused: %v", err)
+	}
+	waitFor(t, 2*time.Second, "global paused applied", func() bool {
+		return c.Snapshot().Status.GlobalPaused
+	})
+
+	if err := srv.notify(ipc.EventStateChanged, ipc.StateChangedEvent{
+		MappingID:  "m1",
+		State:      "offline",
+		Error:      "dial failed",
+		OccurredAt: now,
+	}); err != nil {
+		t.Fatalf("notify m1 offline: %v", err)
+	}
+	waitFor(t, 2*time.Second, "offline mapping event clears GlobalPaused", func() bool {
+		s := c.Snapshot()
+		return !s.Status.GlobalPaused && s.Status.State == "offline" && s.Mappings[0].LastError == "dial failed"
+	})
+}

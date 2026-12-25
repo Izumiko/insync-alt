@@ -179,11 +179,11 @@ func effectiveState(snap ipcclient.Snapshot) string {
 	if !snap.Connected {
 		return "disconnected"
 	}
-	if snap.Status.GlobalPaused {
-		return "paused"
-	}
 	if st := strings.ToLower(strings.TrimSpace(snap.Status.State)); st != "" {
 		return st
+	}
+	if snap.Status.GlobalPaused {
+		return "paused"
 	}
 	return "idle"
 }

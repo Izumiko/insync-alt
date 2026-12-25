@@ -204,6 +204,9 @@ func (s *Server) handleSyncPauseAll(ctx context.Context, _ *connState, rawParams
 	if err := s.coord.PauseAll(ctx); err != nil {
 		return nil, nil, toRPCError(err)
 	}
+	if s.bus != nil {
+		s.bus.PublishState("", engine.StatePaused, "")
+	}
 	return struct{}{}, nil, nil
 }
 
@@ -214,6 +217,9 @@ func (s *Server) handleSyncResumeAll(ctx context.Context, _ *connState, rawParam
 	}
 	if err := s.store.SetSetting(ctx, "global_paused", "false"); err != nil {
 		return nil, nil, toRPCError(err)
+	}
+	if s.bus != nil {
+		s.bus.PublishState("", engine.StateIdle, "")
 	}
 	if err := s.coord.ResumeAll(ctx); err != nil {
 		return nil, nil, toRPCError(err, s.allAccountSecrets(ctx)...)

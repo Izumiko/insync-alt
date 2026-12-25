@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -556,6 +558,25 @@ func (s *Server) finalizeOAuth(p *pendingOAuth, res rcloneadapter.OAuthResult) (
 			if reloadErr := s.reloadAccountMappings(s.ctx, saved.ID); reloadErr != nil {
 				s.logger.Warn("reload mappings after oauth reauth failed", "account_id", saved.ID, "error", redactMessage(reloadErr.Error(), secrets...))
 			}
+		}
+		accountName := saved.DisplayName
+		if accountName == "" {
+			accountName = saved.ID
+		}
+		activityKind := "account_connected"
+		activityMsg := fmt.Sprintf("Connected %s account %s", saved.Provider, accountName)
+		if p.isReauth {
+			activityKind = "account_reauthed"
+			activityMsg = fmt.Sprintf("Reauthorized %s account %s", saved.Provider, accountName)
+		}
+		if savedEv, evErr := s.store.AppendActivity(dbCtx, state.ActivityEvent{
+			MappingID: "",
+			RelPath:   "",
+			Kind:      activityKind,
+			Message:   activityMsg,
+			CreatedAt: time.Now().UTC(),
+		}); evErr == nil && s.bus != nil {
+			s.bus.PublishActivity(savedEv)
 		}
 		s.recordOAuthComplete(p, saved, nil)
 	})

@@ -23,6 +23,9 @@ import (
 	"insync-alt/internal/backend"
 	"insync-alt/internal/backend/credentials"
 
+	dropboxsdk "github.com/dropbox/dropbox-sdk-go-unofficial/v6/dropbox"
+	dropboxauth "github.com/dropbox/dropbox-sdk-go-unofficial/v6/dropbox/auth"
+	onedriveapi "github.com/rclone/rclone/backend/onedrive/api"
 	webdavapi "github.com/rclone/rclone/backend/webdav/api"
 	rclonefs "github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
@@ -150,6 +153,28 @@ func TestBuildConfigValues(t *testing.T) {
 			"tenant":        "tenant-123",
 		}
 		assertMapEqual(t, cfg, want)
+	})
+
+	t.Run("onedrive falls back to stored DriveID/DriveType when mapping fields empty", func(t *testing.T) {
+		creds := credentials.Credentials{
+			TokenJSON: `{"access_token":"od-tok"}`,
+			DriveID:   "stored-drv-1",
+			DriveType: "personal",
+		}
+		cfg, err := BuildConfigValues("onedrive", creds, "", "")
+		if err != nil {
+			t.Fatalf("BuildConfigValues(onedrive stored drive) error: %v", err)
+		}
+		if cfg["drive_id"] != "stored-drv-1" || cfg["drive_type"] != "personal" {
+			t.Fatalf("expected stored drive fallback, got drive_id=%q drive_type=%q", cfg["drive_id"], cfg["drive_type"])
+		}
+		overrideCfg, err := BuildConfigValues("onedrive", creds, "explicit-drv-2", "business")
+		if err != nil {
+			t.Fatalf("BuildConfigValues(onedrive explicit drive) error: %v", err)
+		}
+		if overrideCfg["drive_id"] != "explicit-drv-2" || overrideCfg["drive_type"] != "business" {
+			t.Fatalf("expected mapping drive override, got drive_id=%q drive_type=%q", overrideCfg["drive_id"], overrideCfg["drive_type"])
+		}
 	})
 
 	t.Run("dropbox maps token and BYOCID oauth fields", func(t *testing.T) {
@@ -706,6 +731,41 @@ func TestMapError_AndParseRetryAfter(t *testing.T) {
 				err:         &webdavapi.Error{StatusCode: http.StatusTooManyRequests},
 				expectExact: 0,
 			},
+			{
+				name: "onedrive activityLimitReached",
+				err: func() error {
+					e := &onedriveapi.Error{}
+					e.ErrorInfo.Code = "activityLimitReached"
+					return e
+				}(),
+				expectExact: 0,
+			},
+			{
+				name: "onedrive throttledRequest",
+				err: func() error {
+					e := &onedriveapi.Error{}
+					e.ErrorInfo.Code = "throttledRequest"
+					return e
+				}(),
+				expectExact: 0,
+			},
+			{
+				name: "dropbox RateLimitAPIError value",
+				err: dropboxauth.RateLimitAPIError{
+					APIError: dropboxsdk.APIError{ErrorSummary: "too_many_requests"},
+					RateLimitError: &dropboxauth.RateLimitError{
+						RetryAfter: 7,
+					},
+				},
+				expectExact: 7 * time.Second,
+			},
+			{
+				name: "dropbox RateLimitAPIError pointer nil payload",
+				err: &dropboxauth.RateLimitAPIError{
+					APIError: dropboxsdk.APIError{ErrorSummary: "too_many_requests"},
+				},
+				expectExact: 0,
+			},
 		}
 
 		for _, tc := range rateLimitTests {
@@ -725,11 +785,151 @@ func TestMapError_AndParseRetryAfter(t *testing.T) {
 			})
 		}
 
+		providerSentinelTests := []struct {
+			name string
+			err  error
+			want error
+		}{
+			{
+				name: "onedrive InvalidAuthenticationToken",
+				err: func() error {
+					e := &onedriveapi.Error{}
+					e.ErrorInfo.Code = "InvalidAuthenticationToken"
+					return e
+				}(),
+				want: backend.ErrAuthRequired,
+			},
+			{
+				name: "onedrive unauthenticated",
+				err: func() error {
+					e := &onedriveapi.Error{}
+					e.ErrorInfo.Code = "unauthenticated"
+					return e
+				}(),
+				want: backend.ErrAuthRequired,
+			},
+			{
+				name: "onedrive accessDenied",
+				err: func() error {
+					e := &onedriveapi.Error{}
+					e.ErrorInfo.Code = "accessDenied"
+					return e
+				}(),
+				want: backend.ErrPermissionDenied,
+			},
+			{
+				name: "onedrive itemNotFound",
+				err: func() error {
+					e := &onedriveapi.Error{}
+					e.ErrorInfo.Code = "itemNotFound"
+					return e
+				}(),
+				want: backend.ErrNotFound,
+			},
+			{
+				name: "onedrive serviceNotAvailable",
+				err: func() error {
+					e := &onedriveapi.Error{}
+					e.ErrorInfo.Code = "serviceNotAvailable"
+					return e
+				}(),
+				want: backend.ErrTransient,
+			},
+			{
+				name: "onedrive generalException",
+				err: func() error {
+					e := &onedriveapi.Error{}
+					e.ErrorInfo.Code = "generalException"
+					return e
+				}(),
+				want: backend.ErrTransient,
+			},
+			{
+				name: "onedrive resourceModified",
+				err: func() error {
+					e := &onedriveapi.Error{}
+					e.ErrorInfo.Code = "resourceModified"
+					return e
+				}(),
+				want: backend.ErrTransient,
+			},
+			{
+				name: "dropbox AuthAPIError",
+				err: dropboxauth.AuthAPIError{
+					APIError:  dropboxsdk.APIError{ErrorSummary: "expired_access_token"},
+					AuthError: &dropboxauth.AuthError{Tagged: dropboxsdk.Tagged{Tag: dropboxauth.AuthErrorExpiredAccessToken}},
+				},
+				want: backend.ErrAuthRequired,
+			},
+			{
+				name: "dropbox AuthAPIError pointer",
+				err: &dropboxauth.AuthAPIError{
+					APIError:  dropboxsdk.APIError{ErrorSummary: "invalid_access_token"},
+					AuthError: &dropboxauth.AuthError{Tagged: dropboxsdk.Tagged{Tag: dropboxauth.AuthErrorInvalidAccessToken}},
+				},
+				want: backend.ErrAuthRequired,
+			},
+		}
+		for _, tc := range providerSentinelTests {
+			t.Run(tc.name, func(t *testing.T) {
+				got := mapError(tc.err)
+				if !errors.Is(got, tc.want) {
+					t.Fatalf("mapError(%v) = %v, want errors.Is(%v)", tc.err, got, tc.want)
+				}
+			})
+		}
+
 		unmapped := errors.New("some unrelated failure")
 		if got := mapError(unmapped); !errors.Is(got, unmapped) {
 			t.Fatalf("mapError(unmapped) = %v, want %v", got, unmapped)
 		}
 	})
+}
+
+func TestBuildRcloneConfigMap_ProvidesDriverDefaultsAndTokenCallback(t *testing.T) {
+	driverChecks := []struct {
+		driver       string
+		defaultKey   string
+		expectedDef  string
+		overrideKey  string
+		overrideVal  string
+	}{
+		{driver: "drive", defaultKey: "chunk_size", expectedDef: "8Mi", overrideKey: "skip_gdocs", overrideVal: "true"},
+		{driver: "onedrive", defaultKey: "region", expectedDef: "global", overrideKey: "chunk_size", overrideVal: "640Ki"},
+		{driver: "dropbox", defaultKey: "batch_mode", expectedDef: "sync", overrideKey: "chunk_size", overrideVal: "4Mi"},
+		{driver: "webdav", defaultKey: "vendor", expectedDef: "", overrideKey: "vendor", overrideVal: "nextcloud"},
+	}
+
+	for _, tc := range driverChecks {
+		t.Run(tc.driver, func(t *testing.T) {
+			ri, err := rclonefs.Find(tc.driver)
+			if err != nil {
+				t.Fatalf("fs.Find(%q): %v", tc.driver, err)
+			}
+			var updatedTokens []string
+			memMap := NewMemoryConfigMap(map[string]string{
+				tc.overrideKey: tc.overrideVal,
+			}, func(tok string) error {
+				updatedTokens = append(updatedTokens, tok)
+				return nil
+			})
+			cfgMap := buildRcloneConfigMap(ri, memMap)
+
+			if tc.expectedDef != "" {
+				if got, ok := cfgMap.Get(tc.defaultKey); !ok || got != tc.expectedDef {
+					t.Fatalf("%s default %q = (%q, %v), want (%q, true)", tc.driver, tc.defaultKey, got, ok, tc.expectedDef)
+				}
+			}
+			if got, ok := cfgMap.Get(tc.overrideKey); !ok || got != tc.overrideVal {
+				t.Fatalf("%s override %q = (%q, %v), want (%q, true)", tc.driver, tc.overrideKey, got, ok, tc.overrideVal)
+			}
+
+			cfgMap.Set("token", `{"access_token":"refreshed"}`)
+			if !slices.Equal(updatedTokens, []string{`{"access_token":"refreshed"}`}) {
+				t.Fatalf("%s token callback not invoked via configmap: %v", tc.driver, updatedTokens)
+			}
+		})
+	}
 }
 
 func assertMapEqual(t *testing.T, got, want map[string]string) {

@@ -1586,6 +1586,23 @@ func (s *executionSession) deleteBase(ctx context.Context, relPath string) error
 	return s.deps.batch.EnqueueDelete(ctx, s.mapping.ID, relPath)
 }
 
+func (s *executionSession) deleteBaseSubtree(ctx context.Context, rootRel string) error {
+	subtree := s.snapshotBaseSubtree(rootRel)
+	sawRoot := false
+	for _, entry := range subtree {
+		if entry.RelPath == rootRel {
+			sawRoot = true
+		}
+		if err := s.deleteBase(ctx, entry.RelPath); err != nil {
+			return err
+		}
+	}
+	if !sawRoot {
+		return s.deleteBase(ctx, rootRel)
+	}
+	return nil
+}
+
 func (s *executionSession) getBase(relPath string) (state.Entry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1601,10 +1618,11 @@ func (s *executionSession) appendActivity(ctx context.Context, relPath, kind, me
 		Message:   message,
 		CreatedAt: s.deps.now().UTC(),
 	}
-	if err := s.deps.store.AppendActivity(ctx, ev); err != nil {
+	saved, err := s.deps.store.AppendActivity(ctx, ev)
+	if err != nil {
 		return err
 	}
-	s.deps.bus.PublishActivity(ev)
+	s.deps.bus.PublishActivity(saved)
 	return nil
 }
 

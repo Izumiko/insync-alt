@@ -121,7 +121,7 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 			Message:   fmt.Sprintf("recovered from corrupt state database; previous database backed up to %s", filepath.Base(openRes.BackupPath)),
 			CreatedAt: time.Now().UTC(),
 		}
-		if err := store.AppendActivity(ctx, notice); err != nil {
+		if _, err := store.AppendActivity(ctx, notice); err != nil {
 			return fmt.Errorf("syncd: record corruption recovery activity: %w", err)
 		}
 	}

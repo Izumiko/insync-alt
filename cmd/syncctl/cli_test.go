@@ -564,10 +564,10 @@ func TestSyncctlFullWorkflow(t *testing.T) {
 	}
 
 	// 8. activity.list with --mapping, --limit, --offset.
-	if err := h.store.AppendActivity(context.Background(), state.ActivityEvent{MappingID: "map-1", RelPath: "a.txt", Kind: "info", Message: "event 1"}); err != nil {
+	if _, err := h.store.AppendActivity(context.Background(), state.ActivityEvent{MappingID: "map-1", RelPath: "a.txt", Kind: "info", Message: "event 1"}); err != nil {
 		t.Fatalf("AppendActivity 1: %v", err)
 	}
-	if err := h.store.AppendActivity(context.Background(), state.ActivityEvent{MappingID: "map-1", RelPath: "b.txt", Kind: "info", Message: "event 2"}); err != nil {
+	if _, err := h.store.AppendActivity(context.Background(), state.ActivityEvent{MappingID: "map-1", RelPath: "b.txt", Kind: "info", Message: "event 2"}); err != nil {
 		t.Fatalf("AppendActivity 2: %v", err)
 	}
 	out, _ = h.mustRun("activity", "list", "--mapping", "map-1", "--limit", "1", "--offset", "1", "--endpoint", h.endpoint, "--json")

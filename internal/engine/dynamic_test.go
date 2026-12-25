@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -546,5 +547,96 @@ func TestCoordinator_StartFailureClearsActorsAndStates(t *testing.T) {
 	}
 	if got := coord.MappingState("map-ok"); got != "" {
 		t.Fatalf("expected empty MappingState(map-ok) after failed Start, got %q", got)
+	}
+}
+
+func TestCoordinator_StatusUpdatePreservesConflictPolicyAndActivityCarriesID(t *testing.T) {
+	h := newTestHarness(t)
+	_, mp, drv := h.createAccountAndMapping("acc-1", "map-policy-race", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+	writeLocalFile(t, mp.LocalRoot, "hello.txt", "local version")
+	if _, err := drv.Upload(h.ctx, "hello.txt", strings.NewReader("remote version"), int64(len("remote version")), time.Now().UTC(), nil); err != nil {
+		t.Fatalf("drv.Upload: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var activeCount, maxActive atomic.Int64
+	blocker := &blockingListRemote{
+		RemoteStore: drv,
+		entered:     entered,
+		release:     release,
+		activeCount: &activeCount,
+		maxActive:   &maxActive,
+	}
+	blocker.blockOnce.Store(true)
+
+	coord := h.newCoordinator(func(opts *engine.Options) {
+		opts.StoreFactory = func(ctx context.Context, account state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
+			return blocker, nil
+		}
+	})
+	evCh, unsub := coord.ProgressBus().Subscribe()
+	defer unsub()
+
+	if err := coord.Start(h.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = coord.Stop(stopCtx)
+	}()
+
+	<-entered
+
+	// Concurrent config update while pass is mid-flight (changing ConflictPolicy from queue -> auto_rename
+	// and Status is still scanning -> resting transition to conflict must NOT revert ConflictPolicy!).
+	cur, err := h.store.GetMapping(h.ctx, mp.ID)
+	if err != nil {
+		t.Fatalf("GetMapping: %v", err)
+	}
+	cur.ConflictPolicy = state.PolicyAutoRename
+	if _, err := h.store.UpdateMapping(h.ctx, cur); err != nil {
+		t.Fatalf("UpdateMapping: %v", err)
+	}
+
+	close(release)
+	waitForState(t, coord, mp.ID, engine.StateConflict, 5*time.Second)
+
+	got, err := h.store.GetMapping(h.ctx, mp.ID)
+	if err != nil {
+		t.Fatalf("GetMapping after pass: %v", err)
+	}
+	if got.ConflictPolicy != state.PolicyAutoRename {
+		t.Fatalf("ConflictPolicy reverted to %q, want %q", got.ConflictPolicy, state.PolicyAutoRename)
+	}
+	if got.Status != engine.StateConflict {
+		t.Fatalf("Status = %q, want %q", got.Status, engine.StateConflict)
+	}
+
+	// Verify live EventActivityAdded carries Activity.ID > 0 matching persisted ActivityEvents.
+	var liveActs []state.ActivityEvent
+	deadline := time.After(2 * time.Second)
+	for len(liveActs) == 0 {
+		select {
+		case ev := <-evCh:
+			if ev.Type == engine.EventActivityAdded && ev.Activity != nil {
+				liveActs = append(liveActs, *ev.Activity)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for EventActivityAdded")
+		}
+	}
+	persisted, err := h.store.ListActivities(h.ctx, mp.ID, 10)
+	if err != nil || len(persisted) == 0 {
+		t.Fatalf("ListActivities = (%d, %v), want >= 1", len(persisted), err)
+	}
+	for _, act := range liveActs {
+		if act.ID <= 0 {
+			t.Fatalf("live EventActivityAdded has ID=%d, want > 0 (%+v)", act.ID, act)
+		}
+		if act.ID != persisted[0].ID {
+			t.Fatalf("live Activity.ID=%d != persisted ID=%d", act.ID, persisted[0].ID)
+		}
 	}
 }

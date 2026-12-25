@@ -139,7 +139,8 @@ func renderOverviewTab(vs *viewState) {
 		})
 
 		ui.Show(func() bool {
-			return effectiveState(vs.snapshot.Get()) == "degraded"
+			st := effectiveState(vs.snapshot.Get())
+			return st == "degraded" || st == "offline"
 		}, func() {
 			ui.PrimaryButton("Retry Errors").Disabled(func() bool {
 				snap := vs.snapshot.Get()

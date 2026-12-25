@@ -698,3 +698,45 @@ func TestOAuthService_PKCEVerifierForwarded(t *testing.T) {
 
 	assertNoRcloneConf(t, rcloneConfPath)
 }
+
+func TestOAuthService_SessionTimeoutReleasesPort(t *testing.T) {
+	vault, _, rcloneConfPath := openTestVault(t)
+	svc := NewOAuthService(vault)
+	svc.SetSessionTimeout(60 * time.Millisecond)
+
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve free port: %v", err)
+	}
+	addr := probe.Addr().String()
+	_ = probe.Close()
+
+	session, err := svc.StartOAuth(context.Background(), StartOAuthRequest{
+		AccountKey: "acct-timeout",
+		Provider:   "gdrive",
+		ListenAddr: addr,
+	})
+	if err != nil {
+		t.Fatalf("StartOAuth failed: %v", err)
+	}
+	if session.Mode != "loopback" {
+		t.Fatalf("session.Mode = %q, want loopback", session.Mode)
+	}
+
+	select {
+	case res := <-session.ResultCh:
+		if !errors.Is(res.Err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded on timeout, got %v", res.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for OAuth session expiration")
+	}
+
+	rebind, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("expected port %q to be released after session timeout: %v", addr, err)
+	}
+	_ = rebind.Close()
+
+	assertNoRcloneConf(t, rcloneConfPath)
+}
