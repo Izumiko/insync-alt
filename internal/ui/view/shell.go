@@ -37,6 +37,12 @@ func mainView(vs *viewState) func() {
 						vs.openDashboard(TabConflicts)
 					})
 				})
+				ui.SelectNamed(vs.themeMode, themeModes, friendlyThemeMode).
+					Label(func() string { return tr("header.theme_label") }).
+					Style(s.MinWidth(104)).
+					OnChange(func() {
+						vs.setTheme(vs.themeMode.Peek())
+					})
 				ui.Button(func() string {
 					return tr("header.lang_switch")
 				}).Label(func() string {

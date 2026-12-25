@@ -179,7 +179,7 @@ func TestLocaleSwitchInDashboardFlyoutAndTray(t *testing.T) {
 	waitUntil(t, 2*time.Second, "connected", client.Connected)
 	tt.Frame()
 
-	for _, want := range []string{"Overview", "Accounts & Mappings", "Selective Sync & Ignore", "Conflicts", "Up to date", "1 conflict", "中文"} {
+	for _, want := range []string{"Overview", "Accounts & Mappings", "Selective Sync & Ignore", "Conflicts", "Up to date", "1 conflict", "System", "中文"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected English text %q; texts=%v", want, tt.Texts())
 		}
@@ -191,7 +191,7 @@ func TestLocaleSwitchInDashboardFlyoutAndTray(t *testing.T) {
 	}
 	tt.Frame()
 
-	for _, want := range []string{"概览", "账号与映射", "选择性同步与忽略", "冲突与日志", "已同步", "1 个冲突", "EN", "全部暂停", "立即扫描", "正在传输"} {
+	for _, want := range []string{"概览", "账号与映射", "选择性同步与忽略", "冲突与日志", "已同步", "1 个冲突", "跟随系统", "EN", "全部暂停", "立即扫描", "正在传输"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected Chinese text %q; texts=%v", want, tt.Texts())
 		}
@@ -275,7 +275,7 @@ func TestLocaleSwitchInDashboardFlyoutAndTray(t *testing.T) {
 		t.Fatalf("click language switch back to English: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasExactText("Overview") || !tt.HasExactText("Conflict Center") || !tt.HasExactText("中文") {
+	if !tt.HasExactText("Overview") || !tt.HasExactText("Conflict Center") || !tt.HasExactText("System") || !tt.HasExactText("中文") {
 		t.Fatalf("expected English restored; texts=%v", tt.Texts())
 	}
 

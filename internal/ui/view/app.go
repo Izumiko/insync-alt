@@ -3,6 +3,7 @@ package view
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -26,10 +27,28 @@ func Run(ctx context.Context, opts Options) error {
 	mygo.App.SetName("insync-alt")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 
+	themeDir := defaultThemePrefDir()
+	if strings.TrimSpace(opts.InitialTheme) == "" && themeDir != "" {
+		opts.InitialTheme = loadThemePreferenceFromDir(themeDir)
+	}
+	opts.InitialTheme = normalizeThemeMode(opts.InitialTheme)
+	if opts.SetTheme == nil {
+		mygo.Theme.SetSource(mygo.ThemeSource(opts.InitialTheme))
+	}
+
 	var readyErr error
 	mygo.App.WhenReady(func() {
 		if opts.SetLocale == nil {
 			opts.SetLocale = mygo.App.SetLocale
+		}
+		if opts.SetTheme == nil {
+			opts.SetTheme = func(mode string) {
+				norm := normalizeThemeMode(mode)
+				mygo.Theme.SetSource(mygo.ThemeSource(norm))
+				if themeDir != "" {
+					_ = saveThemePreferenceToDir(themeDir, norm)
+				}
+			}
 		}
 		vs := newViewState(opts.Client, opts)
 
@@ -84,6 +103,7 @@ func Run(ctx context.Context, opts Options) error {
 			Hidden:    false,
 			Content:   ui.View(mainView(vs)),
 		})
+		_ = mainWin.SetIcon(AppIconPNG())
 		vs.mainWin = mainWin
 		mainWin.OnClose(func(e *mygo.CloseEvent) {
 			if !e.Quitting {

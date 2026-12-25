@@ -30,6 +30,8 @@ type Options struct {
 	OnQuit          func()
 	OnOpenDashboard func(tab int)
 	SetLocale       func(tag string)
+	InitialTheme    string
+	SetTheme        func(mode string)
 }
 
 type viewState struct {
@@ -38,6 +40,7 @@ type viewState struct {
 	mainWin    *mygo.Window
 	snapshot   *ui.Signal[ipcclient.Snapshot]
 	activeTab  *ui.Signal[int]
+	themeMode  *ui.Signal[string]
 	bannerErr  *ui.Signal[string]
 	bannerInfo *ui.Signal[string]
 	busy       *ui.Signal[bool]
@@ -53,6 +56,7 @@ func newViewState(client *ipcclient.Client, opts Options) *viewState {
 		opts:       opts,
 		snapshot:   ui.NewSignalFunc(initial, nil),
 		activeTab:  ui.NewSignal(TabOverview),
+		themeMode:  ui.NewSignal(normalizeThemeMode(opts.InitialTheme)),
 		bannerErr:  ui.NewSignal(""),
 		bannerInfo: ui.NewSignal(""),
 		busy:       ui.NewSignal(false),
@@ -184,6 +188,16 @@ func (vs *viewState) switchLocale() {
 		return
 	}
 	mygo.App.SetLocale(next)
+}
+
+func (vs *viewState) setTheme(mode string) {
+	norm := normalizeThemeMode(mode)
+	vs.themeMode.Set(norm)
+	if vs.opts.SetTheme != nil {
+		vs.opts.SetTheme(norm)
+		return
+	}
+	mygo.Theme.SetSource(mygo.ThemeSource(norm))
 }
 
 func effectiveState(snap ipcclient.Snapshot) string {

@@ -5,6 +5,10 @@
 
   "header.lang_switch": "中文",
   "header.lang_switch_label": "Switch language to Chinese",
+  "header.theme_label": "Theme",
+  "theme.system": "System",
+  "theme.light": "Light",
+  "theme.dark": "Dark",
 
   "tab.overview": "Overview",
   "tab.accounts": "Accounts & Mappings",

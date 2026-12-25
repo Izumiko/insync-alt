@@ -5,6 +5,10 @@
 
   "header.lang_switch": "EN",
   "header.lang_switch_label": "Switch language to English / 切换为英文",
+  "header.theme_label": "外观主题",
+  "theme.system": "跟随系统",
+  "theme.light": "浅色",
+  "theme.dark": "深色",
 
   "tab.overview": "概览",
   "tab.accounts": "账号与映射",

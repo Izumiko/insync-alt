@@ -2,6 +2,7 @@ package view
 
 import (
 	"bytes"
+	_ "embed"
 	"image"
 	"image/color"
 	"image/png"
@@ -9,6 +10,14 @@ import (
 	"strings"
 	"sync"
 )
+
+//go:embed assets/app_icon.png
+var appIconPNG []byte
+
+// AppIconPNG returns the 256x256 PNG application icon used for windows.
+func AppIconPNG() []byte {
+	return bytes.Clone(appIconPNG)
+}
 
 type iconCacheKey struct {
 	state        string

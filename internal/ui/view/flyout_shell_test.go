@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image/color"
 	"image/png"
 	"io"
 	"net"
@@ -166,6 +167,28 @@ func TestStateIconPNGProducesValidStateIcons(t *testing.T) {
 	}
 	if bytes.Equal(seen["syncing"], seen["paused"]) {
 		t.Fatalf("syncing and paused icons should differ")
+	}
+}
+
+func TestAppIconPNGValidAndTransparentCorners(t *testing.T) {
+	raw := AppIconPNG()
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("decode AppIconPNG: %v", err)
+	}
+	b := img.Bounds()
+	if b.Dx() != 256 || b.Dy() != 256 {
+		t.Fatalf("AppIconPNG dimensions = %dx%d, want 256x256", b.Dx(), b.Dy())
+	}
+	for _, pt := range [][2]int{{0, 0}, {255, 0}, {0, 255}, {255, 255}} {
+		c := color.NRGBAModel.Convert(img.At(pt[0], pt[1])).(color.NRGBA)
+		if c.A != 0 {
+			t.Fatalf("corner (%d,%d) alpha = %d, want 0 (transparent outside squircle)", pt[0], pt[1], c.A)
+		}
+	}
+	center := color.NRGBAModel.Convert(img.At(128, 128)).(color.NRGBA)
+	if center.A != 255 {
+		t.Fatalf("center (128,128) alpha = %d, want 255", center.A)
 	}
 }
 
