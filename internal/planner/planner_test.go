@@ -1965,3 +1965,833 @@ func TestPlanner_FinalReviewEdgeCases(t *testing.T) {
 		assertNoActionKind(t, res.Actions, planner.MoveRemote, planner.DeleteRemote)
 	})
 }
+
+func assertNeverMutatesRemote(t *testing.T, actions []planner.Action) {
+	t.Helper()
+	assertNoActionKind(
+		t,
+		actions,
+		planner.Upload,
+		planner.MkdirRemote,
+		planner.MoveRemote,
+		planner.DeleteRemote,
+		planner.AutoRenameRemoteConflict,
+	)
+}
+
+func TestPlanDownloadMode_AllTripleCases(t *testing.T) {
+	t0 := baseTime()
+	t1 := t0.Add(10 * time.Second)
+	t2 := t0.Add(20 * time.Second)
+
+	t.Run("rows 1-8 with DownloadDeleteLocal=false", func(t *testing.T) {
+		runPlan := func(policy string, base []state.Entry, local []watcher.LocalEntry, remote []backend.RemoteEntry) planner.PlanResult {
+			return planner.Plan(planner.PlanInput{
+				Mapping: state.Mapping{
+					ID:                  "map-1",
+					Mode:                state.ModeDownload,
+					DownloadDeleteLocal: false,
+					ConflictPolicy:      policy,
+				},
+				EffectiveConflictPolicy: policy,
+				Hostname:                "devbox",
+				Now:                     t2,
+				Base:                    base,
+				Local:                   local,
+				Remote:                  remote,
+			})
+		}
+
+		// Row 1: ~B, L, ~R -> 0 actions (local retained untouched).
+		r1 := runPlan(state.PolicyQueue, nil, []watcher.LocalEntry{
+			makeLocalDir("localdir", "ld1", t1),
+			makeLocalFile("localdir/note.txt", "lf1", 12, t1, "lh1"),
+		}, nil)
+		assertNeverMutatesRemote(t, r1.Actions)
+		if len(r1.Actions) != 0 {
+			t.Fatalf("row 1 (~B,L,~R) expected 0 actions, got %+v", r1.Actions)
+		}
+
+		// Row 2: ~B, ~L, R -> Download / MkdirLocal.
+		r2 := runPlan(state.PolicyQueue, nil, nil, []backend.RemoteEntry{
+			makeRemoteDir("remdir", "rd1", t1, "ed1"),
+			makeRemoteFile("remdir/file.txt", "rf1", 20, t1, "rh1", "e1"),
+		})
+		assertNeverMutatesRemote(t, r2.Actions)
+		if len(r2.Actions) != 2 || len(findActions(r2.Actions, planner.MkdirLocal, "remdir")) != 1 || len(findActions(r2.Actions, planner.Download, "remdir/file.txt")) != 1 {
+			t.Fatalf("row 2 (~B,~L,R) expected MkdirLocal + Download, got %+v", r2.Actions)
+		}
+
+		// Row 3: ~B, L, R -> MarkSynced on identical SHA/dirs, conflict otherwise.
+		r3Same := runPlan(state.PolicyQueue, nil, []watcher.LocalEntry{
+			makeLocalDir("shared", "d1", t1),
+			makeLocalFile("shared/same.txt", "f1", 10, t1, "hsame"),
+		}, []backend.RemoteEntry{
+			makeRemoteDir("shared", "rd1", t1, "ed1"),
+			makeRemoteFile("shared/same.txt", "r1", 10, t2, "hsame", "e1"),
+		})
+		assertNeverMutatesRemote(t, r3Same.Actions)
+		assertNoActionKind(t, r3Same.Actions, planner.Download, planner.RecordConflict)
+		if len(findActions(r3Same.Actions, planner.MarkSynced, "shared")) != 1 || len(findActions(r3Same.Actions, planner.MarkSynced, "shared/same.txt")) != 1 {
+			t.Fatalf("row 3 same SHA/dir expected MarkSynced, got %+v", r3Same.Actions)
+		}
+
+		r3DiffQ := runPlan(state.PolicyQueue, nil,
+			[]watcher.LocalEntry{makeLocalFile("diff.txt", "f1", 10, t1, "hl")},
+			[]backend.RemoteEntry{makeRemoteFile("diff.txt", "r1", 12, t2, "hr", "e1")},
+		)
+		assertNeverMutatesRemote(t, r3DiffQ.Actions)
+		if c := findActions(r3DiffQ.Actions, planner.RecordConflict, "diff.txt"); len(c) != 1 || c[0].ConflictKind != planner.ConflictLocalEditRemoteEdit {
+			t.Fatalf("row 3 diff queue expected RecordConflict, got %+v", r3DiffQ.Actions)
+		}
+
+		r3DiffAuto := runPlan(state.PolicyAutoRename, nil,
+			[]watcher.LocalEntry{makeLocalFile("diff.txt", "f1", 10, t1, "hl")},
+			[]backend.RemoteEntry{makeRemoteFile("diff.txt", "r1", 12, t2, "hr", "e1")},
+		)
+		assertNeverMutatesRemote(t, r3DiffAuto.Actions)
+		if len(findActions(r3DiffAuto.Actions, planner.AutoRenameLocalConflict, "diff.txt")) != 1 || len(findActions(r3DiffAuto.Actions, planner.Download, "diff.txt")) != 1 {
+			t.Fatalf("row 3 diff auto_rename expected AutoRenameLocalConflict + Download, got %+v", r3DiffAuto.Actions)
+		}
+
+		// Row 4: B, L, R.
+		// 4a: !lc && !rc -> 0 actions.
+		r4Clean := runPlan(state.PolicyQueue,
+			[]state.Entry{makeBaseFile("a.txt", "f1", "r1", 10, t0, "h0", "e0")},
+			[]watcher.LocalEntry{makeLocalFile("a.txt", "f1", 10, t0, "h0")},
+			[]backend.RemoteEntry{makeRemoteFile("a.txt", "r1", 10, t0, "h0", "e0")},
+		)
+		if len(r4Clean.Actions) != 0 {
+			t.Fatalf("row 4 (!lc && !rc) expected 0 actions, got %+v", r4Clean.Actions)
+		}
+
+		// 4b: lc && !rc -> 0 actions (local edit preserved untouched, old Base retained).
+		r4LocalEdit := runPlan(state.PolicyQueue,
+			[]state.Entry{makeBaseFile("a.txt", "f1", "r1", 10, t0, "h0", "e0")},
+			[]watcher.LocalEntry{makeLocalFile("a.txt", "f1", 18, t1, "hl")},
+			[]backend.RemoteEntry{makeRemoteFile("a.txt", "r1", 10, t0, "h0", "e0")},
+		)
+		assertNeverMutatesRemote(t, r4LocalEdit.Actions)
+		if len(r4LocalEdit.Actions) != 0 {
+			t.Fatalf("row 4 (lc && !rc) expected 0 actions keeping old Base, got %+v", r4LocalEdit.Actions)
+		}
+
+		// 4c: !lc && rc -> Download.
+		r4RemoteEdit := runPlan(state.PolicyQueue,
+			[]state.Entry{makeBaseFile("a.txt", "f1", "r1", 10, t0, "h0", "e0")},
+			[]watcher.LocalEntry{makeLocalFile("a.txt", "f1", 10, t0, "h0")},
+			[]backend.RemoteEntry{makeRemoteFile("a.txt", "r1", 22, t1, "hr", "e1")},
+		)
+		assertNeverMutatesRemote(t, r4RemoteEdit.Actions)
+		if len(findActions(r4RemoteEdit.Actions, planner.Download, "a.txt")) != 1 || len(r4RemoteEdit.Actions) != 1 {
+			t.Fatalf("row 4 (!lc && rc) expected Download, got %+v", r4RemoteEdit.Actions)
+		}
+
+		// 4d: lc && rc same SHA -> MarkSynced.
+		r4BothSame := runPlan(state.PolicyQueue,
+			[]state.Entry{makeBaseFile("a.txt", "f1", "r1", 10, t0, "h0", "e0")},
+			[]watcher.LocalEntry{makeLocalFile("a.txt", "f1", 18, t1, "hsame")},
+			[]backend.RemoteEntry{makeRemoteFile("a.txt", "r1", 18, t2, "hsame", "e1")},
+		)
+		assertNeverMutatesRemote(t, r4BothSame.Actions)
+		if len(findActions(r4BothSame.Actions, planner.MarkSynced, "a.txt")) != 1 || len(r4BothSame.Actions) != 1 {
+			t.Fatalf("row 4 (lc && rc same SHA) expected MarkSynced, got %+v", r4BothSame.Actions)
+		}
+
+		// 4e: lc && rc diff SHA -> conflict.
+		r4BothDiff := runPlan(state.PolicyQueue,
+			[]state.Entry{makeBaseFile("a.txt", "f1", "r1", 10, t0, "h0", "e0")},
+			[]watcher.LocalEntry{makeLocalFile("a.txt", "f1", 18, t1, "hl")},
+			[]backend.RemoteEntry{makeRemoteFile("a.txt", "r1", 22, t2, "hr", "e1")},
+		)
+		assertNeverMutatesRemote(t, r4BothDiff.Actions)
+		if c := findActions(r4BothDiff.Actions, planner.RecordConflict, "a.txt"); len(c) != 1 || c[0].ConflictKind != planner.ConflictLocalEditRemoteEdit {
+			t.Fatalf("row 4 (lc && rc diff) expected RecordConflict, got %+v", r4BothDiff.Actions)
+		}
+
+		// Row 5: B, L, ~R with DownloadDeleteLocal=false -> MarkSynced{Local: nil, Remote: nil, Base: b}; next pass (~B, L, ~R) -> 0 actions.
+		r5Keep := runPlan(state.PolicyQueue,
+			[]state.Entry{
+				makeBaseFile("clean.txt", "f1", "r1", 10, t0, "h0", "e0"),
+				makeBaseFile("edited.txt", "f2", "r2", 10, t0, "h1", "e1"),
+				makeBaseDir("dir", "d1", "rd1", t0),
+			},
+			[]watcher.LocalEntry{
+				makeLocalFile("clean.txt", "f1", 10, t0, "h0"),
+				makeLocalFile("edited.txt", "f2", 25, t1, "h-edited"),
+				makeLocalDir("dir", "d1", t0),
+			},
+			nil,
+		)
+		assertNeverMutatesRemote(t, r5Keep.Actions)
+		assertNoActionKind(t, r5Keep.Actions, planner.DeleteLocal, planner.RecordConflict)
+		if len(r5Keep.Actions) != 3 {
+			t.Fatalf("row 5 (DownloadDeleteLocal=false) expected 3 MarkSynced cleanup actions, got %+v", r5Keep.Actions)
+		}
+		for _, a := range r5Keep.Actions {
+			if a.Kind != planner.MarkSynced || a.Local != nil || a.Remote != nil || a.Base == nil {
+				t.Fatalf("row 5 (DownloadDeleteLocal=false) expected MarkSynced{Local:nil,Remote:nil,Base!=nil}, got %+v", a)
+			}
+		}
+		// Follow-up pass after Base cleared (~B, L, ~R) emits 0 actions.
+		r5Next := runPlan(state.PolicyQueue, nil, []watcher.LocalEntry{
+			makeLocalFile("clean.txt", "f1", 10, t0, "h0"),
+			makeLocalFile("edited.txt", "f2", 25, t1, "h-edited"),
+			makeLocalDir("dir", "d1", t0),
+		}, nil)
+		if len(r5Next.Actions) != 0 {
+			t.Fatalf("row 5 follow-up pass expected 0 actions, got %+v", r5Next.Actions)
+		}
+
+		// Row 6: B, ~L, R -> re-downloads missing local file/dir (never DeleteRemote or ConflictLocalDeleteRemoteEdit).
+		r6 := runPlan(state.PolicyQueue,
+			[]state.Entry{
+				makeBaseDir("dir", "d1", "rd1", t0),
+				makeBaseFile("dir/edited.txt", "f1", "r1", 10, t0, "h0", "e0"),
+			},
+			nil,
+			[]backend.RemoteEntry{
+				makeRemoteDir("dir", "rd1", t0, "ed1"),
+				makeRemoteFile("dir/edited.txt", "r1", 25, t1, "h-new", "e1"),
+			},
+		)
+		assertNeverMutatesRemote(t, r6.Actions)
+		assertNoActionKind(t, r6.Actions, planner.RecordConflict)
+		if len(findActions(r6.Actions, planner.MkdirLocal, "dir")) != 1 || len(findActions(r6.Actions, planner.Download, "dir/edited.txt")) != 1 {
+			t.Fatalf("row 6 (B,~L,R) expected MkdirLocal + Download, got %+v", r6.Actions)
+		}
+
+		// Row 7: B, ~L, ~R -> MarkSynced clears Base.
+		r7 := runPlan(state.PolicyQueue,
+			[]state.Entry{makeBaseFile("both_gone.txt", "f1", "r1", 10, t0, "h0", "e0")},
+			nil,
+			nil,
+		)
+		if len(r7.Actions) != 1 || r7.Actions[0].Kind != planner.MarkSynced || r7.Actions[0].Base == nil {
+			t.Fatalf("row 7 (B,~L,~R) expected MarkSynced cleanup, got %+v", r7.Actions)
+		}
+
+		// Row 8: ~B, ~L, ~R -> 0 actions.
+		r8 := runPlan(state.PolicyQueue, nil, nil, nil)
+		if len(r8.Actions) != 0 {
+			t.Fatalf("row 8 (~B,~L,~R) expected 0 actions, got %+v", r8.Actions)
+		}
+	})
+
+	t.Run("row 5 with DownloadDeleteLocal=true deletes clean and protects edited/local-only", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: true,
+				ConflictPolicy:      state.PolicyQueue,
+			},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Hostname:                "devbox",
+			Now:                     t2,
+			Base: []state.Entry{
+				makeBaseDir("clean_dir", "d1", "rd1", t0),
+				makeBaseFile("clean_dir/c.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				makeBaseFile("edited.txt", "f2", "r2", 10, t0, "h2", "e2"),
+				makeBaseDir("kept_dir", "d2", "rd2", t0),
+				makeBaseFile("kept_dir/synced.txt", "f3", "r3", 10, t0, "h3", "e3"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("clean_dir", "d1", t0),
+				makeLocalFile("clean_dir/c.txt", "f1", 10, t0, "h1"),
+				makeLocalFile("edited.txt", "f2", 22, t1, "h2-mod"),
+				makeLocalDir("kept_dir", "d2", t0),
+				makeLocalFile("kept_dir/synced.txt", "f3", 10, t0, "h3"),
+				makeLocalFile("kept_dir/local_only.txt", "f4", 5, t1, "h4"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		if len(findActions(res.Actions, planner.DeleteLocal, "clean_dir/c.txt")) != 1 ||
+			len(findActions(res.Actions, planner.DeleteLocal, "clean_dir")) != 1 {
+			t.Fatalf("expected DeleteLocal for clean_dir and clean_dir/c.txt, got %+v", res.Actions)
+		}
+		if len(findActions(res.Actions, planner.DeleteLocal, "kept_dir/synced.txt")) != 1 {
+			t.Fatalf("expected DeleteLocal for kept_dir/synced.txt, got %+v", res.Actions)
+		}
+		if len(findActions(res.Actions, planner.DeleteLocal, "kept_dir")) != 0 {
+			t.Fatalf("kept_dir has local_only.txt and must NOT be deleted, got %+v", res.Actions)
+		}
+		if c := findActions(res.Actions, planner.RecordConflict, "edited.txt"); len(c) != 1 || c[0].ConflictKind != planner.ConflictLocalEditRemoteDelete {
+			t.Fatalf("expected RecordConflict(local_edit_remote_delete) for edited.txt, got %+v", res.Actions)
+		}
+
+		resAuto := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: true,
+				ConflictPolicy:      state.PolicyAutoRename,
+			},
+			EffectiveConflictPolicy: state.PolicyAutoRename,
+			Hostname:                "devbox",
+			Now:                     t0,
+			Base:                    []state.Entry{makeBaseFile("edited.txt", "f2", "r2", 10, t0, "h2", "e2")},
+			Local:                   []watcher.LocalEntry{makeLocalFile("edited.txt", "f2", 22, t1, "h2-mod")},
+		})
+		assertNeverMutatesRemote(t, resAuto.Actions)
+		if len(findActions(resAuto.Actions, planner.AutoRenameLocalConflict, "edited.txt")) != 1 {
+			t.Fatalf("expected AutoRenameLocalConflict for edited.txt under auto_rename, got %+v", resAuto.Actions)
+		}
+	})
+}
+
+func TestPlanDownloadMode_MoveCorrelationNeverMutatesRemote(t *testing.T) {
+	t0 := baseTime()
+	t1 := t0.Add(10 * time.Second)
+
+	t.Run("remote file and dir moves emit MoveLocal without remote mutations", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{ID: "map-1", Mode: state.ModeDownload},
+			Now:     t1,
+			Base: []state.Entry{
+				makeBaseFile("a.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				makeBaseDir("docs", "d1", "rd1", t0),
+				makeBaseFile("docs/child.txt", "f2", "r2", 10, t0, "h2", "e2"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("a.txt", "f1", 10, t0, "h1"),
+				makeLocalDir("docs", "d1", t0),
+				makeLocalFile("docs/child.txt", "f2", 10, t0, "h2"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("b.txt", "r1", 10, t0, "h1", "e1-m"),
+				makeRemoteDir("archive", "rd1", t0, "ed1-m"),
+				makeRemoteFile("archive/child.txt", "r2", 20, t1, "h2-edited", "e2-m"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		assertNoActionKind(t, res.Actions, planner.RecordConflict)
+
+		mFile := findActions(res.Actions, planner.MoveLocal, "a.txt")
+		mDir := findActions(res.Actions, planner.MoveLocal, "docs")
+		dlChild := findActions(res.Actions, planner.Download, "archive/child.txt")
+		if len(mFile) != 1 || mFile[0].TargetRelPath != "b.txt" {
+			t.Fatalf("expected MoveLocal(a.txt -> b.txt), got %+v", res.Actions)
+		}
+		if len(mDir) != 1 || mDir[0].TargetRelPath != "archive" {
+			t.Fatalf("expected MoveLocal(docs -> archive), got %+v", res.Actions)
+		}
+		if len(findActions(res.Actions, planner.MoveLocal, "docs/child.txt")) != 0 {
+			t.Fatalf("child inside moved dir must not emit separate MoveLocal, got %+v", res.Actions)
+		}
+		if len(dlChild) != 1 || indexOfAction(res.Actions, planner.MoveLocal, "docs") >= indexOfAction(res.Actions, planner.Download, "archive/child.txt") {
+			t.Fatalf("expected MoveLocal(docs->archive) before Download(archive/child.txt), got %+v", res.Actions)
+		}
+	})
+
+	t.Run("local deleted old + remote moved emits Download/MkdirLocal (never DeleteRemote)", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{ID: "map-1", Mode: state.ModeDownload},
+			Now:     t1,
+			Base: []state.Entry{
+				makeBaseFile("old.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				makeBaseDir("old_dir", "d1", "rd1", t0),
+				makeBaseFile("old_dir/sub.txt", "f2", "r2", 10, t0, "h2", "e2"),
+				makeBaseDir("keep_dir", "d2", "rd2", t0),
+				makeBaseFile("keep_dir/deleted_locally.txt", "f3", "r3", 10, t0, "h3", "e3"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("keep_dir", "d2", t0),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("new.txt", "r1", 10, t0, "h1", "e1-m"),
+				makeRemoteDir("new_dir", "rd1", t0, "ed1-m"),
+				makeRemoteFile("new_dir/sub.txt", "r2", 10, t0, "h2", "e2-m"),
+				makeRemoteDir("moved_keep_dir", "rd2", t0, "ed2-m"),
+				makeRemoteFile("moved_keep_dir/deleted_locally.txt", "r3", 10, t0, "h3", "e3-m"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		assertNoActionKind(t, res.Actions, planner.RecordConflict)
+		if len(findActions(res.Actions, planner.Download, "new.txt")) != 1 ||
+			len(findActions(res.Actions, planner.MkdirLocal, "new_dir")) != 1 ||
+			len(findActions(res.Actions, planner.Download, "new_dir/sub.txt")) != 1 ||
+			len(findActions(res.Actions, planner.MoveLocal, "keep_dir")) != 1 ||
+			len(findActions(res.Actions, planner.Download, "moved_keep_dir/deleted_locally.txt")) != 1 {
+			t.Fatalf("expected Download/MkdirLocal/MoveLocal without DeleteRemote, got %+v", res.Actions)
+		}
+	})
+
+	t.Run("local move re-downloads missing old path and retains new local path (never MoveRemote)", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{ID: "map-1", Mode: state.ModeDownload},
+			Now:     t1,
+			Base: []state.Entry{
+				makeBaseFile("orig.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				makeBaseDir("origdir", "d1", "rd1", t0),
+				makeBaseFile("origdir/item.txt", "f2", "r2", 10, t0, "h2", "e2"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("moved_local.txt", "f1", 10, t0, "h1"),
+				makeLocalDir("moved_dir", "d1", t0),
+				makeLocalFile("moved_dir/item.txt", "f2", 10, t0, "h2"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("orig.txt", "r1", 10, t0, "h1", "e1"),
+				makeRemoteDir("origdir", "rd1", t0, "ed1"),
+				makeRemoteFile("origdir/item.txt", "r2", 10, t0, "h2", "e2"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		if len(findActions(res.Actions, planner.Download, "orig.txt")) != 1 ||
+			len(findActions(res.Actions, planner.MkdirLocal, "origdir")) != 1 ||
+			len(findActions(res.Actions, planner.Download, "origdir/item.txt")) != 1 {
+			t.Fatalf("expected re-download of orig paths, got %+v", res.Actions)
+		}
+		for _, a := range res.Actions {
+			if strings.HasPrefix(a.RelPath, "moved_") || strings.HasPrefix(a.TargetRelPath, "moved_") {
+				t.Fatalf("new local move paths must stay untouched, got %+v", res.Actions)
+			}
+		}
+	})
+
+	t.Run("remote move onto existing local file respects DownloadDeleteLocal=false", func(t *testing.T) {
+		base := []state.Entry{
+			makeBaseFile("a.txt", "f1", "r1", 10, t0, "h1", "e1"),
+			makeBaseFile("b.txt", "f2", "r2", 12, t0, "h2", "e2"),
+		}
+		local := []watcher.LocalEntry{
+			makeLocalFile("a.txt", "f1", 10, t0, "h1"),
+			makeLocalFile("b.txt", "f2", 12, t0, "h2"),
+		}
+		remote := []backend.RemoteEntry{
+			makeRemoteFile("b.txt", "r1", 10, t0, "h1", "e1-m"),
+		}
+
+		resKeep := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{ID: "map-1", Mode: state.ModeDownload, DownloadDeleteLocal: false},
+			Now:     t1,
+			Base:    base,
+			Local:   local,
+			Remote:  remote,
+		})
+		assertNeverMutatesRemote(t, resKeep.Actions)
+		assertNoActionKind(t, resKeep.Actions, planner.MoveLocal, planner.DeleteLocal)
+		if len(findActions(resKeep.Actions, planner.RecordConflict, "b.txt")) != 1 {
+			t.Fatalf("expected RecordConflict on b.txt when DownloadDeleteLocal=false, got %+v", resKeep.Actions)
+		}
+
+		resDel := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{ID: "map-1", Mode: state.ModeDownload, DownloadDeleteLocal: true},
+			Now:     t1,
+			Base:    base,
+			Local:   local,
+			Remote:  remote,
+		})
+		assertNeverMutatesRemote(t, resDel.Actions)
+		iDel := indexOfAction(resDel.Actions, planner.DeleteLocal, "b.txt")
+		iMove := indexOfAction(resDel.Actions, planner.MoveLocal, "a.txt")
+		if iDel < 0 || iMove < 0 || iDel >= iMove {
+			t.Fatalf("expected DeleteLocal(b.txt) before MoveLocal(a.txt->b.txt) when DownloadDeleteLocal=true, got %+v", resDel.Actions)
+		}
+	})
+
+	t.Run("local dir delete with surviving remote child never emits MkdirRemote", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: true,
+			},
+			Now: t1,
+			Base: []state.Entry{
+				makeBaseDir("proj", "d1", "rd1", t0),
+				makeBaseFile("proj/old.txt", "f1", "r1", 10, t0, "h1", "e1"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("proj", "d1", t0),
+				makeLocalFile("proj/old.txt", "f1", 10, t0, "h1"),
+			},
+			Remote: []backend.RemoteEntry{
+				// Remote dir omitted (e.g. partial listing) while remote child exists.
+				makeRemoteFile("proj/new.txt", "r2", 15, t1, "h2", "e2"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		if len(findActions(res.Actions, planner.DeleteLocal, "proj")) != 0 {
+			t.Fatalf("proj dir must not be deleted while proj/new.txt downloads into it, got %+v", res.Actions)
+		}
+		if len(findActions(res.Actions, planner.DeleteLocal, "proj/old.txt")) != 1 ||
+			len(findActions(res.Actions, planner.Download, "proj/new.txt")) != 1 {
+			t.Fatalf("expected DeleteLocal(proj/old.txt) + Download(proj/new.txt), got %+v", res.Actions)
+		}
+	})
+}
+
+func TestPlanDownloadMode_RemoteCaseCollisionNoRemoteMutation(t *testing.T) {
+	t0 := baseTime()
+	t1 := t0.Add(10 * time.Second)
+
+	t.Run("first pass auto_rename emits Download with TargetRelPath for file and MarkSynced for dir", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeDownload, ConflictPolicy: state.PolicyAutoRename},
+			EffectiveConflictPolicy: state.PolicyAutoRename,
+			CaseInsensitiveFS:       true,
+			Hostname:                "winbox",
+			Now:                     t0,
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("Report.txt", "r1", 10, t0, "h1", "e1"),
+				makeRemoteFile("report.txt", "r2", 12, t0, "h2", "e2"),
+				makeRemoteDir("Docs", "rd1", t0, "ed1"),
+				makeRemoteDir("docs", "rd2", t0, "ed2"),
+				makeRemoteFile("docs/inner.txt", "r3", 8, t0, "h3", "e3"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		assertNoActionKind(t, res.Actions, planner.AutoRenameLocalConflict, planner.RecordConflict)
+
+		dlPrimary := findActions(res.Actions, planner.Download, "Report.txt")
+		if len(dlPrimary) != 1 || dlPrimary[0].TargetRelPath != "" || dlPrimary[0].ConflictKind != "" {
+			t.Fatalf("expected normal Download for canonical Report.txt, got %+v", res.Actions)
+		}
+		dlSec := findActions(res.Actions, planner.Download, "report.txt")
+		if len(dlSec) != 1 ||
+			dlSec[0].TargetRelPath != "report (conflict winbox 2026-12-23 140509).txt" ||
+			dlSec[0].IsDir ||
+			dlSec[0].ConflictKind != planner.ConflictPathCaseCollision {
+			t.Fatalf("expected Download with TargetRelPath & ConflictPathCaseCollision for report.txt, got %+v", res.Actions)
+		}
+
+		if len(findActions(res.Actions, planner.MkdirLocal, "Docs")) != 1 {
+			t.Fatalf("expected MkdirLocal(Docs), got %+v", res.Actions)
+		}
+		msDir := findActions(res.Actions, planner.MarkSynced, "docs")
+		if len(msDir) != 1 || !msDir[0].IsDir ||
+			msDir[0].ConflictKind != planner.ConflictPathCaseCollision ||
+			msDir[0].Reason != "case_collision_auto_renamed" {
+			t.Fatalf("expected MarkSynced for secondary dir docs, got %+v", res.Actions)
+		}
+		if len(findActions(res.Actions, planner.Download, "docs/inner.txt")) != 0 {
+			t.Fatalf("child under collided dir docs must be skipped, got %+v", res.Actions)
+		}
+	})
+
+	t.Run("subsequent passes skip unchanged case_collision_ Base entries with or without RemoteID", func(t *testing.T) {
+		for _, syncState := range []string{"case_collision_auto_renamed", "case_collision_ignored", "case_collision_resolved"} {
+			for _, remoteID := range []string{"r2", ""} {
+				dirRemoteID := "rd2"
+				if remoteID == "" {
+					dirRemoteID = ""
+				}
+				secBaseFile := makeBaseFile("report.txt", "", remoteID, 12, t0, "h2", "e2")
+				secBaseFile.SyncState = syncState
+				secBaseDir := makeBaseDir("docs", "", dirRemoteID, t0)
+				secBaseDir.SyncState = syncState
+
+				primaryFileBase := makeBaseFile("Report.txt", "f1", "r1", 10, t0, "h1", "e1")
+				primaryDirBase := makeBaseDir("Docs", "d1", "rd1", t0)
+
+				res := planner.Plan(planner.PlanInput{
+					Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeDownload, ConflictPolicy: state.PolicyAutoRename},
+					EffectiveConflictPolicy: state.PolicyAutoRename,
+					CaseInsensitiveFS:       true,
+					Hostname:                "winbox",
+					Now:                     t1,
+					Base: []state.Entry{
+						primaryFileBase,
+						secBaseFile,
+						primaryDirBase,
+						secBaseDir,
+					},
+					Local: []watcher.LocalEntry{
+						makeLocalFile("Report.txt", "f1", 10, t0, "h1"),
+						makeLocalDir("Docs", "d1", t0),
+					},
+					Remote: []backend.RemoteEntry{
+						makeRemoteFile("Report.txt", "r1", 10, t0, "h1", "e1"),
+						makeRemoteFile("report.txt", remoteID, 12, t0, "h2", "e2"),
+						makeRemoteDir("Docs", "rd1", t0, "ed1"),
+						makeRemoteDir("docs", dirRemoteID, t0, "ed2"),
+						makeRemoteFile("docs/inner.txt", "r3", 8, t0, "h3", "e3"),
+					},
+				})
+				if len(res.Actions) != 0 {
+					t.Fatalf("syncState=%q remoteID=%q: expected 0 actions on unchanged second pass, got %+v", syncState, remoteID, res.Actions)
+				}
+			}
+		}
+	})
+
+	t.Run("secondary collision re-emits Download if remote version changes", func(t *testing.T) {
+		secBaseFile := makeBaseFile("report.txt", "", "r2", 12, t0, "h2", "e2")
+		secBaseFile.SyncState = "case_collision_auto_renamed"
+
+		res := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeDownload, ConflictPolicy: state.PolicyAutoRename},
+			EffectiveConflictPolicy: state.PolicyAutoRename,
+			CaseInsensitiveFS:       true,
+			Hostname:                "winbox",
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("Report.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				secBaseFile,
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("Report.txt", "f1", 10, t0, "h1"),
+				makeLocalFile("report (conflict winbox 2026-12-23 140509).txt", "fc1", 12, t0, "h2"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("Report.txt", "r1", 10, t0, "h1", "e1"),
+				makeRemoteFile("report.txt", "r2", 18, t1, "h2-updated", "e2-updated"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		dls := findActions(res.Actions, planner.Download, "report.txt")
+		if len(dls) != 1 || dls[0].TargetRelPath == "" || dls[0].ConflictKind != planner.ConflictPathCaseCollision {
+			t.Fatalf("expected updated secondary collision to re-emit Download with TargetRelPath, got %+v", res.Actions)
+		}
+	})
+
+	t.Run("queue policy emits RecordConflict and lowercase canonical local entry keeps priority", func(t *testing.T) {
+		resQ := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeDownload, ConflictPolicy: state.PolicyQueue},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			CaseInsensitiveFS:       true,
+			Hostname:                "winbox",
+			Now:                     t0,
+			Local: []watcher.LocalEntry{
+				makeLocalFile("report.txt", "f1", 10, t0, "h1"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("Report.txt", "r2", 12, t0, "h2", "e2"),
+				makeRemoteFile("report.txt", "r1", 10, t0, "h1", "e1"),
+			},
+		})
+		assertNeverMutatesRemote(t, resQ.Actions)
+		confs := findActions(resQ.Actions, planner.RecordConflict, "Report.txt")
+		if len(confs) != 1 || confs[0].ConflictKind != planner.ConflictPathCaseCollision {
+			t.Fatalf("expected RecordConflict(path_case_collision) for secondary Report.txt, got %+v", resQ.Actions)
+		}
+
+		// Subsequent pass once lowercase report.txt is synced and uppercase Report.txt is case_collision_ignored.
+		secBase := makeBaseFile("Report.txt", "", "r2", 12, t0, "h2", "e2")
+		secBase.SyncState = "case_collision_ignored"
+		resNext := planner.Plan(planner.PlanInput{
+			Mapping:                 state.Mapping{ID: "map-1", Mode: state.ModeDownload, ConflictPolicy: state.PolicyQueue},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			CaseInsensitiveFS:       true,
+			Hostname:                "winbox",
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("report.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				secBase,
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("report.txt", "f1", 10, t0, "h1"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("Report.txt", "r2", 12, t0, "h2", "e2"),
+				makeRemoteFile("report.txt", "r1", 10, t0, "h1", "e1"),
+			},
+		})
+		if len(resNext.Actions) != 0 {
+			t.Fatalf("expected 0 actions when lowercase primary is synced and uppercase secondary is case_collision_ignored, got %+v", resNext.Actions)
+		}
+	})
+}
+
+func TestPlanOptInSelectiveSync_FileAndFolderRules(t *testing.T) {
+	t0 := baseTime()
+	t1 := t0.Add(10 * time.Second)
+
+	t.Run("empty rules under SelectiveDefault=exclude emits 0 Download actions", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:               "map-1",
+				Mode:             state.ModeDownload,
+				SelectiveDefault: state.SelectiveDefaultExclude,
+			},
+			Now: t1,
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("Shared", "rd1", t0, "ed1"),
+				makeRemoteFile("Shared/a.pdf", "r1", 100, t0, "h1", "e1"),
+			},
+		})
+		if len(res.Actions) != 0 {
+			t.Fatalf("expected 0 actions when opt-in rules are empty, got %+v", res.Actions)
+		}
+	})
+
+	t.Run("single-file include downloads only that file and ancestor dir", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:               "map-1",
+				Mode:             state.ModeDownload,
+				SelectiveDefault: state.SelectiveDefaultExclude,
+			},
+			Now: t1,
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("Shared", "rd1", t0, "ed1"),
+				makeRemoteFile("Shared/a.pdf", "r1", 100, t0, "h1", "e1"),
+				makeRemoteFile("Shared/b.pdf", "r2", 200, t0, "h2", "e2"),
+				makeRemoteDir("Shared/OtherDir", "rd2", t0, "ed2"),
+				makeRemoteFile("Shared/OtherDir/c.txt", "r3", 50, t0, "h3", "e3"),
+			},
+			SelectiveRules: []state.SelectiveRule{
+				{RelPath: "Shared/a.pdf", Rule: state.SelectiveInclude},
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		if len(res.Actions) != 2 ||
+			len(findActions(res.Actions, planner.MkdirLocal, "Shared")) != 1 ||
+			len(findActions(res.Actions, planner.Download, "Shared/a.pdf")) != 1 {
+			t.Fatalf("expected only MkdirLocal(Shared) + Download(Shared/a.pdf), got %+v", res.Actions)
+		}
+	})
+
+	t.Run("folder include includes new children while nested exclude excludes subtree", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:               "map-1",
+				Mode:             state.ModeDownload,
+				SelectiveDefault: state.SelectiveDefaultExclude,
+			},
+			CaseInsensitiveFS: true,
+			Now:               t1,
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("Shared", "rd1", t0, "ed1"),
+				makeRemoteDir("Shared/TeamA", "rd2", t0, "ed2"),
+				makeRemoteFile("Shared/TeamA/new.md", "r1", 30, t1, "h1", "e1"),
+				makeRemoteDir("Shared/TeamA/Sub", "rd3", t0, "ed3"),
+				makeRemoteFile("Shared/TeamA/Sub/doc.txt", "r2", 40, t1, "h2", "e2"),
+				makeRemoteDir("Shared/TeamA/Archive", "rd4", t0, "ed4"),
+				makeRemoteFile("Shared/TeamA/Archive/old.zip", "r3", 99, t0, "h3", "e3"),
+				makeRemoteFile("Shared/Unselected.txt", "r4", 10, t0, "h4", "e4"),
+			},
+			SelectiveRules: []state.SelectiveRule{
+				{RelPath: "Shared/TeamA", Rule: state.SelectiveInclude},
+				{RelPath: "Shared/TeamA/Archive", Rule: state.SelectiveExclude},
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		if len(res.Actions) != 5 {
+			t.Fatalf("expected 5 actions (Shared, TeamA, new.md, Sub, doc.txt), got %+v", res.Actions)
+		}
+		for _, excluded := range []string{"Shared/TeamA/Archive", "Shared/TeamA/Archive/old.zip", "Shared/Unselected.txt"} {
+			if len(findActions(res.Actions, planner.Download, excluded)) != 0 || len(findActions(res.Actions, planner.MkdirLocal, excluded)) != 0 {
+				t.Fatalf("path %q should have been excluded, got %+v", excluded, res.Actions)
+			}
+		}
+	})
+}
+
+func TestPlanOptInSelectiveSync_PreexistingLocalUntouchedNoWarning(t *testing.T) {
+	t0 := baseTime()
+	t1 := t0.Add(10 * time.Second)
+	matcher := makeMatcher(t, "*.tmp")
+
+	t.Run("pre-existing local and ignored files without Base or explicit exclude stay untouched with 0 warnings", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:               "map-1",
+				Mode:             state.ModeDownload,
+				SelectiveDefault: state.SelectiveDefaultExclude,
+			},
+			Now: t1,
+			Base: []state.Entry{
+				makeBaseDir("Shared", "d1", "rd1", t0),
+				makeBaseFile("Shared/a.pdf", "f1", "r1", 10, t0, "h1", "e1"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("Shared", "d1", t0),
+				makeLocalFile("Shared/a.pdf", "f1", 10, t0, "h1"),
+				makeLocalFile("Shared/local_extra.txt", "f2", 15, t0, "h2"),
+				makeLocalFile("preexisting.txt", "f3", 20, t0, "h3"),
+				makeLocalDir("LocalNotes", "d2", t0),
+				makeLocalFile("LocalNotes/scratch.tmp", "f4", 5, t0, ""),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("Shared", "rd1", t0, "ed1"),
+				makeRemoteFile("Shared/a.pdf", "r1", 10, t0, "h1", "e1"),
+				makeRemoteFile("Shared/unwanted.pdf", "r2", 50, t0, "h5", "e5"),
+			},
+			SelectiveRules: []state.SelectiveRule{
+				{RelPath: "Shared/a.pdf", Rule: state.SelectiveInclude},
+			},
+			IgnoreMatcher:     matcher,
+			IgnoredLocalPaths: []string{"LocalNotes/.DS_Store", "Shared/local_ignore.tmp"},
+		})
+		if len(res.Actions) != 0 {
+			t.Fatalf("expected 0 actions (no DeleteLocal, no SkipUnsyncProtected, no Upload), got %+v", res.Actions)
+		}
+	})
+
+	t.Run("unchecking previously synced path triggers DeleteLocal (clean) or SkipUnsyncProtected (dirty)", func(t *testing.T) {
+		resClean := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:               "map-1",
+				Mode:             state.ModeDownload,
+				SelectiveDefault: state.SelectiveDefaultExclude,
+			},
+			Now: t1,
+			Base: []state.Entry{
+				makeBaseDir("Shared", "d1", "rd1", t0),
+				makeBaseFile("Shared/a.pdf", "f1", "r1", 10, t0, "h1", "e1"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("Shared", "d1", t0),
+				makeLocalFile("Shared/a.pdf", "f1", 10, t0, "h1"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("Shared", "rd1", t0, "ed1"),
+				makeRemoteFile("Shared/a.pdf", "r1", 10, t0, "h1", "e1"),
+			},
+		})
+		dels := findActions(resClean.Actions, planner.DeleteLocal, "")
+		if len(dels) != 2 || dels[0].RelPath != "Shared/a.pdf" || dels[1].RelPath != "Shared" {
+			t.Fatalf("expected bottom-up DeleteLocal for unchecked synced path, got %+v", resClean.Actions)
+		}
+
+		resDirty := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:               "map-1",
+				Mode:             state.ModeDownload,
+				SelectiveDefault: state.SelectiveDefaultExclude,
+			},
+			Now: t1,
+			Base: []state.Entry{
+				makeBaseDir("Shared", "d1", "rd1", t0),
+				makeBaseFile("Shared/a.pdf", "f1", "r1", 10, t0, "h1", "e1"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("Shared", "d1", t0),
+				makeLocalFile("Shared/a.pdf", "f1", 99, t1, "h1-dirty"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteDir("Shared", "rd1", t0, "ed1"),
+				makeRemoteFile("Shared/a.pdf", "r1", 10, t0, "h1", "e1"),
+			},
+		})
+		assertNoActionKind(t, resDirty.Actions, planner.DeleteLocal)
+		if len(findActions(resDirty.Actions, planner.SkipUnsyncProtected, "Shared")) != 1 {
+			t.Fatalf("expected SkipUnsyncProtected(Shared) when dirty synced path unchecked, got %+v", resDirty.Actions)
+		}
+	})
+
+	t.Run("explicit exclude rule over untracked local dir still emits SkipUnsyncProtected", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:               "map-1",
+				Mode:             state.ModeDownload,
+				SelectiveDefault: state.SelectiveDefaultExclude,
+			},
+			Now: t1,
+			Local: []watcher.LocalEntry{
+				makeLocalDir("Work", "d1", t0),
+				makeLocalFile("Work/draft.txt", "f1", 10, t1, "h1"),
+			},
+			SelectiveRules: []state.SelectiveRule{
+				{RelPath: "Work", Rule: state.SelectiveExclude},
+			},
+		})
+		assertNoActionKind(t, res.Actions, planner.DeleteLocal)
+		if len(findActions(res.Actions, planner.SkipUnsyncProtected, "Work")) != 1 {
+			t.Fatalf("expected SkipUnsyncProtected(Work) for explicit exclude rule, got %+v", res.Actions)
+		}
+	})
+}

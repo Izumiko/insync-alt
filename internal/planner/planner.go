@@ -42,7 +42,7 @@ func Plan(in PlanInput) PlanResult {
 	)
 
 	// Step 1: Filter ignored paths and selective-sync exclusions (enforcing unsync protection).
-	selEval := newSelectiveEvaluator(rules, in.CaseInsensitiveFS)
+	selEval := newSelectiveEvaluator(rules, in.Mapping.SelectiveDefault == state.SelectiveDefaultExclude, in.CaseInsensitiveFS)
 	var actions []Action
 
 	unsyncActs, excludedLocal, excludedBase := planSelectiveUnsync(
@@ -62,7 +62,7 @@ func Plan(in PlanInput) PlanResult {
 
 	// Step 3: Correlate moves/renames by LocalFileID and RemoteID, then match remaining paths.
 	reconcileActs := reconcileTrees(
-		mode, policy, in.Mapping.BackupDeleteRemote, in.CaseInsensitiveFS,
+		mode, policy, in.Mapping.BackupDeleteRemote, in.Mapping.DownloadDeleteLocal, in.CaseInsensitiveFS,
 		baseEntries, localEntries, remoteEntries, collidedRemoteExact, pending, alloc,
 	)
 	actions = append(actions, reconcileActs...)
@@ -232,13 +232,15 @@ func isIgnoredPath(matcher *ignore.Matcher, relPath string, isDir bool) bool {
 
 type selectiveEvaluator struct {
 	caseInsensitive bool
+	defaultExclude  bool
 	rulesByKey      map[string]state.SelectiveRule
 	includeKeys     []string
 }
 
-func newSelectiveEvaluator(rules []state.SelectiveRule, caseInsensitive bool) *selectiveEvaluator {
+func newSelectiveEvaluator(rules []state.SelectiveRule, defaultExclude bool, caseInsensitive bool) *selectiveEvaluator {
 	s := &selectiveEvaluator{
 		caseInsensitive: caseInsensitive,
+		defaultExclude:  defaultExclude,
 		rulesByKey:      make(map[string]state.SelectiveRule, len(rules)),
 	}
 	for _, r := range rules {
@@ -253,7 +255,7 @@ func newSelectiveEvaluator(rules []state.SelectiveRule, caseInsensitive bool) *s
 
 func (s *selectiveEvaluator) match(relPath string) (excluded bool, matchedRulePath string) {
 	if len(s.rulesByKey) == 0 {
-		return false, ""
+		return s.defaultExclude, ""
 	}
 	key := pathKey(relPath, s.caseInsensitive)
 	if r, ok := s.rulesByKey[key]; ok {
@@ -266,7 +268,7 @@ func (s *selectiveEvaluator) match(relPath string) (excluded bool, matchedRulePa
 			}
 		}
 	}
-	return false, ""
+	return s.defaultExclude, ""
 }
 
 func (s *selectiveEvaluator) hasIncludedDescendant(relPath string) bool {
@@ -306,7 +308,7 @@ func planSelectiveUnsync(
 ) (actions []Action, handledLocal map[string]bool, handledBase map[string]bool) {
 	handledLocal = make(map[string]bool)
 	handledBase = make(map[string]bool)
-	if len(sel.rulesByKey) == 0 {
+	if len(sel.rulesByKey) == 0 && !sel.defaultExclude {
 		return nil, handledLocal, handledBase
 	}
 
@@ -372,9 +374,13 @@ func planSelectiveUnsync(
 		}
 	}
 
+	isUnprotectedDefaultExclusion := func(relPath, rulePath string) bool {
+		return rulePath == "" && !hasBaseUnderRoot(unsyncRootFor(relPath, rulePath))
+	}
+
 	// Inspect all IgnoredLocalPaths falling under an excluded rule.
 	for _, ip := range ignoredLocalPaths {
-		if excl, rulePath := sel.isExcluded(ip, false); excl {
+		if excl, rulePath := sel.isExcluded(ip, false); excl && !isUnprotectedDefaultExclusion(ip, rulePath) {
 			markProtected(ip, rulePath, fmt.Sprintf("excluded folder contains ignored local file %q", ip))
 		}
 	}
@@ -387,6 +393,9 @@ func planSelectiveUnsync(
 			continue
 		}
 		handledLocal[l.RelPath] = true
+		if isUnprotectedDefaultExclusion(l.RelPath, rulePath) {
+			continue
+		}
 		if isIgnoredPath(matcher, l.RelPath, l.IsDir) {
 			markProtected(l.RelPath, rulePath, fmt.Sprintf("excluded folder contains ignored local file %q", l.RelPath))
 			continue
@@ -410,7 +419,7 @@ func planSelectiveUnsync(
 
 	// Check pending conflicts under excluded roots even if local entry is missing/changed.
 	for _, c := range pending.exact {
-		if excl, rulePath := sel.isExcluded(c.RelPath, false); excl {
+		if excl, rulePath := sel.isExcluded(c.RelPath, false); excl && !isUnprotectedDefaultExclusion(c.RelPath, rulePath) {
 			markProtected(c.RelPath, rulePath, fmt.Sprintf("excluded path %q has unresolved conflict", c.RelPath))
 		}
 	}
@@ -653,6 +662,7 @@ func reconcileTrees(
 	mode string,
 	policy string,
 	backupDeleteRemote bool,
+	downloadDeleteLocal bool,
 	caseInsensitiveFS bool,
 	base []state.Entry,
 	local []watcher.LocalEntry,
@@ -744,7 +754,7 @@ func reconcileTrees(
 
 	// Precompute which Base entries stayed at their exact path with matching IDs.
 	isLocalMovedFromBase := func(b state.Entry) (watcher.LocalEntry, bool) {
-		if b.LocalFileID == "" {
+		if mode == state.ModeDownload || b.LocalFileID == "" {
 			return watcher.LocalEntry{}, false
 		}
 		l, ok := localByID[b.LocalFileID]
@@ -1139,7 +1149,15 @@ func reconcileTrees(
 						survivingRemote[rAtNew.RelPath] = true
 						continue
 					}
-					if rAtNew.IsDir || !hasRemoteChanged(b, rAtNew, true) {
+					if mode == state.ModeDownload {
+						survivingLocal[rAtNew.RelPath] = true
+						survivingRemote[rAtNew.RelPath] = true
+						if rAtNew.IsDir {
+							actions = append(actions, Action{Kind: MkdirLocal, RelPath: rAtNew.RelPath, IsDir: true, Remote: copyRemote(rAtNew), Base: copyBase(b)})
+						} else {
+							actions = append(actions, Action{Kind: Download, RelPath: rAtNew.RelPath, Remote: copyRemote(rAtNew), Base: copyBase(b)})
+						}
+					} else if rAtNew.IsDir || !hasRemoteChanged(b, rAtNew, true) {
 						actions = append(actions, Action{Kind: DeleteRemote, RelPath: rAtNew.RelPath, IsDir: rAtNew.IsDir, Remote: copyRemote(rAtNew), Base: copyBase(b)})
 					} else {
 						survivingLocal[rAtNew.RelPath] = true
@@ -1178,7 +1196,7 @@ func reconcileTrees(
 					continue
 				}
 				lDest, destOccupied := localByKey[pathKey(rMoved.RelPath, caseInsensitiveFS)]
-				destFree := !destOccupied || freedLocal[lDest.RelPath] || isLocalDestFreed(lDest, baseByKey, localByKey, remoteByKey, freedLocal, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase)
+				destFree := !destOccupied || freedLocal[lDest.RelPath] || isLocalDestFreed(lDest, mode, downloadDeleteLocal, baseByKey, localByKey, remoteByKey, freedLocal, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase)
 				if destFree {
 					consumedBase[b.RelPath] = true
 					consumedLocal[lAtOld.RelPath] = true
@@ -1213,9 +1231,9 @@ func reconcileTrees(
 	)...)
 
 	// Step 3c: Correlate remaining file and directory moves (shallowest first to guard auto-rename cascades).
-	// Also note if any collided Remote entry held a Base.RemoteID so we don't mistakenly treat Base as deleted.
+	// Also note if any collided Remote entry held a Base.RemoteID or a recorded case_collision_* state so we don't mistakenly treat Base as deleted.
 	for _, b := range baseByDepth {
-		if b.RemoteID != "" && collidedRemoteExact[b.RelPath] {
+		if collidedRemoteExact[b.RelPath] && (b.RemoteID != "" || strings.HasPrefix(b.SyncState, "case_collision_")) {
 			consumedBase[b.RelPath] = true
 		}
 	}
@@ -1421,7 +1439,7 @@ func reconcileTrees(
 
 			lAtDest, destOccupied := localByKey[pathKey(rMoved.RelPath, caseInsensitiveFS)]
 			if destOccupied && !freedLocal[lAtDest.RelPath] && lAtDest.RelPath != b.RelPath {
-				if !isLocalDestFreed(lAtDest, baseByKey, localByKey, remoteByKey, freedLocal, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase) {
+				if !isLocalDestFreed(lAtDest, mode, downloadDeleteLocal, baseByKey, localByKey, remoteByKey, freedLocal, pending, caseInsensitiveFS, isLocalMovedFromBase, isRemoteMovedFromBase) {
 					consumedBase[b.RelPath] = true
 					consumedRemote[rMoved.RelPath] = true
 					if hasLOld {
@@ -1467,6 +1485,26 @@ func reconcileTrees(
 
 			if !hasLOld {
 				// Local deleted old path while remote moved it.
+				if mode == state.ModeDownload {
+					survivingLocal[rMoved.RelPath] = true
+					if rMoved.IsDir {
+						actions = append(actions, Action{
+							Kind:    MkdirLocal,
+							RelPath: rMoved.RelPath,
+							IsDir:   true,
+							Remote:  copyRemote(rMoved),
+							Base:    copyBase(b),
+						})
+					} else {
+						actions = append(actions, Action{
+							Kind:    Download,
+							RelPath: rMoved.RelPath,
+							Remote:  copyRemote(rMoved),
+							Base:    copyBase(b),
+						})
+					}
+					continue
+				}
 				rc := hasRemoteChanged(b, rMoved, true)
 				if !rc {
 					freedRemote[rMoved.RelPath] = true
@@ -1712,11 +1750,16 @@ func reconcileTrees(
 
 		var itemActs []Action
 		var blockDescendants bool
-		if mode == state.ModeBackup {
+		switch mode {
+		case state.ModeBackup:
 			itemActs, blockDescendants = planBackupTriple(
 				t.rel, policy, backupDeleteRemote, t.base, t.local, t.remote, alloc,
 			)
-		} else {
+		case state.ModeDownload:
+			itemActs, blockDescendants = planDownloadTriple(
+				t.rel, policy, downloadDeleteLocal, t.base, t.local, t.remote, alloc,
+			)
+		default:
 			itemActs, blockDescendants = planTwoWayTriple(
 				t.rel, policy, t.base, t.local, t.remote, alloc,
 			)
@@ -1725,7 +1768,15 @@ func reconcileTrees(
 			blockedTypeConflictDirs[t.rel] = true
 		}
 
+		localRemoved := false
+		remoteRemoved := false
 		for _, a := range itemActs {
+			if a.Kind == DeleteLocal || a.Kind == AutoRenameLocalConflict {
+				localRemoved = true
+			}
+			if a.Kind == DeleteRemote || a.Kind == AutoRenameRemoteConflict {
+				remoteRemoved = true
+			}
 			// Defer directory deletes until after all children are evaluated so surviving children prevent parent deletion.
 			if (a.Kind == DeleteLocal || a.Kind == DeleteRemote) && a.IsDir {
 				deferredDirDeletes = append(deferredDirDeletes, a)
@@ -1734,6 +1785,12 @@ func reconcileTrees(
 			markSurvivalFromAction(a, survivingLocal, survivingRemote)
 			recordStepActions([]Action{a})
 		}
+		if t.local != nil && !localRemoved {
+			survivingLocal[t.rel] = true
+		}
+		if t.remote != nil && !remoteRemoved {
+			survivingRemote[t.rel] = true
+		}
 	}
 
 	// Emit deferred directory deletes only when no surviving child remains on that side.
@@ -1741,7 +1798,7 @@ func reconcileTrees(
 	for _, d := range deferredDirDeletes {
 		if d.Kind == DeleteLocal {
 			if hasSurvivingDescendant(d.RelPath, survivingLocal, caseInsensitiveFS) {
-				if hasSurvivingDescendant(d.RelPath, survivingRemote, caseInsensitiveFS) && d.Local != nil {
+				if mode != state.ModeDownload && hasSurvivingDescendant(d.RelPath, survivingRemote, caseInsensitiveFS) && d.Local != nil {
 					actions = append(actions, Action{
 						Kind:    MkdirRemote,
 						RelPath: d.RelPath,
@@ -1838,6 +1895,8 @@ func isRemoteDestFreed(
 
 func isLocalDestFreed(
 	lAtDest watcher.LocalEntry,
+	mode string,
+	downloadDeleteLocal bool,
 	baseByKey map[string]state.Entry,
 	localByKey map[string]watcher.LocalEntry,
 	remoteByKey map[string]backend.RemoteEntry,
@@ -1874,6 +1933,9 @@ func isLocalDestFreed(
 			}
 			cur = lNext
 			continue
+		}
+		if mode == state.ModeDownload && !downloadDeleteLocal {
+			return false
 		}
 		if pending.hasPending(cur.RelPath, caseInsensitive) || pending.hasPendingAncestor(cur.RelPath, caseInsensitive) {
 			return false
@@ -2115,6 +2177,30 @@ func planMatchedFileDiff(
 			return []Action{{Kind: Upload, RelPath: relPath, Local: copyLocal(local), Remote: copyRemote(remote), Base: copyBase(base)}}
 		}
 		return nil
+	}
+
+	if mode == state.ModeDownload {
+		if !rc {
+			return nil
+		}
+		if !lc {
+			return []Action{{Kind: Download, RelPath: relPath, Local: copyLocal(local), Remote: copyRemote(remote), Base: copyBase(base)}}
+		}
+		if sameFileContent(local, remote) {
+			return []Action{{
+				Kind:    MarkSynced,
+				RelPath: relPath,
+				Reason:  "concurrent edits converged to identical SHA-256",
+				Local:   copyLocal(local),
+				Remote:  copyRemote(remote),
+				Base:    copyBase(base),
+			}}
+		}
+		return emitDownloadConflict(
+			relPath, ConflictLocalEditRemoteEdit,
+			"local and remote modified file with differing content",
+			policy, alloc, copyBase(base), copyLocal(local), copyRemote(remote),
+		)
 	}
 
 	if !lc && !rc {
@@ -2438,6 +2524,162 @@ func planBackupTriple(
 			Remote:        remote,
 			Base:          base,
 		}}, false
+
+	case base != nil && local == nil && remote == nil:
+		return []Action{{
+			Kind:    MarkSynced,
+			RelPath: relPath,
+			IsDir:   base.Kind == state.EntryKindDir,
+			Reason:  "deleted on both sides",
+			Base:    base,
+		}}, false
+	}
+	return nil, false
+}
+
+func planDownloadTriple(
+	relPath string,
+	policy string,
+	downloadDeleteLocal bool,
+	base *state.Entry,
+	local *watcher.LocalEntry,
+	remote *backend.RemoteEntry,
+	alloc *conflictNameAllocator,
+) ([]Action, bool) {
+	switch {
+	case base == nil && local != nil && remote == nil:
+		// Download invariant: local-only files or folders stay untouched locally and never upload.
+		return nil, false
+
+	case base == nil && local == nil && remote != nil:
+		if remote.IsDir {
+			return []Action{{Kind: MkdirLocal, RelPath: relPath, IsDir: true, Remote: remote}}, false
+		}
+		return []Action{{Kind: Download, RelPath: relPath, Remote: remote}}, false
+
+	case base == nil && local != nil && remote != nil:
+		if local.IsDir && remote.IsDir {
+			return []Action{{
+				Kind:    MarkSynced,
+				RelPath: relPath,
+				IsDir:   true,
+				Reason:  "directory already exists on both sides",
+				Local:   local,
+				Remote:  remote,
+			}}, false
+		}
+		if local.IsDir != remote.IsDir {
+			return emitDownloadConflict(
+				relPath, ConflictLocalEditRemoteEdit,
+				"initial directory vs file type conflict in download mode",
+				policy, alloc, nil, local, remote,
+			), true
+		}
+		if sameFileContent(*local, *remote) {
+			return []Action{{
+				Kind:    MarkSynced,
+				RelPath: relPath,
+				Reason:  "initial download files have identical SHA-256",
+				Local:   local,
+				Remote:  remote,
+			}}, false
+		}
+		return emitDownloadConflict(
+			relPath, ConflictLocalEditRemoteEdit,
+			"initial local file differs from remote download source",
+			policy, alloc, nil, local, remote,
+		), false
+
+	case base != nil && local != nil && remote != nil:
+		if local.IsDir && remote.IsDir {
+			if base.Kind != state.EntryKindDir || needsBaseMetadataRefresh(*base, *local, *remote) {
+				return []Action{{Kind: MarkSynced, RelPath: relPath, IsDir: true, Local: local, Remote: remote, Base: base}}, false
+			}
+			return nil, false
+		}
+		if local.IsDir != remote.IsDir {
+			localKindChanged := local.IsDir != (base.Kind == state.EntryKindDir)
+			remoteKindChanged := remote.IsDir != (base.Kind == state.EntryKindDir)
+			if remoteKindChanged && !localKindChanged {
+				acts := []Action{{Kind: DeleteLocal, RelPath: relPath, IsDir: local.IsDir, Local: local, Base: base}}
+				if remote.IsDir {
+					acts = append(acts, Action{Kind: MkdirLocal, RelPath: relPath, IsDir: true, Remote: remote, Base: base})
+				} else {
+					acts = append(acts, Action{Kind: Download, RelPath: relPath, Remote: remote, Base: base})
+				}
+				return acts, false
+			}
+			if !remote.IsDir && hasRemoteChanged(*base, *remote, false) {
+				return emitDownloadConflict(
+					relPath, ConflictLocalEditRemoteEdit,
+					"directory vs file type conflict in download mode",
+					policy, alloc, base, local, remote,
+				), true
+			}
+			// Only local changed type while remote remained unchanged: keep local untouched and retain Base.
+			return nil, true
+		}
+
+		lc := hasLocalChanged(*base, *local)
+		rc := hasRemoteChanged(*base, *remote, false)
+		if !lc && !rc {
+			if needsBaseMetadataRefresh(*base, *local, *remote) {
+				return []Action{{Kind: MarkSynced, RelPath: relPath, Local: local, Remote: remote, Base: base}}, false
+			}
+			return nil, false
+		}
+		if lc && !rc {
+			// Preserve local edit untouched without uploading; retain old Base for future remote-change conflict detection.
+			return nil, false
+		}
+		if !lc && rc {
+			return []Action{{Kind: Download, RelPath: relPath, Local: local, Remote: remote, Base: base}}, false
+		}
+		if sameFileContent(*local, *remote) {
+			return []Action{{
+				Kind:    MarkSynced,
+				RelPath: relPath,
+				Reason:  "concurrent edits converged to identical SHA-256",
+				Local:   local,
+				Remote:  remote,
+				Base:    base,
+			}}, false
+		}
+		return emitDownloadConflict(
+			relPath, ConflictLocalEditRemoteEdit,
+			"concurrent local and remote edit in download mode",
+			policy, alloc, base, local, remote,
+		), false
+
+	case base != nil && local != nil && remote == nil:
+		if !downloadDeleteLocal {
+			// Clear Base tracking row only while keeping local file/dir intact on disk.
+			return []Action{{
+				Kind:    MarkSynced,
+				RelPath: relPath,
+				IsDir:   base.Kind == state.EntryKindDir,
+				Reason:  "remote item deleted; preserving local copy in download mode",
+				Base:    base,
+			}}, false
+		}
+		if local.IsDir {
+			return []Action{{Kind: DeleteLocal, RelPath: relPath, IsDir: true, Local: local, Base: base}}, false
+		}
+		if !hasLocalChanged(*base, *local) {
+			return []Action{{Kind: DeleteLocal, RelPath: relPath, Local: local, Base: base}}, false
+		}
+		return emitDownloadConflict(
+			relPath, ConflictLocalEditRemoteDelete,
+			"local modified file that was deleted remotely",
+			policy, alloc, base, local, nil,
+		), false
+
+	case base != nil && local == nil && remote != nil:
+		// Local is missing previously downloaded item -> re-download from remote.
+		if remote.IsDir {
+			return []Action{{Kind: MkdirLocal, RelPath: relPath, IsDir: true, Remote: remote, Base: base}}, false
+		}
+		return []Action{{Kind: Download, RelPath: relPath, Remote: remote, Base: base}}, false
 
 	case base != nil && local == nil && remote == nil:
 		return []Action{{

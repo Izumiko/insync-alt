@@ -13,10 +13,14 @@ import (
 )
 
 func effectiveSyncMode(m state.Mapping) string {
-	if m.Mode == state.ModeBackup {
+	switch m.Mode {
+	case state.ModeBackup:
 		return state.ModeBackup
+	case state.ModeDownload:
+		return state.ModeDownload
+	default:
+		return state.ModeTwoWay
 	}
-	return state.ModeTwoWay
 }
 
 func effectiveConflictPolicy(in PlanInput) string {
@@ -197,9 +201,9 @@ func resolveRemoteCaseCollisions(
 		return remote, nil, collidedExact, collidedDirs
 	}
 
-	baseExact := make(map[string]bool, len(base))
+	baseExactEntry := make(map[string]state.Entry, len(base))
 	for _, b := range base {
-		baseExact[b.RelPath] = true
+		baseExactEntry[b.RelPath] = b
 	}
 	localExact := make(map[string]bool, len(local))
 	for _, l := range local {
@@ -244,10 +248,10 @@ func resolveRemoteCaseCollisions(
 			continue
 		}
 
-		// Elect canonical primary: prefer exact Base match, then exact Local match, then lexicographical RelPath.
+		// Elect canonical primary: prefer exact canonical Base match, then exact Local match, then lexicographical RelPath.
 		slices.SortFunc(group, func(a, b backend.RemoteEntry) int {
-			pa := collisionPriority(a.RelPath, baseExact, localExact)
-			pb := collisionPriority(b.RelPath, baseExact, localExact)
+			pa := collisionPriority(a.RelPath, baseExactEntry, localExact)
+			pb := collisionPriority(b.RelPath, baseExactEntry, localExact)
 			if pa != pb {
 				return pa - pb
 			}
@@ -268,6 +272,9 @@ func resolveRemoteCaseCollisions(
 			if sec.IsDir {
 				collidedDirs[sec.RelPath] = true
 			}
+			if isUnderDirSet(sec.RelPath, collidedDirs) {
+				continue
+			}
 			// In backup mode, remote-only extra casings are left untouched on remote without downloading or conflicting.
 			if mode == state.ModeBackup {
 				continue
@@ -275,8 +282,37 @@ func resolveRemoteCaseCollisions(
 			if pending.hasPending(sec.RelPath, false) || pending.hasPendingAncestor(sec.RelPath, false) {
 				continue
 			}
+			if mode == state.ModeDownload {
+				if b, ok := baseExactEntry[sec.RelPath]; ok && strings.HasPrefix(b.SyncState, "case_collision_") && !hasRemoteChanged(b, sec, false) {
+					continue
+				}
+			}
 			reason := fmt.Sprintf("case collision with %q on case-insensitive filesystem", primary.RelPath)
 			if policy == state.PolicyAutoRename {
+				if mode == state.ModeDownload {
+					if sec.IsDir {
+						actions = append(actions, Action{
+							Kind:         MarkSynced,
+							RelPath:      sec.RelPath,
+							IsDir:        true,
+							ConflictKind: ConflictPathCaseCollision,
+							Reason:       "case_collision_auto_renamed",
+							Remote:       copyRemote(sec),
+						})
+					} else {
+						target := alloc.nextLocalConflictName(sec.RelPath)
+						actions = append(actions, Action{
+							Kind:          Download,
+							RelPath:       sec.RelPath,
+							TargetRelPath: target,
+							IsDir:         false,
+							ConflictKind:  ConflictPathCaseCollision,
+							Reason:        reason,
+							Remote:        copyRemote(sec),
+						})
+					}
+					continue
+				}
 				target := alloc.nextLocalConflictName(sec.RelPath)
 				actions = append(actions, Action{
 					Kind:          AutoRenameLocalConflict,
@@ -306,12 +342,15 @@ func resolveRemoteCaseCollisions(
 	return kept, actions, collidedExact, collidedDirs
 }
 
-func collisionPriority(relPath string, baseExact, localExact map[string]bool) int {
-	if baseExact[relPath] {
+func collisionPriority(relPath string, baseExact map[string]state.Entry, localExact map[string]bool) int {
+	if b, ok := baseExact[relPath]; ok && !strings.HasPrefix(b.SyncState, "case_collision_") {
 		return 0
 	}
 	if localExact[relPath] {
 		return 1
+	}
+	if _, ok := baseExact[relPath]; ok {
+		return 3
 	}
 	return 2
 }
@@ -425,6 +464,21 @@ func emitTwoWayConflict(
 	default:
 		return nil
 	}
+}
+
+// emitDownloadConflict shares two-way local-copy conflict generation; executor suppresses
+// remote upload of conflict copies when mapping mode is download.
+func emitDownloadConflict(
+	relPath string,
+	conflictKind string,
+	reason string,
+	policy string,
+	alloc *conflictNameAllocator,
+	base *state.Entry,
+	local *watcher.LocalEntry,
+	remote *backend.RemoteEntry,
+) []Action {
+	return emitTwoWayConflict(relPath, conflictKind, reason, policy, alloc, base, local, remote)
 }
 
 func emitBackupConflict(
