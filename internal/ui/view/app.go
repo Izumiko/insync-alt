@@ -3,6 +3,7 @@ package view
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -27,26 +28,67 @@ func Run(ctx context.Context, opts Options) error {
 	mygo.App.SetName("insync-alt")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 
-	themeDir := defaultThemePrefDir()
-	if strings.TrimSpace(opts.InitialTheme) == "" && themeDir != "" {
-		opts.InitialTheme = loadThemePreferenceFromDir(themeDir)
+	configDir := defaultUIConfigDir()
+	cfgStore := newUIConfigStore(configDir)
+	cfg := loadUIConfigFromDir(configDir)
+
+	if strings.TrimSpace(opts.InitialTheme) == "" && configDir != "" {
+		opts.InitialTheme = cfg.Theme
 	}
 	opts.InitialTheme = normalizeThemeMode(opts.InitialTheme)
 	if opts.SetTheme == nil {
 		mygo.Theme.SetSource(mygo.ThemeSource(opts.InitialTheme))
 	}
 
+	// Latch mygo's internal fromEnv flag during startup so SetLocale never writes a
+	// separate <PathUserData>/locale file; config.json owns both locale and theme.
+	userEnvLocale := strings.TrimSpace(os.Getenv("MYGO_LOCALE")) != ""
+	syntheticEnvLocale := false
+	resetLocaleToSystem := false
+	if opts.SetLocale == nil && !userEnvLocale {
+		if cfg.Locale != "" {
+			_ = os.Setenv("MYGO_LOCALE", cfg.Locale)
+			syntheticEnvLocale = true
+		} else {
+			_ = os.Setenv("MYGO_LOCALE", LocaleEn)
+			syntheticEnvLocale = true
+			resetLocaleToSystem = true
+		}
+	}
+	envCleaned := false
+	cleanupSyntheticEnv := func() {
+		if syntheticEnvLocale && !envCleaned {
+			_ = os.Unsetenv("MYGO_LOCALE")
+			envCleaned = true
+		}
+	}
+	defer cleanupSyntheticEnv()
+
 	var readyErr error
 	mygo.App.WhenReady(func() {
+		cleanupSyntheticEnv()
 		if opts.SetLocale == nil {
-			opts.SetLocale = mygo.App.SetLocale
+			if resetLocaleToSystem {
+				mygo.App.SetLocale("")
+			}
+			opts.SetLocale = func(tag string) {
+				norm := normalizeLocalePreference(tag)
+				mygo.App.SetLocale(norm)
+				if !userEnvLocale && configDir != "" {
+					_ = cfgStore.update(func(c *uiConfig) {
+						c.Locale = norm
+					})
+				}
+			}
 		}
 		if opts.SetTheme == nil {
 			opts.SetTheme = func(mode string) {
 				norm := normalizeThemeMode(mode)
 				mygo.Theme.SetSource(mygo.ThemeSource(norm))
-				if themeDir != "" {
-					_ = saveThemePreferenceToDir(themeDir, norm)
+				if configDir != "" {
+					_ = cfgStore.update(func(c *uiConfig) {
+						c.Theme = norm
+					})
 				}
 			}
 		}

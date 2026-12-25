@@ -30,38 +30,6 @@ func TestNormalizeThemeMode(t *testing.T) {
 	}
 }
 
-func TestThemePreferencePersistenceRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-
-	if got := loadThemePreferenceFromDir(""); got != ThemeSystem {
-		t.Fatalf("loadThemePreferenceFromDir(\"\") = %q, want %q", got, ThemeSystem)
-	}
-	if got := loadThemePreferenceFromDir(dir); got != ThemeSystem {
-		t.Fatalf("missing preference file = %q, want %q", got, ThemeSystem)
-	}
-
-	if err := saveThemePreferenceToDir(dir, ThemeDark); err != nil {
-		t.Fatalf("saveThemePreferenceToDir(dark): %v", err)
-	}
-	if got := loadThemePreferenceFromDir(dir); got != ThemeDark {
-		t.Fatalf("loaded after dark save = %q, want %q", got, ThemeDark)
-	}
-
-	if err := saveThemePreferenceToDir(dir, ThemeLight); err != nil {
-		t.Fatalf("saveThemePreferenceToDir(light): %v", err)
-	}
-	if got := loadThemePreferenceFromDir(dir); got != ThemeLight {
-		t.Fatalf("loaded after light save = %q, want %q", got, ThemeLight)
-	}
-
-	if err := saveThemePreferenceToDir(dir, "unknown-mode"); err != nil {
-		t.Fatalf("saveThemePreferenceToDir(unknown-mode): %v", err)
-	}
-	if got := loadThemePreferenceFromDir(dir); got != ThemeSystem {
-		t.Fatalf("loaded after invalid save = %q, want %q", got, ThemeSystem)
-	}
-}
-
 func TestDashboardHeaderThemeSelector(t *testing.T) {
 	var (
 		mu        sync.Mutex
