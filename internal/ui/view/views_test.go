@@ -208,9 +208,11 @@ func TestAccountsTab_AddWebDAVAndClearSecrets(t *testing.T) {
 	}
 
 	waitUntil(t, 2*time.Second, "account.add_webdav and dialog close", func() bool {
+		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return gotDAV != nil && len(h.client.Snapshot().Accounts) == 1
+		done := gotDAV != nil
+		mu.Unlock()
+		return done && !h.vs.busy.Peek() && len(h.vs.snapshot.Peek().Accounts) == 1
 	})
 	h.tt.Frame()
 
@@ -358,9 +360,11 @@ func TestAccountsTab_OAuthManualFlowAndBYOCID(t *testing.T) {
 	}
 
 	waitUntil(t, 2*time.Second, "complete_oauth finished", func() bool {
+		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return gotComplete != nil && len(h.client.Snapshot().Accounts) == 1
+		done := gotComplete != nil
+		mu.Unlock()
+		return done && !h.vs.busy.Peek() && len(h.vs.snapshot.Peek().Accounts) == 1
 	})
 	h.tt.Frame()
 
@@ -538,9 +542,11 @@ func TestMappingsTab_CreateBackupMappingWithDirectoryPickerAndRemoteBrowser(t *t
 	}
 
 	waitUntil(t, 2*time.Second, "mapping.create completed", func() bool {
+		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return gotCreate != nil && len(h.client.Snapshot().Mappings) == 1
+		done := gotCreate != nil
+		mu.Unlock()
+		return done && !h.vs.busy.Peek() && len(h.vs.snapshot.Peek().Mappings) == 1
 	})
 	h.tt.Frame()
 
@@ -691,9 +697,11 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 	}
 
 	waitUntil(t, 2*time.Second, "selective_sync.set RPC", func() bool {
+		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return savedSelective != nil
+		done := savedSelective != nil
+		mu.Unlock()
+		return done && !h.vs.busy.Peek()
 	})
 	h.tt.Frame()
 
@@ -1165,8 +1173,9 @@ func TestAccountsTab_WebDAVReauthPreservesVendor(t *testing.T) {
 	waitUntil(t, 2*time.Second, "account.reauth completed", func() bool {
 		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return gotReauth != nil
+		done := gotReauth != nil
+		mu.Unlock()
+		return done && !h.vs.busy.Peek()
 	})
 	mu.Lock()
 	r := gotReauth
