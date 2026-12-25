@@ -966,6 +966,7 @@ func (w *Watcher) recordCreate(relPath string, isDir bool, now time.Time) {
 	if err == nil && fid != "" {
 		if match := w.consumeMatchingPendingDelete(relPath, isDir, fid); match != nil {
 			w.knownFileID[relPath] = fid
+			w.suppressedDeletes[match.relPath] = now.Add(2 * w.debounce)
 			if match.createdInWindow {
 				w.pending[relPath] = &pendingItem{
 					relPath:         relPath,
@@ -1110,10 +1111,13 @@ func (w *Watcher) recordDelete(relPath string, isDir bool, fid string, now time.
 		if w.rewriteRenameToOldDelete(p, fid, isDir, now) {
 			return
 		}
+		wasDelete := p.kind == EventDelete
 		p.oldRelPath = ""
 		p.kind = EventDelete
 		p.isDir = p.isDir || isDir
-		p.deletedFileID = fid
+		if fid != "" || !wasDelete {
+			p.deletedFileID = fid
+		}
 		p.phase = phaseDebounce
 		p.readyAt = now.Add(w.debounce)
 		return

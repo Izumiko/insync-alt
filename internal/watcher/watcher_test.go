@@ -1032,6 +1032,166 @@ func TestWatcher_PendingRenameVanishAndSubdirDelete(t *testing.T) {
 		}
 	})
 
+	t.Run("deterministic_duplicate_move_self_after_create", func(t *testing.T) {
+		root := t.TempDir()
+		debounce := 100 * time.Millisecond
+		w, err := New(root, nil, debounce)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = w.Close() })
+
+		ctx := context.Background()
+		drainEvents := func() []Event {
+			var out []Event
+			for {
+				select {
+				case ev := <-w.eventsCh:
+					out = append(out, ev)
+				default:
+					return out
+				}
+			}
+		}
+
+		// Part A: normal rename with delayed duplicate IN_MOVE_SELF must not emit bogus delete.
+		dirA := filepath.Join(root, "dirA")
+		dirB := filepath.Join(root, "dirB")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatalf("MkdirAll(dirA): %v", err)
+		}
+		if err := w.walkAndWatch(ctx, w.absRoot, "", false, time.Time{}); err != nil {
+			t.Fatalf("walkAndWatch: %v", err)
+		}
+		if err := os.Rename(dirA, dirB); err != nil {
+			t.Fatalf("Rename(dirA -> dirB): %v", err)
+		}
+
+		t0 := time.Now()
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirA, Op: fsnotify.Rename}, t0)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirB, Op: fsnotify.Create}, t0.Add(time.Millisecond))
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirA, Op: fsnotify.Rename}, t0.Add(2*time.Millisecond))
+
+		if p, ok := w.pending["dirA"]; ok {
+			t.Fatalf("unexpected pending[dirA] after duplicate move-self: %+v", p)
+		}
+		if p := w.pending["dirB"]; p == nil || p.kind != EventRename || p.oldRelPath != "dirA" || !p.isDir {
+			t.Fatalf("expected pending EventRename dirA -> dirB, got %+v", p)
+		}
+		if !w.flushReady(ctx, t0.Add(debounce+3*time.Millisecond)) {
+			t.Fatal("flushReady returned false for dirA -> dirB")
+		}
+		evs := drainEvents()
+		if len(evs) != 1 || evs[0].RelPath != "dirB" || evs[0].OldRelPath != "dirA" || evs[0].Kind != EventRename || !evs[0].IsDir {
+			t.Fatalf("expected single EventRename(dirA -> dirB), got: %+v", evs)
+		}
+
+		// Part B: vanished renamed dir with duplicate IN_MOVE_SELF must emit only dirC delete (IsDir=true).
+		dirC := filepath.Join(root, "dirC")
+		dirD := filepath.Join(root, "dirD")
+		if err := os.MkdirAll(dirC, 0o755); err != nil {
+			t.Fatalf("MkdirAll(dirC): %v", err)
+		}
+		if err := w.walkAndWatch(ctx, dirC, "dirC", false, time.Time{}); err != nil {
+			t.Fatalf("walkAndWatch(dirC): %v", err)
+		}
+		if err := os.Rename(dirC, dirD); err != nil {
+			t.Fatalf("Rename(dirC -> dirD): %v", err)
+		}
+
+		t1 := t0.Add(time.Second)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirC, Op: fsnotify.Rename}, t1)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirD, Op: fsnotify.Create}, t1.Add(time.Millisecond))
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirC, Op: fsnotify.Rename}, t1.Add(2*time.Millisecond))
+
+		if err := os.RemoveAll(dirD); err != nil {
+			t.Fatalf("RemoveAll(dirD): %v", err)
+		}
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirD, Op: fsnotify.Remove}, t1.Add(10*time.Millisecond))
+		if !w.flushReady(ctx, t1.Add(debounce+15*time.Millisecond)) {
+			t.Fatal("flushReady returned false for vanished dirD")
+		}
+		evs2 := drainEvents()
+		if len(evs2) != 1 || evs2[0].RelPath != "dirC" || evs2[0].Kind != EventDelete || !evs2[0].IsDir {
+			t.Fatalf("expected single EventDelete(dirC, IsDir=true), got: %+v", evs2)
+		}
+
+		// Part C: recreating dirC clears suppressedDeletes so a subsequent delete within 2*debounce emits.
+		t2 := t1.Add(debounce + 20*time.Millisecond)
+		if err := os.MkdirAll(dirC, 0o755); err != nil {
+			t.Fatalf("MkdirAll(recreated dirC): %v", err)
+		}
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirC, Op: fsnotify.Create}, t2)
+		if _, suppressed := w.suppressedDeletes["dirC"]; suppressed {
+			t.Fatal("expected suppressedDeletes[dirC] to be cleared on recreation")
+		}
+		if err := os.RemoveAll(dirC); err != nil {
+			t.Fatalf("RemoveAll(recreated dirC): %v", err)
+		}
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirC, Op: fsnotify.Remove}, t2.Add(5*time.Millisecond))
+		if !w.flushReady(ctx, t2.Add(debounce+10*time.Millisecond)) {
+			t.Fatal("flushReady returned false for recreated dirC delete")
+		}
+		evs3 := drainEvents()
+		if len(evs3) != 1 || evs3[0].RelPath != "dirC" || evs3[0].Kind != EventDelete || !evs3[0].IsDir {
+			t.Fatalf("expected EventDelete(dirC, IsDir=true) after recreation, got: %+v", evs3)
+		}
+	})
+
+	t.Run("deterministic_duplicate_rename_before_create", func(t *testing.T) {
+		root := t.TempDir()
+		debounce := 100 * time.Millisecond
+		w, err := New(root, nil, debounce)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = w.Close() })
+
+		ctx := context.Background()
+		drainEvents := func() []Event {
+			var out []Event
+			for {
+				select {
+				case ev := <-w.eventsCh:
+					out = append(out, ev)
+				default:
+					return out
+				}
+			}
+		}
+
+		dirA := filepath.Join(root, "dirA")
+		dirB := filepath.Join(root, "dirB")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatalf("MkdirAll(dirA): %v", err)
+		}
+		if err := w.walkAndWatch(ctx, w.absRoot, "", false, time.Time{}); err != nil {
+			t.Fatalf("walkAndWatch: %v", err)
+		}
+		if err := os.Rename(dirA, dirB); err != nil {
+			t.Fatalf("Rename(dirA -> dirB): %v", err)
+		}
+
+		t0 := time.Now()
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirA, Op: fsnotify.Rename}, t0)
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirA, Op: fsnotify.Rename}, t0.Add(time.Millisecond))
+		w.handleFSEvent(ctx, fsnotify.Event{Name: dirB, Op: fsnotify.Create}, t0.Add(2*time.Millisecond))
+
+		if p, ok := w.pending["dirA"]; ok {
+			t.Fatalf("unexpected pending[dirA] after rename correlation: %+v", p)
+		}
+		if p := w.pending["dirB"]; p == nil || p.kind != EventRename || p.oldRelPath != "dirA" || !p.isDir {
+			t.Fatalf("expected pending EventRename dirA -> dirB, got %+v", p)
+		}
+		if !w.flushReady(ctx, t0.Add(debounce+5*time.Millisecond)) {
+			t.Fatal("flushReady returned false")
+		}
+		evs := drainEvents()
+		if len(evs) != 1 || evs[0].RelPath != "dirB" || evs[0].OldRelPath != "dirA" || evs[0].Kind != EventRename || !evs[0].IsDir {
+			t.Fatalf("expected single EventRename(dirA -> dirB), got: %+v", evs)
+		}
+	})
+
 	t.Run("real_vanished_renamed_dir_and_recreate", func(t *testing.T) {
 		root := t.TempDir()
 		w, err := New(root, nil, 250*time.Millisecond)
