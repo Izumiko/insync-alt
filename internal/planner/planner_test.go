@@ -2795,3 +2795,199 @@ func TestPlanOptInSelectiveSync_PreexistingLocalUntouchedNoWarning(t *testing.T)
 		}
 	})
 }
+
+func TestPlanDownloadMode_CanonicalVsCaseCollisionBaseResolution(t *testing.T) {
+	t0 := baseTime()
+	t1 := t0.Add(10 * time.Second)
+
+	t.Run("isLocalDestFreed uses canonical Base over case_collision_ Base when remote moves onto Report.txt", func(t *testing.T) {
+		// Clean local Report.txt (matching canonical Base) is freed even when case_collision_ Base has different size/hash.
+		resClean := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: true,
+				ConflictPolicy:      state.PolicyQueue,
+			},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			CaseInsensitiveFS:       true,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("other.txt", "f0", "r3", 8, t0, "h0", "e0"),
+				makeBaseFile("Report.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				func() state.Entry {
+					e := makeBaseFile("report.txt", "", "r2", 99, t0, "h2", "e2")
+					e.SyncState = "case_collision_auto_renamed"
+					return e
+				}(),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("other.txt", "f0", 8, t0, "h0"),
+				makeLocalFile("Report.txt", "f1", 10, t0, "h1"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("Report.txt", "r3", 8, t0, "h0", "e3-m"),
+				makeRemoteFile("report.txt", "r2", 99, t0, "h2", "e2"),
+			},
+		})
+		assertNeverMutatesRemote(t, resClean.Actions)
+		iDel := indexOfAction(resClean.Actions, planner.DeleteLocal, "Report.txt")
+		iMove := indexOfAction(resClean.Actions, planner.MoveLocal, "other.txt")
+		if iDel < 0 || iMove < 0 || iDel >= iMove || resClean.Actions[iMove].TargetRelPath != "Report.txt" {
+			t.Fatalf("expected DeleteLocal(Report.txt) before MoveLocal(other.txt -> Report.txt), got %+v", resClean.Actions)
+		}
+
+		// Edited local Report.txt (matching case_collision_ Base's size/hash by coincidence) must NOT be deleted/overwritten.
+		resDirty := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: true,
+				ConflictPolicy:      state.PolicyQueue,
+			},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			CaseInsensitiveFS:       true,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("other.txt", "f0", "r3", 8, t0, "h0", "e0"),
+				makeBaseFile("Report.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				func() state.Entry {
+					e := makeBaseFile("report.txt", "", "r2", 99, t0, "h2", "e2")
+					e.SyncState = "case_collision_auto_renamed"
+					return e
+				}(),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("other.txt", "f0", 8, t0, "h0"),
+				makeLocalFile("Report.txt", "f1", 99, t0, "h2"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("Report.txt", "r3", 8, t0, "h0", "e3-m"),
+				makeRemoteFile("report.txt", "r2", 99, t0, "h2", "e2"),
+			},
+		})
+		assertNeverMutatesRemote(t, resDirty.Actions)
+		assertNoActionKind(t, resDirty.Actions, planner.DeleteLocal, planner.MoveLocal)
+		if c := findActions(resDirty.Actions, planner.RecordConflict, "Report.txt"); len(c) != 1 || c[0].ConflictKind != planner.ConflictLocalEditRemoteEdit {
+			t.Fatalf("expected RecordConflict(Report.txt) protecting edited local file, got %+v", resDirty.Actions)
+		}
+	})
+
+	t.Run("deleting primary remote Report.txt cleans up stale case_collision_ Base and reconciles Report.txt against report.txt", func(t *testing.T) {
+		secBase := makeBaseFile("report.txt", "", "r2", 12, t0, "h2", "e2")
+		secBase.SyncState = "case_collision_auto_renamed"
+
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: false,
+				ConflictPolicy:      state.PolicyQueue,
+			},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			CaseInsensitiveFS:       true,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("Report.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				secBase,
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("Report.txt", "f1", 10, t0, "h1"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("report.txt", "r2", 12, t0, "h2", "e2"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		assertNoActionKind(t, res.Actions, planner.DeleteLocal, planner.RecordConflict)
+
+		ms := findActions(res.Actions, planner.MarkSynced, "report.txt")
+		if len(ms) != 1 || ms[0].Local != nil || ms[0].Remote != nil || ms[0].Base == nil || ms[0].Base.SyncState != "case_collision_auto_renamed" {
+			t.Fatalf("expected MarkSynced cleanup for stale case_collision_auto_renamed report.txt Base row, got %+v", res.Actions)
+		}
+		if len(findActions(res.Actions, planner.MarkSynced, "Report.txt")) != 0 {
+			t.Fatalf("canonical Report.txt must not be deleted as stale Base, got %+v", res.Actions)
+		}
+		dls := findActions(res.Actions, planner.Download, "Report.txt")
+		if len(dls) != 1 || dls[0].Remote == nil || dls[0].Remote.RelPath != "report.txt" || dls[0].Base == nil || dls[0].Base.RelPath != "Report.txt" {
+			t.Fatalf("expected Download reconciling Local/Report.txt against Remote/report.txt using canonical Base/Report.txt, got %+v", res.Actions)
+		}
+	})
+
+	t.Run("multiple case_collision_ Base rows cleaned up cleanly when primary remains or collision clears", func(t *testing.T) {
+		upperCC := makeBaseFile("REPORT.TXT", "", "r3", 14, t0, "h3", "e3")
+		upperCC.SyncState = "case_collision_auto_renamed"
+		lowerCC := makeBaseFile("report.txt", "", "r2", 12, t0, "h2", "e2")
+		lowerCC.SyncState = "case_collision_resolved"
+
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:             "map-1",
+				Mode:           state.ModeDownload,
+				ConflictPolicy: state.PolicyQueue,
+			},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			CaseInsensitiveFS:       true,
+			Now:                     t1,
+			Base: []state.Entry{
+				upperCC,
+				makeBaseFile("Report.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				lowerCC,
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("Report.txt", "f1", 10, t0, "h1"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("report.txt", "r2", 12, t0, "h2", "e2"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		if msUpper := findActions(res.Actions, planner.MarkSynced, "REPORT.TXT"); len(msUpper) != 1 || msUpper[0].Local != nil || msUpper[0].Remote != nil || msUpper[0].Base == nil {
+			t.Fatalf("expected MarkSynced cleanup for REPORT.TXT, got %+v", res.Actions)
+		}
+		if msLower := findActions(res.Actions, planner.MarkSynced, "report.txt"); len(msLower) != 1 || msLower[0].Local != nil || msLower[0].Remote != nil || msLower[0].Base == nil {
+			t.Fatalf("expected MarkSynced cleanup for report.txt, got %+v", res.Actions)
+		}
+		if dls := findActions(res.Actions, planner.Download, "Report.txt"); len(dls) != 1 {
+			t.Fatalf("expected Download(Report.txt) after clearing multiple case_collision_ rows, got %+v", res.Actions)
+		}
+	})
+
+	t.Run("case_collision_ Base row never correlates as MoveLocal when secondary remote item moves", func(t *testing.T) {
+		secBase := makeBaseFile("report.txt", "", "r2", 12, t0, "h2", "e2")
+		secBase.SyncState = "case_collision_auto_renamed"
+
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: false,
+				ConflictPolicy:      state.PolicyQueue,
+			},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			CaseInsensitiveFS:       true,
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseFile("Report.txt", "f1", "r1", 10, t0, "h1", "e1"),
+				secBase,
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalFile("Report.txt", "f1", 10, t0, "h1"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("moved_report.txt", "r2", 12, t0, "h2", "e2-m"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		assertNoActionKind(t, res.Actions, planner.MoveLocal, planner.DeleteLocal)
+		if len(findActions(res.Actions, planner.Download, "moved_report.txt")) != 1 {
+			t.Fatalf("expected Download(moved_report.txt), got %+v", res.Actions)
+		}
+		if ms := findActions(res.Actions, planner.MarkSynced, "report.txt"); len(ms) != 1 || ms[0].Local != nil || ms[0].Remote != nil || ms[0].Base == nil {
+			t.Fatalf("expected MarkSynced cleanup for report.txt, got %+v", res.Actions)
+		}
+		if msCanon := findActions(res.Actions, planner.MarkSynced, "Report.txt"); len(msCanon) != 1 || msCanon[0].Local != nil || msCanon[0].Remote != nil || msCanon[0].Base == nil {
+			t.Fatalf("expected MarkSynced cleanup for remotely-deleted Report.txt (DownloadDeleteLocal=false), got %+v", res.Actions)
+		}
+	})
+}

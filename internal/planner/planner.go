@@ -312,13 +312,17 @@ func planSelectiveUnsync(
 		return nil, handledLocal, handledBase
 	}
 
-	baseByKey := make(map[string]state.Entry, len(base))
-	for _, b := range base {
-		baseByKey[pathKey(b.RelPath, caseInsensitive)] = b
-	}
 	localByKey := make(map[string]watcher.LocalEntry, len(local))
 	for _, l := range local {
 		localByKey[pathKey(l.RelPath, caseInsensitive)] = l
+	}
+	baseByKey := make(map[string]state.Entry, len(base))
+	for _, b := range base {
+		k := pathKey(b.RelPath, caseInsensitive)
+		if existing, exists := baseByKey[k]; exists && !isBasePreferredForKey(b, existing, k, localByKey, nil) {
+			continue
+		}
+		baseByKey[k] = b
 	}
 
 	// Determine the highest excluded root folder/file for any excluded path.
@@ -513,7 +517,9 @@ func planSelectiveUnsync(
 		if isUnderProtectedRoot(b.RelPath) {
 			continue
 		}
-		if _, existsLocal := localByKey[pathKey(b.RelPath, caseInsensitive)]; !existsLocal {
+		k := pathKey(b.RelPath, caseInsensitive)
+		_, existsLocal := localByKey[k]
+		if !existsLocal || (isCaseCollisionBase(b) && baseByKey[k].RelPath != b.RelPath) {
 			actions = append(actions, Action{
 				Kind:    MarkSynced,
 				RelPath: b.RelPath,
@@ -658,6 +664,39 @@ type pendingMoveEntry struct {
 	rc      bool
 }
 
+func isCaseCollisionBase(b state.Entry) bool {
+	return strings.HasPrefix(b.SyncState, "case_collision_")
+}
+
+func isBasePreferredForKey(
+	cand state.Entry,
+	existing state.Entry,
+	key string,
+	localByKey map[string]watcher.LocalEntry,
+	remoteByKey map[string]backend.RemoteEntry,
+) bool {
+	candCC := isCaseCollisionBase(cand)
+	existCC := isCaseCollisionBase(existing)
+	if candCC != existCC {
+		return !candCC
+	}
+	if l, ok := localByKey[key]; ok {
+		candMatchesLocal := cand.RelPath == l.RelPath
+		existMatchesLocal := existing.RelPath == l.RelPath
+		if candMatchesLocal != existMatchesLocal {
+			return candMatchesLocal
+		}
+	}
+	if r, ok := remoteByKey[key]; ok {
+		candMatchesRemote := cand.RelPath == r.RelPath
+		existMatchesRemote := existing.RelPath == r.RelPath
+		if candMatchesRemote != existMatchesRemote {
+			return candMatchesRemote
+		}
+	}
+	return false
+}
+
 func reconcileTrees(
 	mode string,
 	policy string,
@@ -671,10 +710,6 @@ func reconcileTrees(
 	pending *pendingConflictIndex,
 	alloc *conflictNameAllocator,
 ) []Action {
-	baseByKey := make(map[string]state.Entry, len(base))
-	for _, b := range base {
-		baseByKey[pathKey(b.RelPath, caseInsensitiveFS)] = b
-	}
 	localByKey := make(map[string]watcher.LocalEntry, len(local))
 	for _, l := range local {
 		localByKey[pathKey(l.RelPath, caseInsensitiveFS)] = l
@@ -682,6 +717,14 @@ func reconcileTrees(
 	remoteByKey := make(map[string]backend.RemoteEntry, len(remote))
 	for _, r := range remote {
 		remoteByKey[pathKey(r.RelPath, caseInsensitiveFS)] = r
+	}
+	baseByKey := make(map[string]state.Entry, len(base))
+	for _, b := range base {
+		k := pathKey(b.RelPath, caseInsensitiveFS)
+		if existing, exists := baseByKey[k]; exists && !isBasePreferredForKey(b, existing, k, localByKey, remoteByKey) {
+			continue
+		}
+		baseByKey[k] = b
 	}
 
 	// Build unique ID maps for move correlation.
@@ -754,7 +797,7 @@ func reconcileTrees(
 
 	// Precompute which Base entries stayed at their exact path with matching IDs.
 	isLocalMovedFromBase := func(b state.Entry) (watcher.LocalEntry, bool) {
-		if mode == state.ModeDownload || b.LocalFileID == "" {
+		if mode == state.ModeDownload || isCaseCollisionBase(b) || b.LocalFileID == "" {
 			return watcher.LocalEntry{}, false
 		}
 		l, ok := localByID[b.LocalFileID]
@@ -774,7 +817,7 @@ func reconcileTrees(
 	}
 
 	isRemoteMovedFromBase := func(b state.Entry) (backend.RemoteEntry, bool) {
-		if mode == state.ModeBackup || b.RemoteID == "" {
+		if mode == state.ModeBackup || isCaseCollisionBase(b) || b.RemoteID == "" {
 			return backend.RemoteEntry{}, false
 		}
 		r, ok := remoteByID[b.RemoteID]
@@ -1233,7 +1276,7 @@ func reconcileTrees(
 	// Step 3c: Correlate remaining file and directory moves (shallowest first to guard auto-rename cascades).
 	// Also note if any collided Remote entry held a Base.RemoteID or a recorded case_collision_* state so we don't mistakenly treat Base as deleted.
 	for _, b := range baseByDepth {
-		if collidedRemoteExact[b.RelPath] && (b.RemoteID != "" || strings.HasPrefix(b.SyncState, "case_collision_")) {
+		if collidedRemoteExact[b.RelPath] && (b.RemoteID != "" || isCaseCollisionBase(b)) {
 			consumedBase[b.RelPath] = true
 		}
 	}
@@ -1676,11 +1719,34 @@ func reconcileTrees(
 		triplesByKey[k] = t
 		return t
 	}
+	emitSupersededCaseCollisionCleanup := func(entry *state.Entry) {
+		if entry == nil || !isCaseCollisionBase(*entry) || pending.hasPending(entry.RelPath, false) {
+			return
+		}
+		actions = append(actions, Action{
+			Kind:    MarkSynced,
+			RelPath: entry.RelPath,
+			IsDir:   entry.Kind == state.EntryKindDir,
+			Reason:  "superseded case-collision tracking entry",
+			Base:    entry,
+		})
+	}
 	for _, b := range base {
 		if consumedBase[b.RelPath] {
 			continue
 		}
-		t := getTriple(pathKey(b.RelPath, caseInsensitiveFS), b.RelPath)
+		k := pathKey(b.RelPath, caseInsensitiveFS)
+		t := getTriple(k, b.RelPath)
+		if t.base != nil {
+			if isBasePreferredForKey(b, *t.base, k, localByKey, remoteByKey) {
+				emitSupersededCaseCollisionCleanup(t.base)
+				t.base = copyBase(b)
+				t.rel = b.RelPath
+				continue
+			}
+			emitSupersededCaseCollisionCleanup(copyBase(b))
+			continue
+		}
 		t.base = copyBase(b)
 	}
 	for _, l := range local {
