@@ -579,3 +579,56 @@ func TestRedactLogAttr(t *testing.T) {
 		}
 	})
 }
+
+func TestClearProcessProxyEnv(t *testing.T) {
+	vars := []string{
+		"HTTP_PROXY",
+		"HTTPS_PROXY",
+		"ALL_PROXY",
+		"http_proxy",
+		"https_proxy",
+		"all_proxy",
+	}
+	for _, k := range vars {
+		t.Setenv(k, "http://127.0.0.1:9999")
+	}
+
+	clearProcessProxyEnv()
+
+	for _, k := range vars {
+		if val, ok := os.LookupEnv(k); ok {
+			t.Errorf("expected %s to be unset after clearProcessProxyEnv, got %q", k, val)
+		}
+	}
+}
+
+func TestRedactProxySecrets(t *testing.T) {
+	inputs := []struct {
+		raw    string
+		secret string
+	}{
+		{raw: `proxy_password=MY_PROXY_PASS&other=ok`, secret: "MY_PROXY_PASS"},
+		{raw: `{"proxy_password":"JSON_PROXY_PASSWORD"}`, secret: "JSON_PROXY_PASSWORD"},
+		{raw: `{"proxy_pass":"JSON_PROXY_PASS"}`, secret: "JSON_PROXY_PASS"},
+		{raw: `proxy dial tcp failed for socks5://puser:psecret@127.0.0.1:1080`, secret: "psecret"},
+		{raw: `proxy auth failed on http://huser:hsecret@127.0.0.1:8080`, secret: "hsecret"},
+	}
+	for _, tc := range inputs {
+		got := redactLogString(tc.raw)
+		if strings.Contains(got, tc.secret) {
+			t.Errorf("redactLogString(%q) = %q leaked %q", tc.raw, got, tc.secret)
+		}
+	}
+
+	for _, key := range []string{"proxy_password", "proxy_pass"} {
+		attr := redactLogAttr(nil, slog.String(key, "PROXY_ATTR_SECRET"))
+		if strings.Contains(attr.Value.String(), "PROXY_ATTR_SECRET") {
+			t.Errorf("redactLogAttr(%q) leaked PROXY_ATTR_SECRET: %v", key, attr)
+		}
+	}
+
+	urlAttr := redactLogAttr(nil, slog.String("err", "dial socks5://u:URL_ATTR_SECRET@127.0.0.1:1080"))
+	if strings.Contains(urlAttr.Value.String(), "URL_ATTR_SECRET") {
+		t.Errorf("redactLogAttr(err) leaked URL_ATTR_SECRET: %v", urlAttr)
+	}
+}

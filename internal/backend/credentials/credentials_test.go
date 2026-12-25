@@ -107,6 +107,10 @@ func TestVault_RoundTripLargePayloadAndAtomicReload(t *testing.T) {
 		WebDAVBearerToken: "ultra-secret-bearer-token",
 		Region:            "us-west-2",
 		Tenant:            "tenant-42",
+		ProxyMode:         "socks5",
+		ProxyAddress:      "127.0.0.1:1080",
+		ProxyUsername:     "proxy-user",
+		ProxyPassword:     "ultra-secret-proxy-pass",
 		Extra:             map[string]string{"custom_secret": "ultra-secret-extra-val"},
 	}
 
@@ -129,6 +133,10 @@ func TestVault_RoundTripLargePayloadAndAtomicReload(t *testing.T) {
 		got.WebDAVBearerToken != orig.WebDAVBearerToken ||
 		got.Region != orig.Region ||
 		got.Tenant != orig.Tenant ||
+		got.ProxyMode != orig.ProxyMode ||
+		got.ProxyAddress != orig.ProxyAddress ||
+		got.ProxyUsername != orig.ProxyUsername ||
+		got.ProxyPassword != orig.ProxyPassword ||
 		got.Extra["custom_secret"] != orig.Extra["custom_secret"] {
 		t.Fatalf("round-trip mismatch: got %+v", got)
 	}
@@ -161,6 +169,7 @@ func TestVault_RoundTripLargePayloadAndAtomicReload(t *testing.T) {
 		"rotated-secret-value",
 		"ultra-secret-webdav-pass",
 		"ultra-secret-bearer-token",
+		"ultra-secret-proxy-pass",
 		"ultra-secret-extra-val",
 		"second-account-secret",
 	} {

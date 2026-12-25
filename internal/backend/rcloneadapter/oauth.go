@@ -43,6 +43,7 @@ type StartOAuthRequest struct {
 	Tenant       string
 	ListenAddr   string
 	Headless     bool
+	Proxy        ProxyConfig
 }
 
 // OAuthResult carries the terminal outcome of an OAuth2 authorization session.
@@ -155,6 +156,12 @@ func (s *OAuthService) SetSessionTimeout(d time.Duration) {
 // StartOAuth resolves the provider's OAuth2 configuration from rclone's driver registry and
 // starts either a loopback callback server or a manual code-entry session.
 func (s *OAuthService) StartOAuth(ctx context.Context, req StartOAuthRequest) (*OAuthSession, error) {
+	normProxy, err := NormalizeProxyConfig(req.Proxy)
+	if err != nil {
+		return nil, err
+	}
+	req.Proxy = normProxy
+
 	opts, err := resolveOAuthConfig(ctx, req)
 	if err != nil {
 		return nil, err
@@ -386,7 +393,13 @@ func (s *OAuthService) exchangeAndSave(ctx context.Context, sess *oauthSessionSt
 		exchangeOpts = append(exchangeOpts, oauth2.VerifierOption(sess.pkceVerifier))
 	}
 
-	tok, err := sess.oauth2Conf.Exchange(ctx, code, exchangeOpts...)
+	httpClient, err := NewProxyHTTPClient(sess.req.Proxy)
+	if err != nil {
+		return credentials.Credentials{}, err
+	}
+	exchangeCtx := context.WithValue(ctx, oauth2.HTTPClient, httpClient)
+
+	tok, err := sess.oauth2Conf.Exchange(exchangeCtx, code, exchangeOpts...)
 	if err != nil {
 		return credentials.Credentials{}, fmt.Errorf("rcloneadapter: oauth token exchange failed: %w", err)
 	}
@@ -396,13 +409,21 @@ func (s *OAuthService) exchangeAndSave(ctx context.Context, sess *oauthSessionSt
 	}
 
 	creds := credentials.Credentials{
-		TokenJSON:    string(tokJSON),
-		ClientID:     sess.req.ClientID,
-		ClientSecret: sess.req.ClientSecret,
-		AuthURL:      sess.req.AuthURL,
-		TokenURL:     sess.req.TokenURL,
-		Region:       sess.req.Region,
-		Tenant:       sess.req.Tenant,
+		TokenJSON:     string(tokJSON),
+		ClientID:      sess.req.ClientID,
+		ClientSecret:  sess.req.ClientSecret,
+		AuthURL:       sess.req.AuthURL,
+		TokenURL:      sess.req.TokenURL,
+		Region:        sess.req.Region,
+		Tenant:        sess.req.Tenant,
+		ProxyMode:     sess.req.Proxy.Mode,
+		ProxyAddress:  sess.req.Proxy.Address,
+		ProxyUsername: sess.req.Proxy.Username,
+		ProxyPassword: sess.req.Proxy.Password,
+	}
+	if prev, err := s.creds.Get(sess.req.AccountKey); err == nil {
+		creds.DriveID = prev.DriveID
+		creds.DriveType = prev.DriveType
 	}
 	if err := s.creds.Set(sess.req.AccountKey, creds); err != nil {
 		return credentials.Credentials{}, fmt.Errorf("rcloneadapter: save oauth credentials: %w", err)

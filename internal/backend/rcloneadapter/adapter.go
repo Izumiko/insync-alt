@@ -170,6 +170,13 @@ func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping
 	fsCtx, ci := fs.AddConfig(ctx)
 	ci.LowLevelRetries = m.lowLevelRetries
 
+	proxyCfg := ProxyConfigFromCredentials(creds)
+	proxyURL, err := BuildProxyURL(proxyCfg)
+	if err != nil {
+		return nil, err
+	}
+	ci.HTTPProxy = proxyURL
+
 	ri, err := fs.Find(rcloneName)
 	if err != nil {
 		return nil, fmt.Errorf("rcloneadapter: find driver %q: %w", rcloneName, err)
@@ -178,7 +185,7 @@ func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping
 	fsName := sanitizeFsName(account.ID, mapping.RemoteDriveID)
 	rcloneCfg := buildRcloneConfigMap(ri, cfgMap)
 	if rcloneName == "onedrive" && (cfgValues["drive_id"] == "" || cfgValues["drive_type"] == "") {
-		if err := m.discoverOneDriveDrive(fsCtx, fsName, credKey, creds, mapping.RemoteDriveID, cfgValues, cfgMap, rcloneCfg); err != nil {
+		if err := m.discoverOneDriveDrive(fsCtx, fsName, credKey, creds, proxyCfg, mapping.RemoteDriveID, cfgValues, cfgMap, rcloneCfg); err != nil {
 			return nil, err
 		}
 	}
@@ -192,6 +199,7 @@ func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping
 		rfs:             rfs,
 		lowLevelRetries: m.lowLevelRetries,
 		pollInterval:    m.pollInterval,
+		proxyURL:        proxyURL,
 	}, nil
 }
 
@@ -223,6 +231,7 @@ func (m *Manager) discoverOneDriveDrive(
 	fsName string,
 	credKey string,
 	creds credentials.Credentials,
+	proxyCfg ProxyConfig,
 	mappingDriveID string,
 	cfgValues map[string]string,
 	memMap *MemoryConfigMap,
@@ -236,6 +245,7 @@ func (m *Manager) discoverOneDriveDrive(
 		TokenURL:     creds.TokenURL,
 		Region:       creds.Region,
 		Tenant:       creds.Tenant,
+		Proxy:        proxyCfg,
 	})
 	if err != nil {
 		return err
@@ -243,7 +253,15 @@ func (m *Manager) discoverOneDriveDrive(
 
 	baseClient := m.oneDriveHTTPClient
 	if baseClient == nil {
-		baseClient = fshttp.NewClient(ctx)
+		if proxyCfg.Mode == ProxyModeDirect {
+			var clientErr error
+			baseClient, clientErr = NewProxyHTTPClient(proxyCfg)
+			if clientErr != nil {
+				return clientErr
+			}
+		} else {
+			baseClient = fshttp.NewClient(ctx)
+		}
 	}
 	httpClient, _, err := oauthutil.NewClientWithBaseClient(ctx, fsName, rcloneCfg, oauthOpts.OAuth2Config, baseClient)
 	if err != nil {
@@ -396,14 +414,18 @@ type Store struct {
 	rfs             fs.Fs
 	lowLevelRetries int
 	pollInterval    time.Duration
+	proxyURL        string
 }
 
 func (s *Store) opCtx(ctx context.Context) context.Context {
-	if s.lowLevelRetries <= 0 {
+	if s.lowLevelRetries <= 0 && s.proxyURL == "" {
 		return ctx
 	}
 	opCtx, ci := fs.AddConfig(ctx)
-	ci.LowLevelRetries = s.lowLevelRetries
+	if s.lowLevelRetries > 0 {
+		ci.LowLevelRetries = s.lowLevelRetries
+	}
+	ci.HTTPProxy = s.proxyURL
 	return opCtx
 }
 

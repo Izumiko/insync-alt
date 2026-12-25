@@ -34,11 +34,31 @@ var Version = "dev"
 var ErrInstanceLocked = errors.New("syncd: instance lock already held")
 
 var (
-	logJSONSecretRe  = regexp.MustCompile(`(?i)"(access_token|refresh_token|token_json|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token)"\s*:\s*"(?:[^"\\]|\\.)*"`)
-	logQuerySecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token|code)=[^&\s"']+`)
+	logJSONSecretRe  = regexp.MustCompile(`(?i)"(access_token|refresh_token|token_json|client_secret|bearer_token|webdav_pass|webdav_bearer_token|proxy_password|proxy_pass|password|token)"\s*:\s*"(?:[^"\\]|\\.)*"`)
+	logQuerySecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|proxy_password|proxy_pass|password|token|code)=[^&\s"']+`)
 	logAuthHeaderRe  = regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"',]+`)
 	logAuthSchemeRe  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	logURLUserinfoRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@`)
 )
+
+var processProxyEnvKeys = []string{
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"ALL_PROXY",
+	"NO_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"all_proxy",
+	"no_proxy",
+}
+
+// clearProcessProxyEnv unsets proxy environment variables so rclone's default
+// http.ProxyFromEnvironment fallback performs true direct connections when an account uses direct mode.
+func clearProcessProxyEnv() {
+	for _, k := range processProxyEnvKeys {
+		_ = os.Unsetenv(k)
+	}
+}
 
 // Config configures a headless syncd daemon instance.
 type Config struct {
@@ -58,6 +78,7 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	clearProcessProxyEnv()
 
 	resolved, err := resolveConfig(cfg)
 	if err != nil {
@@ -337,6 +358,7 @@ func isSensitiveLogKey(key string) bool {
 		"passwd",
 		"passphrase",
 		"webdav_pass",
+		"proxy_pass",
 		"secret",
 		"token",
 		"authorization",
@@ -356,5 +378,6 @@ func redactLogString(s string) string {
 	out = logQuerySecretRe.ReplaceAllString(out, `$1=`+redactedLogVal)
 	out = logAuthHeaderRe.ReplaceAllString(out, `$1`+redactedLogVal)
 	out = logAuthSchemeRe.ReplaceAllString(out, `$1 `+redactedLogVal)
+	out = logURLUserinfoRe.ReplaceAllString(out, `${1}`+redactedLogVal+`@`)
 	return out
 }
