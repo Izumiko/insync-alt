@@ -22,6 +22,12 @@ func (c *Client) DaemonStatus(ctx context.Context) (ipc.DaemonStatusResult, erro
 	return res, err
 }
 
+func (c *Client) ShutdownDaemon(ctx context.Context) (ipc.ShutdownResult, error) {
+	var res ipc.ShutdownResult
+	err := c.Call(ctx, ipc.MethodDaemonShutdown, nil, &res)
+	return res, err
+}
+
 func (c *Client) ListAccounts(ctx context.Context) ([]ipc.AccountInfo, error) {
 	var res ipc.AccountListResult
 	if err := c.Call(ctx, ipc.MethodAccountList, nil, &res); err != nil {

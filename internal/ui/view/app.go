@@ -12,7 +12,8 @@ import (
 
 // Run executes the mygo desktop UI event loop with system tray, quick-panel flyout,
 // and main dashboard window. Closing either window hides it instead of quitting, and
-// quitting the UI never sends daemon.shutdown.
+// regular "Quit UI" never sends daemon.shutdown; only confirming "Quit Completely" from
+// the tray menu sends daemon.shutdown before quitting.
 func Run(ctx context.Context, opts Options) error {
 	if ctx == nil {
 		ctx = context.Background()

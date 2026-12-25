@@ -71,6 +71,10 @@
   "tray.conflicts": "Conflicts ({count})",
   "tray.switch_language": "切换到中文",
   "tray.quit": "Quit UI (syncd keeps running)",
+  "tray.quit_all": "Quit Completely (Stop syncd)",
+  "tray.confirm_quit_all.title": "Quit Completely?",
+  "tray.confirm_quit_all.body": "This will stop the background syncd service and quit the UI. Any active sync will be interrupted.",
+  "tray.confirm_quit_all.confirm": "Quit Completely",
   "tray.tooltip": "insync-alt — {state}",
   "tray.tooltip_conflicts": "insync-alt — {state} ({conflicts})",
 

@@ -26,6 +26,7 @@ type Options struct {
 	Client          *ipcclient.Client
 	PickDirectory   func(parent *mygo.Window, title string) (string, error)
 	OpenExternal    func(url string) error
+	ConfirmQuitAll  func(parent *mygo.Window, title, message, detail, confirmLabel, cancelLabel string) (bool, error)
 	OnQuit          func()
 	OnOpenDashboard func(tab int)
 	SetLocale       func(tag string)

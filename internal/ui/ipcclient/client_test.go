@@ -1072,3 +1072,57 @@ func TestState_PerMappingNonPausedEventClearsGlobalPaused(t *testing.T) {
 		return !s.Status.GlobalPaused && s.Status.State == "offline" && s.Mappings[0].LastError == "dial failed"
 	})
 }
+
+func TestShutdownDaemonCallsRPC(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	srv := startMockConnServer(serverConn, func(req ipc.Request, _ *ipc.Codec) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle"}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodDaemonShutdown:
+			return ipc.ShutdownResult{Stopping: true}, nil
+		default:
+			return struct{}{}, nil
+		}
+	})
+	defer srv.close()
+
+	c := New(Options{
+		Endpoint:    "shutdown-daemon-test",
+		NoAutostart: true,
+		Dial: func(context.Context, string) (*ipc.Client, error) {
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	res, err := c.ShutdownDaemon(context.Background())
+	if err != nil {
+		t.Fatalf("ShutdownDaemon failed: %v", err)
+	}
+	if !res.Stopping {
+		t.Fatalf("ShutdownDaemon Stopping = false, want true")
+	}
+	if !srv.shutdownSeen.Load() {
+		t.Fatal("expected daemon.shutdown RPC to be sent")
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if _, err := c.ShutdownDaemon(context.Background()); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("expected ErrDisconnected after Close, got %v", err)
+	}
+}

@@ -2,7 +2,9 @@ package view
 
 import (
 	"context"
+	"errors"
 	"runtime"
+	"sync/atomic"
 
 	"github.com/egoist/mygo"
 
@@ -17,6 +19,7 @@ type trayController struct {
 	lastState        string
 	lastHasConflicts bool
 	lastTip          string
+	quitAllPending   atomic.Bool
 }
 
 func newTrayController(
@@ -193,6 +196,14 @@ func newTrayMenu(
 				}
 			},
 		},
+		{
+			ID:       "quit_all",
+			Label:    tr("tray.quit_all"),
+			Disabled: true,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				tc.confirmAndQuitAll(onQuit)
+			},
+		},
 	})
 }
 
@@ -261,6 +272,88 @@ func (tc *trayController) syncMenu(snap ipcclient.Snapshot) {
 	if item := tc.menu.ItemByID("quit"); item != nil {
 		item.SetLabel(tr("tray.quit"))
 	}
+	if item := tc.menu.ItemByID("quit_all"); item != nil {
+		item.SetLabel(tr("tray.quit_all"))
+		item.SetEnabled(connected)
+	}
+}
+
+func (tc *trayController) confirmAndQuitAll(onQuit func()) {
+	if tc.vs == nil || tc.vs.client == nil {
+		return
+	}
+	if !tc.quitAllPending.CompareAndSwap(false, true) {
+		return
+	}
+	if tc.flyout != nil {
+		tc.flyout.Hide()
+	}
+
+	var parent *mygo.Window
+	if tc.vs.mainWin != nil && tc.vs.mainWin.IsVisible() {
+		parent = tc.vs.mainWin
+	}
+	title := tr("app.name")
+	message := tr("tray.confirm_quit_all.title")
+	detail := tr("tray.confirm_quit_all.body")
+	confirmLabel := tr("tray.confirm_quit_all.confirm")
+	cancelLabel := tr("action.cancel")
+	confirmFn := tc.vs.opts.ConfirmQuitAll
+	if confirmFn == nil {
+		confirmFn = defaultConfirmQuitAll
+	}
+
+	go func() {
+		defer tc.quitAllPending.Store(false)
+
+		confirmed, err := confirmFn(parent, title, message, detail, confirmLabel, cancelLabel)
+		if err != nil {
+			tc.reportError(err.Error())
+			return
+		}
+		if !confirmed {
+			return
+		}
+
+		if _, err := tc.vs.client.ShutdownDaemon(context.Background()); err != nil && !errors.Is(err, ipcclient.ErrDisconnected) {
+			tc.reportError(err.Error())
+			return
+		}
+		if onQuit != nil {
+			onQuit()
+		}
+	}()
+}
+
+func defaultConfirmQuitAll(parent *mygo.Window, title, message, detail, confirmLabel, cancelLabel string) (bool, error) {
+	res, err := mygo.Dialog.Message(mygo.MessageOptions{
+		Parent:             parent,
+		Type:               mygo.MessageWarning,
+		Title:              title,
+		Message:            message,
+		Detail:             detail,
+		Buttons:            []string{confirmLabel, cancelLabel},
+		DefaultButton:      1,
+		CancelButton:       1,
+		DestructiveButtons: []int{0},
+	})
+	if err != nil {
+		return false, err
+	}
+	return res.Button == 0, nil
+}
+
+func (tc *trayController) reportError(errMsg string) {
+	if tc.vs == nil || tc.vs.mainWin == nil {
+		return
+	}
+	tc.vs.mainWin.Update(func() {
+		tc.vs.setError(errMsg)
+		if !tc.vs.mainWin.IsVisible() {
+			tc.vs.mainWin.Show()
+		}
+		tc.vs.mainWin.Focus()
+	})
 }
 
 func (tc *trayController) destroy() {

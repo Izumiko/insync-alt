@@ -71,6 +71,10 @@
   "tray.conflicts": "冲突 ({count})",
   "tray.switch_language": "Switch to English",
   "tray.quit": "退出界面（后台 syncd 继续运行）",
+  "tray.quit_all": "完全退出（停止 syncd）",
+  "tray.confirm_quit_all.title": "确认完全退出？",
+  "tray.confirm_quit_all.body": "这将同时停止后台 syncd 同步服务并退出界面，正在进行的同步会立即中止。",
+  "tray.confirm_quit_all.confirm": "完全退出",
   "tray.tooltip": "insync-alt — {state}",
   "tray.tooltip_conflicts": "insync-alt — {state}（{conflicts}）",
 

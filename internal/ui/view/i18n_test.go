@@ -249,6 +249,9 @@ func TestLocaleSwitchInDashboardFlyoutAndTray(t *testing.T) {
 	if got := tc.menu.ItemByID("language").Label; got != "Switch to English" {
 		t.Fatalf("tray language label in zh-Hans = %q, want Switch to English", got)
 	}
+	if got := tc.menu.ItemByID("quit_all").Label; got != "完全退出（停止 syncd）" {
+		t.Fatalf("tray quit_all label in zh-Hans = %q, want 完全退出（停止 syncd）", got)
+	}
 	if got := formatTrayToolTip(snap); !strings.Contains(got, "已同步") || !strings.Contains(got, "1 个冲突") {
 		t.Fatalf("tray tooltip in zh-Hans = %q", got)
 	}
@@ -282,6 +285,9 @@ func TestLocaleSwitchInDashboardFlyoutAndTray(t *testing.T) {
 	}
 	if got := tc.menu.ItemByID("language").Label; got != "切换到中文" {
 		t.Fatalf("tray language label restored = %q, want 切换到中文", got)
+	}
+	if got := tc.menu.ItemByID("quit_all").Label; got != "Quit Completely (Stop syncd)" {
+		t.Fatalf("tray quit_all label restored = %q, want Quit Completely (Stop syncd)", got)
 	}
 
 	if u := tt.Untracked(); len(u) > 0 {

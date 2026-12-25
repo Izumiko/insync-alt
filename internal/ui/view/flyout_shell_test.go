@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"insync-alt/internal/ui/ipcclient"
@@ -733,4 +734,239 @@ func TestShellOverviewShowsRetryErrorsWhenOffline(t *testing.T) {
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("untracked signal reads: %v", u)
 	}
+}
+
+func TestTrayMenuQuitAllEnablementAndConfirmation(t *testing.T) {
+	t.Run("enablement", func(t *testing.T) {
+		client := ipcclient.New(ipcclient.Options{Endpoint: "tray-quit-all-enable", NoAutostart: true})
+		vs := newViewState(client, Options{Version: "test"})
+		tc := &trayController{vs: vs}
+		tc.menu = newTrayMenu(tc, nil, nil, nil)
+
+		quitItem := tc.menu.ItemByID("quit")
+		quitAllItem := tc.menu.ItemByID("quit_all")
+		if quitItem == nil || quitAllItem == nil {
+			t.Fatal("expected quit and quit_all tray menu items")
+		}
+		if quitAllItem.IsEnabled() {
+			t.Fatal("quit_all should start disabled before syncMenu")
+		}
+
+		tc.syncMenu(ipcclient.Snapshot{Connected: false})
+		if !quitItem.IsEnabled() {
+			t.Fatal("quit should stay enabled when disconnected")
+		}
+		if quitAllItem.IsEnabled() {
+			t.Fatal("quit_all should be disabled when disconnected")
+		}
+
+		tc.syncMenu(ipcclient.Snapshot{Connected: true})
+		if !quitAllItem.IsEnabled() {
+			t.Fatal("quit_all should be enabled when connected")
+		}
+
+		tc.syncMenu(ipcclient.Snapshot{Connected: false})
+		if quitAllItem.IsEnabled() {
+			t.Fatal("quit_all should be disabled again when disconnected")
+		}
+	})
+
+	newConnectedController := func(
+		t *testing.T,
+		shutdownErr *ipc.RPCError,
+		confirmFn func(parent *mygo.Window, title, message, detail, confirmLabel, cancelLabel string) (bool, error),
+		onQuit func(),
+	) (*trayController, *mockIPCServer) {
+		t.Helper()
+		clientConn, serverConn := net.Pipe()
+		srv := startMockIPCServer(serverConn, func(req ipc.Request) (any, *ipc.RPCError) {
+			switch req.Method {
+			case ipc.MethodDaemonSubscribe:
+				return ipc.SubscribeResult{Subscribed: true}, nil
+			case ipc.MethodDaemonStatus:
+				return ipc.DaemonStatusResult{State: "idle"}, nil
+			case ipc.MethodAccountList:
+				return ipc.AccountListResult{}, nil
+			case ipc.MethodMappingList:
+				return ipc.MappingListResult{}, nil
+			case ipc.MethodConflictList:
+				return ipc.ConflictListResult{}, nil
+			case ipc.MethodActivityList:
+				return ipc.ActivityListResult{}, nil
+			case ipc.MethodDaemonShutdown:
+				if shutdownErr != nil {
+					return nil, shutdownErr
+				}
+				return ipc.ShutdownResult{Stopping: true}, nil
+			default:
+				return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+			}
+		})
+		t.Cleanup(srv.close)
+
+		client := ipcclient.New(ipcclient.Options{
+			Endpoint:    "pipe://test-quit-all-" + t.Name(),
+			NoAutostart: true,
+			Dial: func(context.Context, string) (*ipc.Client, error) {
+				return ipc.NewClient(clientConn), nil
+			},
+		})
+		if err := client.Start(context.Background()); err != nil {
+			t.Fatalf("client.Start: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		waitUntil(t, 2*time.Second, "client connected", client.Connected)
+
+		vs := newViewState(client, Options{
+			Version:        "test",
+			ConfirmQuitAll: confirmFn,
+		})
+		tc := &trayController{vs: vs}
+		tc.menu = newTrayMenu(tc, nil, nil, onQuit)
+		tc.syncMenu(client.Snapshot())
+		return tc, srv
+	}
+
+	t.Run("cancel_does_not_shutdown_or_quit", func(t *testing.T) {
+		var (
+			confirmCalls atomic.Int32
+			quitCalls    atomic.Int32
+			mu           sync.Mutex
+			gotTitle     string
+			gotMsg       string
+			gotDetail    string
+			gotConfirm   string
+			gotCancel    string
+		)
+		tc, srv := newConnectedController(t, nil, func(_ *mygo.Window, title, message, detail, confirmLabel, cancelLabel string) (bool, error) {
+			mu.Lock()
+			gotTitle = title
+			gotMsg = message
+			gotDetail = detail
+			gotConfirm = confirmLabel
+			gotCancel = cancelLabel
+			mu.Unlock()
+			confirmCalls.Add(1)
+			return false, nil
+		}, func() {
+			quitCalls.Add(1)
+		})
+
+		item := tc.menu.ItemByID("quit_all")
+		item.Click(item, nil)
+		waitUntil(t, 2*time.Second, "first cancel confirmation", func() bool {
+			return confirmCalls.Load() == 1 && !tc.quitAllPending.Load()
+		})
+
+		mu.Lock()
+		if gotTitle != tr("app.name") || gotMsg != tr("tray.confirm_quit_all.title") || gotDetail != tr("tray.confirm_quit_all.body") || gotConfirm != tr("tray.confirm_quit_all.confirm") || gotCancel != tr("action.cancel") {
+			mu.Unlock()
+			t.Fatalf("unexpected dialog strings: title=%q msg=%q detail=%q confirm=%q cancel=%q", gotTitle, gotMsg, gotDetail, gotConfirm, gotCancel)
+		}
+		mu.Unlock()
+
+		// Clicking again after cancellation must open confirmation again.
+		item.Click(item, nil)
+		waitUntil(t, 2*time.Second, "second cancel confirmation", func() bool {
+			return confirmCalls.Load() == 2 && !tc.quitAllPending.Load()
+		})
+
+		if srv.shutdownSeen.Load() {
+			t.Fatal("daemon.shutdown must not be sent when confirmation is canceled")
+		}
+		if quitCalls.Load() != 0 {
+			t.Fatalf("onQuit called %d times, want 0", quitCalls.Load())
+		}
+	})
+
+	t.Run("confirm_shuts_down_daemon_and_quits", func(t *testing.T) {
+		var quitCalls atomic.Int32
+		tc, srv := newConnectedController(t, nil, func(_ *mygo.Window, _, _, _, _, _ string) (bool, error) {
+			return true, nil
+		}, func() {
+			quitCalls.Add(1)
+		})
+
+		item := tc.menu.ItemByID("quit_all")
+		item.Click(item, nil)
+		waitUntil(t, 2*time.Second, "quit called after shutdown", func() bool {
+			return quitCalls.Load() == 1 && !tc.quitAllPending.Load()
+		})
+		if !srv.shutdownSeen.Load() {
+			t.Fatal("expected daemon.shutdown to be sent after confirmation")
+		}
+	})
+
+	t.Run("rpc_error_prevents_quit", func(t *testing.T) {
+		var quitCalls atomic.Int32
+		tc, srv := newConnectedController(t, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "shutdown blocked"}, func(_ *mygo.Window, _, _, _, _, _ string) (bool, error) {
+			return true, nil
+		}, func() {
+			quitCalls.Add(1)
+		})
+
+		item := tc.menu.ItemByID("quit_all")
+		item.Click(item, nil)
+		waitUntil(t, 2*time.Second, "failed shutdown completed", func() bool {
+			return srv.hasMethod(ipc.MethodDaemonShutdown) && !tc.quitAllPending.Load()
+		})
+		if quitCalls.Load() != 0 {
+			t.Fatalf("onQuit must not be called when daemon.shutdown returns RPC error; got %d", quitCalls.Load())
+		}
+	})
+
+	t.Run("disconnected_still_quits_after_confirm", func(t *testing.T) {
+		client := ipcclient.New(ipcclient.Options{Endpoint: "pipe://disconnected", NoAutostart: true})
+		var quitCalls atomic.Int32
+		vs := newViewState(client, Options{
+			Version: "test",
+			ConfirmQuitAll: func(_ *mygo.Window, _, _, _, _, _ string) (bool, error) {
+				return true, nil
+			},
+		})
+		tc := &trayController{vs: vs}
+		tc.menu = newTrayMenu(tc, nil, nil, func() {
+			quitCalls.Add(1)
+		})
+
+		item := tc.menu.ItemByID("quit_all")
+		item.Click(item, nil)
+		waitUntil(t, 2*time.Second, "onQuit called when client disconnected", func() bool {
+			return quitCalls.Load() == 1 && !tc.quitAllPending.Load()
+		})
+	})
+
+	t.Run("reentrancy_guarded_while_confirm_open", func(t *testing.T) {
+		var (
+			confirmCalls atomic.Int32
+			quitCalls    atomic.Int32
+			entered      = make(chan struct{})
+			release      = make(chan struct{})
+		)
+		tc, srv := newConnectedController(t, nil, func(_ *mygo.Window, _, _, _, _, _ string) (bool, error) {
+			if confirmCalls.Add(1) == 1 {
+				close(entered)
+			}
+			<-release
+			return true, nil
+		}, func() {
+			quitCalls.Add(1)
+		})
+
+		item := tc.menu.ItemByID("quit_all")
+		item.Click(item, nil)
+		<-entered
+		item.Click(item, nil)
+		close(release)
+
+		waitUntil(t, 2*time.Second, "single confirmation finished", func() bool {
+			return quitCalls.Load() == 1 && !tc.quitAllPending.Load()
+		})
+		if confirmCalls.Load() != 1 {
+			t.Fatalf("confirmCalls = %d, want 1", confirmCalls.Load())
+		}
+		if !srv.shutdownSeen.Load() {
+			t.Fatal("expected daemon.shutdown after guarded confirmation")
+		}
+	})
 }
