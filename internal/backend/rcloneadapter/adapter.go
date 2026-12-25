@@ -25,6 +25,7 @@ import (
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/lib/oauthutil"
 )
 
@@ -430,8 +431,9 @@ func (s *Store) opCtx(ctx context.Context) context.Context {
 }
 
 var (
-	_ backend.RemoteStore = (*Store)(nil)
-	_ backend.DirLister   = (*Store)(nil)
+	_ backend.RemoteStore      = (*Store)(nil)
+	_ backend.DirLister        = (*Store)(nil)
+	_ backend.DirModTimeSetter = (*Store)(nil)
 )
 
 // Capabilities reports the optional features and semantics exposed by the underlying rclone Fs.
@@ -475,7 +477,8 @@ func (s *Store) ListDir(ctx context.Context, remoteRelRoot string) ([]backend.Re
 	return out, nil
 }
 
-// List recursively traverses remoteRelRoot in breadth-first order and returns sorted normalized entries.
+// List recursively traverses remoteRelRoot using rclone's walk.ListR (native ListR when supported,
+// concurrent directory walk otherwise) and returns sorted, deduplicated normalized entries.
 func (s *Store) List(ctx context.Context, remoteRelRoot string) ([]backend.RemoteEntry, error) {
 	ctx = s.opCtx(ctx)
 	root, err := normalizeRemoteRoot(remoteRelRoot)
@@ -483,41 +486,56 @@ func (s *Store) List(ctx context.Context, remoteRelRoot string) ([]backend.Remot
 		return nil, err
 	}
 
-	queue := []string{root}
-	visited := map[string]struct{}{root: {}}
 	var out []backend.RemoteEntry
-
-	for len(queue) > 0 {
-		dir := queue[0]
-		queue = queue[1:]
-
-		entries, err := s.rfs.List(ctx, dir)
-		if err != nil {
-			return nil, mapError(err)
-		}
-
+	seen := make(map[string]struct{})
+	err = walk.ListR(ctx, s.rfs, root, true, -1, walk.ListAll, func(entries fs.DirEntries) error {
 		for _, entry := range entries {
-			re, subDir, ok, err := s.dirEntryToRemoteEntry(ctx, entry)
+			re, _, ok, err := s.dirEntryToRemoteEntry(ctx, entry)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if !ok {
+			if !ok || re.RelPath == "" || (root != "" && re.RelPath == root) {
 				continue
 			}
-			out = append(out, re)
-			if re.IsDir {
-				if _, seen := visited[subDir]; !seen {
-					visited[subDir] = struct{}{}
-					queue = append(queue, subDir)
-				}
+			if _, dup := seen[re.RelPath]; dup {
+				continue
 			}
+			seen[re.RelPath] = struct{}{}
+			out = append(out, re)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, mapError(err)
 	}
 
 	slices.SortFunc(out, func(a, b backend.RemoteEntry) int {
 		return strings.Compare(a.RelPath, b.RelPath)
 	})
 	return out, nil
+}
+
+// SetDirModTime updates the modification time on an existing remote directory when supported.
+func (s *Store) SetDirModTime(ctx context.Context, remoteRelPath string, modTime time.Time) error {
+	if modTime.IsZero() {
+		return nil
+	}
+	feats := s.rfs.Features()
+	if feats == nil || feats.DirSetModTime == nil {
+		return nil
+	}
+	ctx = s.opCtx(ctx)
+	rel, err := normalizeRemoteRoot(remoteRelPath)
+	if err != nil {
+		return err
+	}
+	if err := feats.DirSetModTime(ctx, rel, modTime.UTC()); err != nil {
+		if errors.Is(err, fs.ErrorNotImplemented) {
+			return nil
+		}
+		return mapError(err)
+	}
+	return nil
 }
 
 func (s *Store) dirEntryToRemoteEntry(ctx context.Context, entry fs.DirEntry) (backend.RemoteEntry, string, bool, error) {
@@ -908,13 +926,11 @@ func (s *Store) objectToRemoteEntry(ctx context.Context, obj fs.Object) (backend
 		}
 	}
 
-	etag := extractMetadataETag(ctx, obj)
-	if etag == "" {
-		if ht, h := firstSupportedHash(ctx, obj, hashes, contentHash); h != "" {
-			etag = fmt.Sprintf("%s:%s", ht, h)
-		} else {
-			etag = fmt.Sprintf("sz%d-mt%d", size, modTime.UTC().UnixNano())
-		}
+	var etag string
+	if ht, h := firstSupportedHash(ctx, obj, hashes, contentHash); h != "" {
+		etag = fmt.Sprintf("%s:%s", ht, h)
+	} else {
+		etag = fmt.Sprintf("sz%d-mt%d", size, modTime.UTC().UnixNano())
 	}
 
 	var remoteID string
@@ -945,20 +961,7 @@ func (s *Store) dirToRemoteEntry(ctx context.Context, dir fs.Directory) (backend
 		RemoteID: dir.ID(),
 		IsDir:    true,
 		ModTime:  dir.ModTime(ctx).UTC(),
-		ETag:     extractMetadataETag(ctx, dir),
 	}, nil
-}
-
-func extractMetadataETag(ctx context.Context, entry fs.DirEntry) string {
-	metaEntry, ok := entry.(fs.Metadataer)
-	if !ok {
-		return ""
-	}
-	meta, err := metaEntry.Metadata(ctx)
-	if err != nil || meta == nil {
-		return ""
-	}
-	return strings.TrimSpace(meta["etag"])
 }
 
 func firstSupportedHash(ctx context.Context, obj fs.Object, hashes hash.Set, knownSHA256 string) (hash.Type, string) {

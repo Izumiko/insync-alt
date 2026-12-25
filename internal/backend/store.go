@@ -79,6 +79,11 @@ type DirLister interface {
 	ListDir(ctx context.Context, remoteRelRoot string) ([]RemoteEntry, error)
 }
 
+// DirModTimeSetter is optionally implemented by RemoteStores that can set modification times on remote directories.
+type DirModTimeSetter interface {
+	SetDirModTime(ctx context.Context, remoteRelPath string, modTime time.Time) error
+}
+
 // RemoteStore defines the provider-agnostic contract for remote cloud storage backends.
 type RemoteStore interface {
 	Capabilities() Capabilities

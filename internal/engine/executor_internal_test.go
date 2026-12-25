@@ -13,6 +13,7 @@ import (
 	"insync-alt/internal/backend"
 	"insync-alt/internal/planner"
 	"insync-alt/internal/state"
+	"insync-alt/internal/watcher"
 	"insync-alt/tests/mockdrive"
 )
 
@@ -591,5 +592,121 @@ func TestProgressBus_CompleteAndClearEmitImmediately(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for ClearMappingTransfers(map-2) event")
+	}
+}
+
+func TestRemoteChangeAffectsRoot(t *testing.T) {
+	cases := []struct {
+		name          string
+		remoteRoot    string
+		evPath        string
+		caseSensitive bool
+		want          bool
+	}{
+		{name: "empty root always matches", remoteRoot: "", evPath: "anything/file.txt", caseSensitive: true, want: true},
+		{name: "empty event path triggers", remoteRoot: "scripts", evPath: "", caseSensitive: true, want: true},
+		{name: "dot event path triggers", remoteRoot: "scripts", evPath: ".", caseSensitive: true, want: true},
+		{name: "exact root matches", remoteRoot: "scripts", evPath: "scripts", caseSensitive: true, want: true},
+		{name: "descendant matches", remoteRoot: "scripts", evPath: "/scripts/sub/a.txt", caseSensitive: true, want: true},
+		{name: "sibling prefix does not match", remoteRoot: "scripts", evPath: "scripts2/a.txt", caseSensitive: true, want: false},
+		{name: "unrelated path does not match", remoteRoot: "scripts", evPath: "other/a.txt", caseSensitive: true, want: false},
+		{name: "ancestor change matches", remoteRoot: "work/scripts", evPath: "work", caseSensitive: true, want: true},
+		{name: "case insensitive match", remoteRoot: "work/scripts", evPath: "WORK/SCRIPTS/file.txt", caseSensitive: false, want: true},
+		{name: "case sensitive mismatch", remoteRoot: "work/scripts", evPath: "WORK/SCRIPTS/file.txt", caseSensitive: true, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := remoteChangeAffectsRoot(tc.remoteRoot, backend.ChangeEvent{RelPath: tc.evPath}, tc.caseSensitive)
+			if got != tc.want {
+				t.Fatalf("remoteChangeAffectsRoot(%q, %q, %v) = %v, want %v", tc.remoteRoot, tc.evPath, tc.caseSensitive, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestActor_WatchDedupAndDirModifySelfEvent(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = res.Store.Close() }()
+
+	localRoot := filepath.Join(dir, "sync")
+	subDir := filepath.Join(localRoot, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	fid, err := watcher.FileID(subDir)
+	if err != nil {
+		t.Fatalf("FileID: %v", err)
+	}
+
+	acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a1", Provider: "mockdrive", CredentialKey: "k"})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+		ID:        "m-dedup",
+		AccountID: acct.ID,
+		LocalRoot: localRoot,
+		Mode:      state.ModeTwoWay,
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	if err := res.Store.UpsertEntry(ctx, state.Entry{
+		MappingID:   mp.ID,
+		RelPath:     "sub",
+		Kind:        state.EntryKindDir,
+		LocalFileID: fid,
+		SyncState:   "synced",
+	}); err != nil {
+		t.Fatalf("UpsertEntry: %v", err)
+	}
+
+	coord := &Coordinator{store: res.Store}
+	actor := &mappingActor{
+		coord:     coord,
+		mappingID: mp.ID,
+		localRoot: localRoot,
+		triggerCh: make(chan struct{}, 1),
+	}
+
+	if !actor.isAlreadySyncedWatchEvent(ctx, watcher.Event{RelPath: "sub", Kind: watcher.EventCreate, IsDir: true}) {
+		t.Fatal("expected EventCreate for synced dir to be treated as already synced")
+	}
+	if !actor.isAlreadySyncedWatchEvent(ctx, watcher.Event{RelPath: "sub", Kind: watcher.EventModify, IsDir: true}) {
+		t.Fatal("expected EventModify for synced dir to be treated as already synced")
+	}
+
+	// Duplicate events for the same path overwrite map entry; >128 unique paths remain non-forced up to 4096.
+	for i := 0; i < 200; i++ {
+		rel := filepath.ToSlash(filepath.Join("dir", string(rune('a'+i%26)), string(rune('a'+(i/26)%26))+".txt"))
+		actor.enqueueWatchTrigger(watcher.Event{RelPath: rel, Kind: watcher.EventCreate})
+		actor.enqueueWatchTrigger(watcher.Event{RelPath: rel, Kind: watcher.EventModify})
+	}
+	actor.triggerMu.Lock()
+	forced := actor.pendingForceTrigger
+	pendingCount := len(actor.pendingWatchEvents)
+	actor.triggerMu.Unlock()
+	if forced {
+		t.Fatal("expected 200 unique watch events NOT to trigger pendingForceTrigger")
+	}
+	if pendingCount != 200 {
+		t.Fatalf("pendingWatchEvents len = %d, want 200 (deduplicated per path)", pendingCount)
+	}
+
+	// Exceeding maxPendingWatchEvents switches to pendingForceTrigger.
+	for i := 0; i < maxPendingWatchEvents+1; i++ {
+		actor.enqueueWatchTrigger(watcher.Event{RelPath: filepath.ToSlash(filepath.Join("many", string(rune('a'+i%26)), string(rune('a'+(i/26)%26)), string(rune('a'+(i/676)%26))+".txt")), Kind: watcher.EventCreate})
+	}
+	actor.triggerMu.Lock()
+	forcedAfterCap := actor.pendingForceTrigger
+	actor.triggerMu.Unlock()
+	if !forcedAfterCap {
+		t.Fatal("expected exceeding maxPendingWatchEvents to set pendingForceTrigger")
 	}
 }

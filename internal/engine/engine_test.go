@@ -2200,3 +2200,274 @@ func TestEngine_ListConflictsFailureDoesNotReportIdle(t *testing.T) {
 		}
 	})
 }
+
+type dirModTimeCall struct {
+	relPath string
+	modTime time.Time
+}
+
+type dirModTimeMockStore struct {
+	*mockdrive.MockDrive
+	mu    sync.Mutex
+	calls []dirModTimeCall
+}
+
+func (s *dirModTimeMockStore) SetDirModTime(_ context.Context, remoteRelPath string, modTime time.Time) error {
+	s.mu.Lock()
+	s.calls = append(s.calls, dirModTimeCall{relPath: remoteRelPath, modTime: modTime})
+	s.mu.Unlock()
+	return nil
+}
+
+func assertModTimeEqualSec(t *testing.T, path string, want time.Time) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("os.Stat(%s): %v", path, err)
+	}
+	got := info.ModTime().UTC().Truncate(time.Second)
+	wantTrunc := want.UTC().Truncate(time.Second)
+	if !got.Equal(wantTrunc) {
+		t.Fatalf("ModTime(%s) = %s, want %s", path, got.Format(time.RFC3339), wantTrunc.Format(time.RFC3339))
+	}
+}
+
+func TestEngine_PreservesModTime_FilesAndNestedDirs(t *testing.T) {
+	t.Run("downloaded files and nested directories preserve remote 2017 modtimes without re-sync", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-mtime-dl", "map-mtime-dl", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+		tDirA := time.Date(2017, 1, 2, 3, 4, 5, 0, time.UTC)
+		tDirB := time.Date(2017, 3, 4, 5, 6, 7, 0, time.UTC)
+		tFile := time.Date(2017, 5, 6, 7, 8, 9, 0, time.UTC)
+		tTopFile := time.Date(2018, 6, 7, 8, 9, 10, 0, time.UTC)
+
+		if _, err := drv.SimulateEdit("a/init.txt", []byte("x"), tDirA); err != nil {
+			t.Fatalf("SimulateEdit a/init.txt: %v", err)
+		}
+		if _, err := drv.SimulateEdit("a/b/init.txt", []byte("y"), tDirB); err != nil {
+			t.Fatalf("SimulateEdit a/b/init.txt: %v", err)
+		}
+		if err := drv.SimulateDelete("a/init.txt"); err != nil {
+			t.Fatalf("SimulateDelete a/init.txt: %v", err)
+		}
+		if err := drv.SimulateDelete("a/b/init.txt"); err != nil {
+			t.Fatalf("SimulateDelete a/b/init.txt: %v", err)
+		}
+		if _, err := drv.SimulateEdit("a/b/file.txt", []byte("old-content"), tFile); err != nil {
+			t.Fatalf("SimulateEdit a/b/file.txt: %v", err)
+		}
+		if _, err := drv.SimulateEdit("top.txt", []byte("top-content"), tTopFile); err != nil {
+			t.Fatalf("SimulateEdit top.txt: %v", err)
+		}
+
+		var listCalls atomic.Int32
+		wrapped := &hookRemoteStore{
+			MockDrive: drv,
+			listHook: func(string) error {
+				listCalls.Add(1)
+				return nil
+			},
+		}
+		h.setRemoteStore(mp.ID, wrapped)
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		assertModTimeEqualSec(t, filepath.Join(mp.LocalRoot, "top.txt"), tTopFile)
+		assertModTimeEqualSec(t, filepath.Join(mp.LocalRoot, "a", "b", "file.txt"), tFile)
+		assertModTimeEqualSec(t, filepath.Join(mp.LocalRoot, "a", "b"), tDirB)
+		assertModTimeEqualSec(t, filepath.Join(mp.LocalRoot, "a"), tDirA)
+
+		entry, err := h.store.GetEntry(h.ctx, mp.ID, "a/b/file.txt")
+		if err != nil {
+			t.Fatalf("GetEntry(a/b/file.txt): %v", err)
+		}
+		diskInfo, err := os.Stat(filepath.Join(mp.LocalRoot, "a", "b", "file.txt"))
+		if err != nil {
+			t.Fatalf("Stat(a/b/file.txt): %v", err)
+		}
+		if entry.LocalMtimeNS != diskInfo.ModTime().UTC().UnixNano() {
+			t.Fatalf("Base LocalMtimeNS = %d, want %d", entry.LocalMtimeNS, diskInfo.ModTime().UTC().UnixNano())
+		}
+
+		// Triggering a follow-up scan keeps the preserved timestamps and performs no mutations.
+		if err := coord.TriggerScan(h.ctx, mp.ID); err != nil {
+			t.Fatalf("TriggerScan: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+		assertModTimeEqualSec(t, filepath.Join(mp.LocalRoot, "a"), tDirA)
+		assertModTimeEqualSec(t, filepath.Join(mp.LocalRoot, "a", "b"), tDirB)
+		assertModTimeEqualSec(t, filepath.Join(mp.LocalRoot, "a", "b", "file.txt"), tFile)
+		if listCalls.Load() != 2 {
+			t.Fatalf("listCalls = %d, want 2 (initial + explicit TriggerScan)", listCalls.Load())
+		}
+	})
+
+	t.Run("uploaded directories propagate local modtimes bottom-up via DirModTimeSetter", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-mtime-ul", "map-mtime-ul", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+		setterStore := &dirModTimeMockStore{MockDrive: drv}
+		h.setRemoteStore(mp.ID, setterStore)
+
+		tParent := time.Date(2018, 1, 2, 10, 0, 0, 0, time.UTC)
+		tChild := time.Date(2018, 3, 4, 11, 0, 0, 0, time.UTC)
+		tFile := time.Date(2018, 5, 6, 12, 0, 0, 0, time.UTC)
+
+		writeLocalFile(t, mp.LocalRoot, "folder/sub/note.txt", "hello")
+		if err := os.Chtimes(filepath.Join(mp.LocalRoot, "folder", "sub", "note.txt"), tFile, tFile); err != nil {
+			t.Fatalf("Chtimes note.txt: %v", err)
+		}
+		if err := os.Chtimes(filepath.Join(mp.LocalRoot, "folder", "sub"), tChild, tChild); err != nil {
+			t.Fatalf("Chtimes folder/sub: %v", err)
+		}
+		if err := os.Chtimes(filepath.Join(mp.LocalRoot, "folder"), tParent, tParent); err != nil {
+			t.Fatalf("Chtimes folder: %v", err)
+		}
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		setterStore.mu.Lock()
+		calls := append([]dirModTimeCall(nil), setterStore.calls...)
+		setterStore.mu.Unlock()
+
+		if len(calls) != 2 {
+			t.Fatalf("SetDirModTime calls = %+v, want 2 calls", calls)
+		}
+		if calls[0].relPath != "folder/sub" || calls[1].relPath != "folder" {
+			t.Fatalf("SetDirModTime order = [%s, %s], want bottom-up [folder/sub, folder]", calls[0].relPath, calls[1].relPath)
+		}
+		if !calls[0].modTime.Equal(tChild) || !calls[1].modTime.Equal(tParent) {
+			t.Fatalf("SetDirModTime timestamps = %+v, want (%v, %v)", calls, tChild, tParent)
+		}
+	})
+}
+
+func TestEngine_ChangeNotifyScopedToRemoteRoot_And_BulkDownloadNoRescan(t *testing.T) {
+	t.Run("ChangeNotify ignores events outside mapping RemoteRoot", func(t *testing.T) {
+		h := newTestHarness(t)
+		acct, err := h.store.CreateAccount(h.ctx, state.Account{
+			ID:            "acc-scope",
+			Provider:      "mockdrive",
+			DisplayName:   "Scoped",
+			CredentialKey: "cred-scope",
+		})
+		if err != nil {
+			t.Fatalf("CreateAccount: %v", err)
+		}
+		localRoot := filepath.Join(t.TempDir(), "local")
+		if err := os.MkdirAll(localRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		mp, err := h.store.CreateMapping(h.ctx, state.Mapping{
+			ID:             "map-scope",
+			AccountID:      acct.ID,
+			LocalRoot:      localRoot,
+			RemoteRoot:     "scripts",
+			Mode:           state.ModeTwoWay,
+			ConflictPolicy: state.PolicyQueue,
+		})
+		if err != nil {
+			t.Fatalf("CreateMapping: %v", err)
+		}
+
+		drv := mockdrive.New(defaultCaps())
+		if _, err := drv.SimulateEdit("scripts/initial.txt", []byte("v1"), time.Now().UTC()); err != nil {
+			t.Fatalf("SimulateEdit initial: %v", err)
+		}
+		var listCalls atomic.Int32
+		wrapped := &hookRemoteStore{
+			MockDrive: drv,
+			listHook: func(string) error {
+				listCalls.Add(1)
+				return nil
+			},
+		}
+		h.setRemoteStore(mp.ID, wrapped)
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("initial listCalls = %d, want 1", got)
+		}
+
+		// Changes outside "scripts" must not trigger a scan.
+		if _, err := drv.SimulateEdit("other/ignore-me.txt", []byte("x"), time.Now().UTC()); err != nil {
+			t.Fatalf("SimulateEdit other: %v", err)
+		}
+		if _, err := drv.SimulateEdit("scripts2/ignore-me.txt", []byte("y"), time.Now().UTC()); err != nil {
+			t.Fatalf("SimulateEdit scripts2: %v", err)
+		}
+		time.Sleep(250 * time.Millisecond)
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("listCalls after out-of-root changes = %d, want 1", got)
+		}
+
+		// A change under "scripts/" must trigger a scan and download.
+		if _, err := drv.SimulateEdit("scripts/sub/real.txt", []byte("real"), time.Now().UTC()); err != nil {
+			t.Fatalf("SimulateEdit scripts/sub/real.txt: %v", err)
+		}
+		waitUntil(t, 5*time.Second, "scripts/sub/real.txt downloaded", func() bool {
+			content, ok := readLocalFile(t, mp.LocalRoot, "sub/real.txt")
+			return ok && content == "real"
+		})
+		if got := listCalls.Load(); got < 2 {
+			t.Fatalf("expected listCalls >= 2 after in-root change, got %d", got)
+		}
+	})
+
+	t.Run("bulk download above 128 items does not trigger redundant follow-up full scan", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-bulk", "map-bulk", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+		const totalFiles = 150
+		oldTime := time.Date(2017, 7, 8, 9, 10, 11, 0, time.UTC)
+		for i := 0; i < totalFiles; i++ {
+			rel := fmt.Sprintf("dir-%02d/file-%03d.txt", i%10, i)
+			if _, err := drv.SimulateEdit(rel, []byte(fmt.Sprintf("payload-%d", i)), oldTime); err != nil {
+				t.Fatalf("SimulateEdit(%s): %v", rel, err)
+			}
+		}
+
+		var listCalls atomic.Int32
+		wrapped := &hookRemoteStore{
+			MockDrive: drv,
+			listHook: func(string) error {
+				listCalls.Add(1)
+				return nil
+			},
+		}
+		h.setRemoteStore(mp.ID, wrapped)
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+
+		waitForState(t, coord, mp.ID, engine.StateIdle, 15*time.Second)
+
+		// Wait well past DebounceWindow (40ms) so all fsnotify events flush through pumpEvents.
+		time.Sleep(300 * time.Millisecond)
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("listCalls after bulk download of %d files = %d, want 1 (no redundant rescan)", totalFiles, got)
+		}
+		assertModTimeEqualSec(t, filepath.Join(mp.LocalRoot, "dir-00", "file-000.txt"), oldTime)
+	})
+}

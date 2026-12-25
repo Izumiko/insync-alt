@@ -70,6 +70,9 @@ type executionSession struct {
 	swapJournal         []swapMoveRecord
 	committedDownloads  map[string]backend.RemoteEntry
 	committedMkdirs     map[string]bool
+	remoteDirMtimes     map[string]time.Time
+	touchedLocalDirs    map[string]struct{}
+	createdRemoteDirs   map[string]time.Time
 	needsRescan         bool
 	unsyncWarnings      map[string]string
 }
@@ -98,6 +101,9 @@ func newExecutionSession(
 		deferredSwapDeletes: make(map[string]struct{}),
 		committedDownloads:  make(map[string]backend.RemoteEntry),
 		committedMkdirs:     make(map[string]bool),
+		remoteDirMtimes:     make(map[string]time.Time),
+		touchedLocalDirs:    make(map[string]struct{}),
+		createdRemoteDirs:   make(map[string]time.Time),
 		unsyncWarnings:      unsyncWarnings,
 	}
 }
@@ -145,6 +151,8 @@ func (s *executionSession) execute(ctx context.Context, actions []planner.Action
 	if err := flushBatch(); err != nil {
 		return s.needsRescan, err
 	}
+	s.restoreTouchedLocalDirModTimes(ctx)
+	s.restoreCreatedRemoteDirModTimes(ctx)
 	return s.needsRescan, nil
 }
 
@@ -255,6 +263,18 @@ func (s *executionSession) executeMkdirLocal(ctx context.Context, act planner.Ac
 	if err := os.MkdirAll(dirAbs, 0o755); err != nil {
 		return fmt.Errorf("mkdir local %q: %w", act.RelPath, err)
 	}
+
+	var remID, remETag string
+	var remMtime int64
+	var remModTime time.Time
+	if act.Remote != nil {
+		remID = act.Remote.RemoteID
+		remETag = act.Remote.ETag
+		remMtime = toUnixNano(act.Remote.ModTime)
+		remModTime = act.Remote.ModTime
+	}
+	_ = applyLocalModTime(dirAbs, remModTime)
+
 	info, err := os.Stat(dirAbs)
 	if err != nil {
 		return fmt.Errorf("stat local dir %q: %w", act.RelPath, err)
@@ -264,13 +284,12 @@ func (s *executionSession) executeMkdirLocal(ctx context.Context, act planner.Ac
 		return fmt.Errorf("fileid local dir %q: %w", act.RelPath, err)
 	}
 
-	var remID, remETag string
-	var remMtime int64
-	if act.Remote != nil {
-		remID = act.Remote.RemoteID
-		remETag = act.Remote.ETag
-		remMtime = toUnixNano(act.Remote.ModTime)
+	if !remModTime.IsZero() && remModTime.Unix() > 0 {
+		s.mu.Lock()
+		s.remoteDirMtimes[act.RelPath] = remModTime.UTC()
+		s.mu.Unlock()
 	}
+	s.markTouchedLocalDir(act.RelPath)
 
 	entry := state.Entry{
 		MappingID:     s.mapping.ID,
@@ -300,16 +319,25 @@ func (s *executionSession) executeMkdirRemote(ctx context.Context, act planner.A
 
 	var localID string
 	var localMtime int64
+	var localModTime time.Time
 	if act.Local != nil {
 		localID = act.Local.LocalFileID
 		localMtime = toUnixNano(act.Local.ModTime)
+		localModTime = act.Local.ModTime
 	} else if diskPath, err := resolveExistingLocalPath(s.mapping.LocalRoot, act.RelPath); err == nil {
 		if info, stErr := os.Stat(diskPath); stErr == nil {
 			localMtime = toUnixNano(info.ModTime())
+			localModTime = info.ModTime()
 		}
 		if fid, fErr := watcher.FileID(diskPath); fErr == nil {
 			localID = fid
 		}
+	}
+
+	if !localModTime.IsZero() && localModTime.Unix() > 0 {
+		s.mu.Lock()
+		s.createdRemoteDirs[act.RelPath] = localModTime.UTC()
+		s.mu.Unlock()
 	}
 
 	entry := state.Entry{
@@ -514,6 +542,14 @@ func (s *executionSession) downloadToVerifiedTemp(
 			return fmt.Errorf("download sha256 mismatch for %q: %w", remoteRelPath, backend.ErrTransient)
 		}
 
+		targetModTime := meta.ModTime
+		if targetModTime.IsZero() && hint != nil {
+			targetModTime = hint.ModTime
+		}
+		if chtErr := applyLocalModTime(candTmp, targetModTime); chtErr != nil {
+			return fmt.Errorf("set modtime %q: %w", progressRelPath, chtErr)
+		}
+
 		cleanupTmp = false
 		tmpPath = candTmp
 		remEntry = meta
@@ -560,6 +596,7 @@ func (s *executionSession) commitDownloadedTemp(tmpPath, dstPath, localRelPath s
 			return err
 		}
 	}
+	s.markTouchedLocalDir(parentRel(localRelPath))
 	return nil
 }
 
@@ -663,6 +700,15 @@ func (s *executionSession) executeMoveLocal(ctx context.Context, act planner.Act
 
 	if err := os.Rename(srcAbs, dstAbs); err != nil {
 		return fmt.Errorf("rename local %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
+	}
+	if !fromStaging {
+		s.markTouchedLocalDir(parentRel(act.RelPath))
+	}
+	if !toStaging {
+		s.markTouchedLocalDir(parentRel(act.TargetRelPath))
+		if act.IsDir {
+			s.markTouchedLocalDir(act.TargetRelPath)
+		}
 	}
 
 	if toStaging {
@@ -936,18 +982,30 @@ func (s *executionSession) executeAutoRenameLocalConflict(ctx context.Context, a
 	// Case 1: path_case_collision (Remote entry collides with another Remote casing on case-insensitive FS).
 	if act.ConflictKind == planner.ConflictPathCaseCollision && act.Local == nil && act.Remote != nil {
 		if act.IsDir {
-			if err := os.MkdirAll(localAbsPath(s.mapping.LocalRoot, act.TargetRelPath), 0o755); err != nil {
+			targetAbs := localAbsPath(s.mapping.LocalRoot, act.TargetRelPath)
+			if err := os.MkdirAll(targetAbs, 0o755); err != nil {
 				return fmt.Errorf("mkdir case-collision target %q: %w", act.TargetRelPath, err)
 			}
 			remEntry, err := s.moveRemoteWithFallback(ctx, joinRemoteRel(s.remoteRoot, act.RelPath), joinRemoteRel(s.remoteRoot, act.TargetRelPath), true)
 			if err != nil {
 				return fmt.Errorf("move remote case-collision dir %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
 			}
-			info, err := os.Stat(localAbsPath(s.mapping.LocalRoot, act.TargetRelPath))
+			dirModTime := remEntry.ModTime
+			if dirModTime.IsZero() && act.Remote != nil {
+				dirModTime = act.Remote.ModTime
+			}
+			_ = applyLocalModTime(targetAbs, dirModTime)
+			if !dirModTime.IsZero() && dirModTime.Unix() > 0 {
+				s.mu.Lock()
+				s.remoteDirMtimes[act.TargetRelPath] = dirModTime.UTC()
+				s.mu.Unlock()
+			}
+			s.markTouchedLocalDir(act.TargetRelPath)
+			info, err := os.Stat(targetAbs)
 			if err != nil {
 				return err
 			}
-			fid, err := watcher.FileID(localAbsPath(s.mapping.LocalRoot, act.TargetRelPath))
+			fid, err := watcher.FileID(targetAbs)
 			if err != nil {
 				return err
 			}
@@ -1014,6 +1072,8 @@ func (s *executionSession) executeAutoRenameLocalConflict(ctx context.Context, a
 			if err := os.Rename(srcAbs, dstAbs); err != nil {
 				return fmt.Errorf("rename local conflict %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
 			}
+			s.markTouchedLocalDir(parentRel(act.RelPath))
+			s.markTouchedLocalDir(parentRel(act.TargetRelPath))
 			dstRelAbs := localAbsPath(s.mapping.LocalRoot, act.RelPath)
 			if err := s.commitDownloadedTemp(tmpPath, dstRelAbs, act.RelPath); err != nil {
 				_ = os.Rename(dstAbs, srcAbs)
@@ -1033,6 +1093,8 @@ func (s *executionSession) executeAutoRenameLocalConflict(ctx context.Context, a
 			if err := os.Rename(srcAbs, dstAbs); err != nil {
 				return fmt.Errorf("rename local conflict %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
 			}
+			s.markTouchedLocalDir(parentRel(act.RelPath))
+			s.markTouchedLocalDir(parentRel(act.TargetRelPath))
 			if err := s.executeMkdirLocal(ctx, planner.Action{RelPath: act.RelPath, IsDir: true, Remote: act.Remote}); err != nil {
 				_ = os.Remove(localAbsPath(s.mapping.LocalRoot, act.RelPath))
 				_ = os.Rename(dstAbs, srcAbs)
@@ -1049,6 +1111,8 @@ func (s *executionSession) executeAutoRenameLocalConflict(ctx context.Context, a
 		if err := os.Rename(srcAbs, dstAbs); err != nil {
 			return fmt.Errorf("rename local conflict %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
 		}
+		s.markTouchedLocalDir(parentRel(act.RelPath))
+		s.markTouchedLocalDir(parentRel(act.TargetRelPath))
 	}
 
 	if act.IsDir {
@@ -1195,6 +1259,7 @@ func (s *executionSession) executeDeleteLocal(ctx context.Context, act planner.A
 		if remErr := os.Remove(diskPath); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
 			return fmt.Errorf("delete local %q: %w", act.RelPath, remErr)
 		}
+		s.markTouchedLocalDir(parentRel(act.RelPath))
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("resolve delete local %q: %w", act.RelPath, err)
 	}
@@ -1797,6 +1862,145 @@ func trimRemoteRel(remoteRoot, fullRel string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimPrefix(fullRel, prefix), true
+}
+
+func applyLocalModTime(absPath string, modTime time.Time) error {
+	if modTime.IsZero() || modTime.Unix() <= 0 {
+		return nil
+	}
+	t := modTime.UTC()
+	return os.Chtimes(absPath, t, t)
+}
+
+func parentRel(relPath string) string {
+	p := path.Dir(relPath)
+	if p == "." || p == "/" {
+		return ""
+	}
+	return p
+}
+
+func sortRelDirsBottomUp(dirs []string) {
+	slices.SortFunc(dirs, func(a, b string) int {
+		da := strings.Count(a, "/")
+		db := strings.Count(b, "/")
+		if da != db {
+			return db - da
+		}
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(b, a)
+	})
+}
+
+func (s *executionSession) setRemoteDirModTimes(remote []backend.RemoteEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range remote {
+		if r.IsDir && !r.ModTime.IsZero() && r.ModTime.Unix() > 0 {
+			s.remoteDirMtimes[r.RelPath] = r.ModTime.UTC()
+		}
+	}
+}
+
+func (s *executionSession) markTouchedLocalDir(relDir string) {
+	relDir = strings.Trim(relDir, "/")
+	if relDir == "" || relDir == "." {
+		return
+	}
+	s.mu.Lock()
+	for cur := relDir; cur != "" && cur != "."; cur = parentRel(cur) {
+		s.touchedLocalDirs[cur] = struct{}{}
+	}
+	s.mu.Unlock()
+}
+
+func (s *executionSession) restoreTouchedLocalDirModTimes(ctx context.Context) {
+	s.mu.Lock()
+	if len(s.touchedLocalDirs) == 0 || len(s.remoteDirMtimes) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	targets := make(map[string]time.Time)
+	var dirs []string
+	for relDir := range s.touchedLocalDirs {
+		if mt, ok := s.remoteDirMtimes[relDir]; ok && !mt.IsZero() && mt.Unix() > 0 {
+			targets[relDir] = mt
+			dirs = append(dirs, relDir)
+		}
+	}
+	s.mu.Unlock()
+	if len(dirs) == 0 {
+		return
+	}
+
+	sortRelDirsBottomUp(dirs)
+	for _, relDir := range dirs {
+		if ctx.Err() != nil {
+			return
+		}
+		dirAbs, err := resolveExistingLocalPath(s.mapping.LocalRoot, relDir)
+		if err != nil {
+			continue
+		}
+		info, err := os.Lstat(dirAbs)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if err := applyLocalModTime(dirAbs, targets[relDir]); err != nil {
+			continue
+		}
+		if postInfo, statErr := os.Stat(dirAbs); statErr == nil {
+			if baseEntry, ok := s.getBase(relDir); ok && baseEntry.Kind == state.EntryKindDir {
+				baseEntry.LocalMtimeNS = toUnixNano(postInfo.ModTime())
+				_ = s.upsertBase(ctx, baseEntry)
+			}
+		}
+	}
+}
+
+func (s *executionSession) restoreCreatedRemoteDirModTimes(ctx context.Context) {
+	setter, ok := s.remote.(backend.DirModTimeSetter)
+	if !ok {
+		return
+	}
+
+	s.mu.Lock()
+	if len(s.createdRemoteDirs) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	targets := make(map[string]time.Time, len(s.createdRemoteDirs))
+	dirs := make([]string, 0, len(s.createdRemoteDirs))
+	for relDir, mt := range s.createdRemoteDirs {
+		if !mt.IsZero() && mt.Unix() > 0 {
+			targets[relDir] = mt
+			dirs = append(dirs, relDir)
+		}
+	}
+	s.mu.Unlock()
+	if len(dirs) == 0 {
+		return
+	}
+
+	sortRelDirsBottomUp(dirs)
+	for _, relDir := range dirs {
+		if ctx.Err() != nil {
+			return
+		}
+		modTime := targets[relDir]
+		remPath := joinRemoteRel(s.remoteRoot, relDir)
+		if err := withRetry(ctx, s.deps.backoff, func() error {
+			return setter.SetDirModTime(ctx, remPath, modTime)
+		}); err != nil {
+			continue
+		}
+		if baseEntry, ok := s.getBase(relDir); ok && baseEntry.Kind == state.EntryKindDir {
+			baseEntry.RemoteMtimeNS = toUnixNano(modTime)
+			_ = s.upsertBase(ctx, baseEntry)
+		}
+	}
 }
 
 func toUnixNano(t time.Time) int64 {

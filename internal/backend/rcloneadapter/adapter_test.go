@@ -410,7 +410,7 @@ func TestAdapter_HashAndETagSemantics(t *testing.T) {
 		t.Fatalf("List entries = %+v, want single item matching ETag %q with empty ContentHash", listed, up.ETag)
 	}
 
-	t.Run("sha256 and metadata etag when supported", func(t *testing.T) {
+	t.Run("sha256 without invoking Metadata RPC", func(t *testing.T) {
 		sha := "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
 		fakeObj := &fakeMetaObject{
 			remote:  "hashed.bin",
@@ -435,14 +435,18 @@ func TestAdapter_HashAndETagSemantics(t *testing.T) {
 		if got.ContentHash != strings.ToLower(sha) {
 			t.Fatalf("ContentHash = %q, want %q", got.ContentHash, strings.ToLower(sha))
 		}
-		if got.ETag != "meta-etag-99" {
-			t.Fatalf("ETag = %q, want %q", got.ETag, "meta-etag-99")
+		wantETag := "sha256:" + strings.ToLower(sha)
+		if got.ETag != wantETag {
+			t.Fatalf("ETag = %q, want %q", got.ETag, wantETag)
 		}
 		if got.RemoteID != "obj-id-1" {
 			t.Fatalf("RemoteID = %q, want %q", got.RemoteID, "obj-id-1")
 		}
+		if fakeObj.metaCalls != 0 {
+			t.Fatalf("expected Metadata() not to be called (avoid N+1 RPCs), got %d calls", fakeObj.metaCalls)
+		}
 
-		// Without metadata etag, fall back to "<hashType>:<hash>".
+		// Without SHA256, fall back to "<hashType>:<hash>" (MD5).
 		fakeObj.meta = nil
 		fakeObj.hashes = map[hash.Type]string{hash.MD5: "0123456789abcdef0123456789abcdef"}
 		fake.hashes = hash.NewHashSet(hash.MD5)
@@ -458,6 +462,9 @@ func TestAdapter_HashAndETagSemantics(t *testing.T) {
 		}
 		if gotMD5.ETag != "md5:0123456789abcdef0123456789abcdef" {
 			t.Fatalf("MD5-only ETag = %q, want %q", gotMD5.ETag, "md5:0123456789abcdef0123456789abcdef")
+		}
+		if fakeObj.metaCalls != 0 {
+			t.Fatalf("expected Metadata() not to be called for MD5-only remote, got %d calls", fakeObj.metaCalls)
 		}
 	})
 
@@ -488,12 +495,13 @@ func (f *fakeHashFs) Mkdir(context.Context, string) error { return nil }
 func (f *fakeHashFs) Rmdir(context.Context, string) error { return nil }
 
 type fakeMetaObject struct {
-	remote  string
-	size    int64
-	modTime time.Time
-	id      string
-	hashes  map[hash.Type]string
-	meta    rclonefs.Metadata
+	remote    string
+	size      int64
+	modTime   time.Time
+	id        string
+	hashes    map[hash.Type]string
+	meta      rclonefs.Metadata
+	metaCalls int
 }
 
 func (o *fakeMetaObject) Fs() rclonefs.Info                { return rclonefs.Unknown }
@@ -511,6 +519,7 @@ func (o *fakeMetaObject) Hash(_ context.Context, ty hash.Type) (string, error) {
 	return h, nil
 }
 func (o *fakeMetaObject) Metadata(context.Context) (rclonefs.Metadata, error) {
+	o.metaCalls++
 	return o.meta, nil
 }
 func (o *fakeMetaObject) SetModTime(context.Context, time.Time) error { return nil }
@@ -1264,4 +1273,145 @@ func TestManager_OneDrivePrimaryDriveAutoDiscovery(t *testing.T) {
 	}
 
 	assertNoRcloneConf(t, rcloneConfPath)
+}
+
+type fakeListRandDirTimeFs struct {
+	fakeDirOpsFs
+	listRFn        func(ctx context.Context, dir string, callback rclonefs.ListRCallback) error
+	dirSetModTime  func(ctx context.Context, dir string, modTime time.Time) error
+	listCalls      int
+	listRCalls     int
+}
+
+func (f *fakeListRandDirTimeFs) Features() *rclonefs.Features {
+	feats := f.fakeDirOpsFs.Features()
+	feats.ListR = func(ctx context.Context, dir string, callback rclonefs.ListRCallback) error {
+		f.listRCalls++
+		return f.listRFn(ctx, dir, callback)
+	}
+	if f.dirSetModTime != nil {
+		feats.DirSetModTime = f.dirSetModTime
+	}
+	return feats
+}
+
+func (f *fakeListRandDirTimeFs) List(ctx context.Context, dir string) (rclonefs.DirEntries, error) {
+	f.listCalls++
+	if f.listFn != nil {
+		return f.listFn(ctx, dir)
+	}
+	return nil, nil
+}
+
+func TestAdapter_ListUsesListRAndDeduplicates(t *testing.T) {
+	modTime := time.Date(2017, 5, 6, 7, 8, 9, 0, time.UTC)
+
+	t.Run("prefers ListR, excludes root, deduplicates, and sorts", func(t *testing.T) {
+		fake := &fakeListRandDirTimeFs{
+			listRFn: func(_ context.Context, dir string, cb rclonefs.ListRCallback) error {
+				if dir != "scripts" {
+					t.Fatalf("ListR dir = %q, want scripts", dir)
+				}
+				if err := cb(rclonefs.DirEntries{
+					rclonefs.NewDir("scripts", modTime), // self root should be skipped
+					&fakeMetaObject{remote: "scripts/b.txt", size: 2, modTime: modTime, id: "id-b"},
+					rclonefs.NewDir("scripts/sub", modTime),
+				}); err != nil {
+					return err
+				}
+				return cb(rclonefs.DirEntries{
+					&fakeMetaObject{remote: "scripts/a.txt", size: 1, modTime: modTime, id: "id-a"},
+					&fakeMetaObject{remote: "scripts/b.txt", size: 2, modTime: modTime, id: "id-b"}, // duplicate
+				})
+			},
+		}
+		st := &Store{rfs: fake, pollInterval: time.Second}
+		got, err := st.List(context.Background(), "scripts")
+		if err != nil {
+			t.Fatalf("List failed: %v", err)
+		}
+		if fake.listCalls != 0 {
+			t.Fatalf("expected List() not to be called when ListR is supported, got %d", fake.listCalls)
+		}
+		if fake.listRCalls != 1 {
+			t.Fatalf("expected 1 ListR call, got %d", fake.listRCalls)
+		}
+		var paths []string
+		for _, e := range got {
+			paths = append(paths, e.RelPath)
+		}
+		want := []string{"scripts/a.txt", "scripts/b.txt", "scripts/sub"}
+		if !slices.Equal(paths, want) {
+			t.Fatalf("List paths = %v, want %v", paths, want)
+		}
+	})
+
+	t.Run("maps ErrorDirNotFound to backend.ErrNotFound", func(t *testing.T) {
+		fake := &fakeListRandDirTimeFs{
+			listRFn: func(context.Context, string, rclonefs.ListRCallback) error {
+				return rclonefs.ErrorDirNotFound
+			},
+		}
+		st := &Store{rfs: fake, pollInterval: time.Second}
+		if _, err := st.List(context.Background(), "missing"); !errors.Is(err, backend.ErrNotFound) {
+			t.Fatalf("List err = %v, want backend.ErrNotFound", err)
+		}
+	})
+}
+
+func TestAdapter_SetDirModTime(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	targetTime := time.Date(2017, 1, 2, 11, 22, 33, 0, loc)
+
+	t.Run("calls DirSetModTime with normalized path and UTC timestamp", func(t *testing.T) {
+		var gotDir string
+		var gotTime time.Time
+		fake := &fakeListRandDirTimeFs{
+			dirSetModTime: func(_ context.Context, dir string, modTime time.Time) error {
+				gotDir = dir
+				gotTime = modTime
+				return nil
+			},
+		}
+		st := &Store{rfs: fake, pollInterval: time.Second}
+		if err := st.SetDirModTime(context.Background(), "scripts/./sub", targetTime); err != nil {
+			t.Fatalf("SetDirModTime failed: %v", err)
+		}
+		if gotDir != "scripts/sub" {
+			t.Fatalf("dir = %q, want scripts/sub", gotDir)
+		}
+		if !gotTime.Equal(targetTime) || gotTime.Location() != time.UTC {
+			t.Fatalf("modTime = %v (%v), want UTC %v", gotTime, gotTime.Location(), targetTime.UTC())
+		}
+	})
+
+	t.Run("ignores nil feature, ErrorNotImplemented, and zero modTime", func(t *testing.T) {
+		stNil := &Store{rfs: &fakeDirOpsFs{}, pollInterval: time.Second}
+		if err := stNil.SetDirModTime(context.Background(), "scripts/sub", targetTime); err != nil {
+			t.Fatalf("nil DirSetModTime returned error: %v", err)
+		}
+
+		called := false
+		fakeNotImpl := &fakeListRandDirTimeFs{
+			dirSetModTime: func(context.Context, string, time.Time) error {
+				called = true
+				return rclonefs.ErrorNotImplemented
+			},
+		}
+		stNotImpl := &Store{rfs: fakeNotImpl, pollInterval: time.Second}
+		if err := stNotImpl.SetDirModTime(context.Background(), "scripts/sub", targetTime); err != nil {
+			t.Fatalf("ErrorNotImplemented should be ignored, got %v", err)
+		}
+		if !called {
+			t.Fatalf("expected DirSetModTime to be called")
+		}
+
+		called = false
+		if err := stNotImpl.SetDirModTime(context.Background(), "scripts/sub", time.Time{}); err != nil {
+			t.Fatalf("zero modTime returned error: %v", err)
+		}
+		if called {
+			t.Fatalf("zero modTime should not call DirSetModTime")
+		}
+	})
 }

@@ -33,7 +33,7 @@ const (
 	activityRetentionRows    = 10000
 	activityRetentionAge     = 30 * 24 * time.Hour
 	maxFollowupRescans       = 3
-	maxPendingWatchEvents    = 128
+	maxPendingWatchEvents    = 4096
 )
 
 // StoreFactory constructs a RemoteStore bound to an account and mapping.
@@ -75,6 +75,7 @@ type mappingActor struct {
 	coord          *Coordinator
 	mappingID      string
 	localRoot      string
+	remoteRoot     string
 	remoteMu       sync.Mutex
 	remote         backend.RemoteStore
 	watch          *watcher.Watcher
@@ -84,7 +85,7 @@ type mappingActor struct {
 
 	triggerMu           sync.Mutex
 	pendingForceTrigger bool
-	pendingWatchEvents  []watcher.Event
+	pendingWatchEvents  map[string]watcher.Event
 	triggerCh           chan struct{}
 	cmdCh               chan mappingCmd
 
@@ -365,6 +366,7 @@ func (c *Coordinator) buildActor(
 		coord:          c,
 		mappingID:      m.ID,
 		localRoot:      m.LocalRoot,
+		remoteRoot:     normalizeRemoteRoot(m.RemoteRoot),
 		remote:         remote,
 		watch:          w,
 		unsyncWarnings: make(map[string]string),
@@ -961,11 +963,19 @@ func (a *mappingActor) enqueueTrigger() {
 func (a *mappingActor) enqueueWatchTrigger(ev watcher.Event) {
 	a.triggerMu.Lock()
 	if !a.pendingForceTrigger {
-		if len(a.pendingWatchEvents) >= maxPendingWatchEvents {
+		if ev.RelPath == "" {
 			a.pendingForceTrigger = true
 			a.pendingWatchEvents = nil
 		} else {
-			a.pendingWatchEvents = append(a.pendingWatchEvents, ev)
+			if a.pendingWatchEvents == nil {
+				a.pendingWatchEvents = make(map[string]watcher.Event)
+			}
+			if _, exists := a.pendingWatchEvents[ev.RelPath]; !exists && len(a.pendingWatchEvents) >= maxPendingWatchEvents {
+				a.pendingForceTrigger = true
+				a.pendingWatchEvents = nil
+			} else {
+				a.pendingWatchEvents[ev.RelPath] = ev
+			}
 		}
 	}
 	select {
@@ -1024,7 +1034,7 @@ func (a *mappingActor) isAlreadySyncedWatchEvent(ctx context.Context, ev watcher
 			return false
 		}
 		if info.IsDir() {
-			if ev.Kind != watcher.EventCreate || entry.Kind != state.EntryKindDir {
+			if entry.Kind != state.EntryKindDir {
 				return false
 			}
 			fid, err := watcher.FileID(absPath)
@@ -1201,7 +1211,7 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 			if strings.Contains(warn.Reason, "overflow") {
 				a.enqueueTrigger()
 			}
-		case _, ok := <-remoteChanges:
+		case ev, ok := <-remoteChanges:
 			if !ok {
 				remoteChanges = nil
 				if runCtx.Err() == nil {
@@ -1210,7 +1220,13 @@ func (a *mappingActor) pumpEvents(runCtx context.Context) {
 				}
 				continue
 			}
-			a.enqueueTrigger()
+			caseSensitive := true
+			if r := a.getRemote(); r != nil {
+				caseSensitive = r.Capabilities().CaseSensitive
+			}
+			if remoteChangeAffectsRoot(a.remoteRoot, ev, caseSensitive) {
+				a.enqueueTrigger()
+			}
 		case <-pollCh:
 			a.enqueueTrigger()
 			if r := a.getRemote(); r != nil && r.Capabilities().SupportsChangeNotify && remoteChanges == nil {
@@ -1455,6 +1471,7 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 	}
 
 	sess := newExecutionSession(a.coord.execDeps(matcher), m, remote, baseEntries, a.unsyncWarnings)
+	sess.setRemoteDirModTimes(remoteEntries)
 	needsRescan, err := sess.execute(passCtx, planRes.Actions)
 	if err != nil {
 		return a.failPass(runCtx, m, triggerMode, err)
@@ -1576,6 +1593,8 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 	if err := a.executeConflictResolution(ctx, sess, remote, m, c, resolution); err != nil {
 		return err
 	}
+	sess.restoreTouchedLocalDirModTimes(ctx)
+	sess.restoreCreatedRemoteDirModTimes(ctx)
 	if err := a.coord.batchWriter.Flush(ctx); err != nil {
 		return err
 	}
@@ -2177,6 +2196,33 @@ func isNetworkOfflineError(err error) bool {
 	var opErr *net.OpError
 	if errors.As(err, &opErr) {
 		return opErr.Op == "dial" || opErr.Op == "lookup"
+	}
+	return false
+}
+
+func remoteChangeAffectsRoot(remoteRoot string, ev backend.ChangeEvent, caseSensitive bool) bool {
+	root := normalizeRemoteRoot(remoteRoot)
+	if root == "" {
+		return true
+	}
+	evPath := strings.Trim(strings.TrimSpace(strings.ReplaceAll(ev.RelPath, "\\", "/")), "/")
+	if evPath == "" || evPath == "." {
+		return true
+	}
+	cmpPath, cmpRoot := evPath, root
+	if !caseSensitive {
+		cmpPath = strings.ToLower(cmpPath)
+		cmpRoot = strings.ToLower(cmpRoot)
+	}
+	if cmpPath == cmpRoot {
+		return true
+	}
+	if strings.HasPrefix(cmpPath, cmpRoot+"/") {
+		return true
+	}
+	// Ancestor directory change (e.g. parent of remoteRoot renamed/deleted) can affect remoteRoot.
+	if strings.HasPrefix(cmpRoot, cmpPath+"/") {
+		return true
 	}
 	return false
 }
