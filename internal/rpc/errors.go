@@ -10,6 +10,7 @@ import (
 
 	"insync-alt/internal/backend"
 	"insync-alt/internal/backend/credentials"
+	"insync-alt/internal/backend/rcloneadapter"
 	"insync-alt/internal/state"
 	"insync-alt/pkg/ipc"
 )
@@ -17,10 +18,11 @@ import (
 const redactedToken = "[REDACTED]"
 
 var (
-	jsonSecretRe  = regexp.MustCompile(`(?i)"(access_token|refresh_token|token_json|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token)"\s*:\s*"(?:[^"\\]|\\.)*"`)
-	querySecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|password|token|code)=[^&\s"']+`)
+	jsonSecretRe  = regexp.MustCompile(`(?i)"(access_token|refresh_token|token_json|client_secret|bearer_token|webdav_pass|webdav_bearer_token|proxy_password|proxy_pass|password|token)"\s*:\s*"(?:[^"\\]|\\.)*"`)
+	querySecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|client_secret|bearer_token|webdav_pass|webdav_bearer_token|proxy_password|proxy_pass|password|token|code)=[^&\s"']+`)
 	authHeaderRe  = regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"',]+`)
 	authSchemeRe  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	urlUserinfoRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@`)
 )
 
 func rpcError(code int, msg string, extraSecrets ...string) *ipc.RPCError {
@@ -53,7 +55,8 @@ func toRPCError(err error, extraSecrets ...string) *ipc.RPCError {
 		code = ipc.CodeNotFound
 	case errors.Is(err, state.ErrPathOverlap):
 		code = ipc.CodePathOverlap
-	case errors.Is(err, state.ErrInvalidArgument):
+	case errors.Is(err, state.ErrInvalidArgument),
+		errors.Is(err, rcloneadapter.ErrInvalidProxy):
 		code = ipc.CodeInvalidParams
 	case errors.Is(err, backend.ErrAuthRequired):
 		code = ipc.CodeAuthRequired
@@ -111,6 +114,7 @@ func redactMessage(msg string, extraSecrets ...string) string {
 	out = querySecretRe.ReplaceAllString(out, `$1=`+redactedToken)
 	out = authHeaderRe.ReplaceAllString(out, `$1`+redactedToken)
 	out = authSchemeRe.ReplaceAllString(out, `$1 `+redactedToken)
+	out = urlUserinfoRe.ReplaceAllString(out, `${1}`+redactedToken+`@`)
 	return out
 }
 
@@ -123,6 +127,7 @@ func secretsFromCredentials(c credentials.Credentials) []string {
 	}
 	add(c.WebDAVPass)
 	add(c.WebDAVBearerToken)
+	add(c.ProxyPassword)
 	add(c.ClientSecret)
 	add(c.TokenJSON)
 	if c.TokenJSON != "" {

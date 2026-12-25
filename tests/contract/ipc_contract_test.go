@@ -44,6 +44,7 @@ var allRPCMethods = []string{
 	ipc.MethodAccountAddWebDAV,
 	ipc.MethodAccountRemove,
 	ipc.MethodAccountReauth,
+	ipc.MethodAccountSetProxy,
 	ipc.MethodMappingList,
 	ipc.MethodMappingCreate,
 	ipc.MethodMappingUpdate,
@@ -419,6 +420,29 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 	})
 	h.setDrive(davRes.Account.ID, davDrive)
 
+	var proxySet ipc.AccountSetProxyResult
+	h.mustCall(ipc.MethodAccountSetProxy, ipc.AccountSetProxyParams{
+		AccountID: davRes.Account.ID,
+		Proxy: &ipc.ProxyInput{
+			Mode:     "socks5",
+			Address:  "127.0.0.1:1080",
+			Username: "cuser",
+			Password: "contract-proxy-secret",
+		},
+	}, &proxySet)
+	if proxySet.Account.Proxy.Mode != "socks5" || proxySet.Account.Proxy.Address != "127.0.0.1:1080" || !proxySet.Account.Proxy.HasPassword {
+		t.Fatalf("unexpected account.set_proxy result: %+v", proxySet.Account.Proxy)
+	}
+
+	var proxyDirect ipc.AccountSetProxyResult
+	h.mustCall(ipc.MethodAccountSetProxy, ipc.AccountSetProxyParams{
+		AccountID: davRes.Account.ID,
+		Proxy:     &ipc.ProxyInput{Mode: "direct"},
+	}, &proxyDirect)
+	if proxyDirect.Account.Proxy.Mode != "direct" || proxyDirect.Account.Proxy.Address != "" || proxyDirect.Account.Proxy.HasPassword {
+		t.Fatalf("unexpected direct account.set_proxy reset result: %+v", proxyDirect.Account.Proxy)
+	}
+
 	var oauthStart ipc.StartOAuthResult
 	h.mustCall(ipc.MethodAccountStartOAuth, ipc.StartOAuthParams{
 		AccountID:    "acct-oauth",
@@ -683,11 +707,11 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 		t.Fatalf("timed out waiting for OnShutdown")
 	}
 
-	// Confirm every single one of the 29 IPC methods was invoked and succeeded.
+	// Confirm every single one of the 30 IPC methods was invoked and succeeded.
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(allRPCMethods) != 29 {
-		t.Fatalf("expected 29 canonical IPC methods, got %d", len(allRPCMethods))
+	if len(allRPCMethods) != 30 {
+		t.Fatalf("expected 30 canonical IPC methods, got %d", len(allRPCMethods))
 	}
 	var missing []string
 	for _, m := range allRPCMethods {

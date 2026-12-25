@@ -546,7 +546,7 @@ func formatEventText(notif ipc.Notification) string {
 
 func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "syncctl account: action required (list, start-oauth, complete-oauth, add-webdav, reauth, remove)")
+		fmt.Fprintln(stderr, "syncctl account: action required (list, start-oauth, complete-oauth, add-webdav, reauth, set-proxy, remove)")
 		return exitUsage
 	}
 	switch args[0] {
@@ -571,7 +571,7 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 	case "start-oauth":
 		fs := newFlagSet("account start-oauth", stderr)
 		var params ipc.StartOAuthParams
-		var secretEnv string
+		var secretEnv, proxyMode, proxyAddr, proxyUser, proxyPass, proxyPassEnv string
 		fs.StringVar(&params.AccountID, "id", "", "optional account ID")
 		fs.StringVar(&params.Provider, "provider", "", "OAuth provider (required)")
 		fs.StringVar(&params.DisplayName, "name", "", "display name")
@@ -584,6 +584,11 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 		fs.StringVar(&params.Tenant, "tenant", "", "provider tenant")
 		fs.StringVar(&params.ListenAddr, "listen-addr", "", "loopback listener address")
 		fs.BoolVar(&params.Headless, "headless", false, "force headless manual code flow")
+		fs.StringVar(&proxyMode, "proxy-mode", "", "proxy mode: direct, http, or socks5")
+		fs.StringVar(&proxyAddr, "proxy-address", "", "proxy host:port")
+		fs.StringVar(&proxyUser, "proxy-user", "", "proxy username")
+		fs.StringVar(&proxyPass, "proxy-pass", "", "proxy password")
+		fs.StringVar(&proxyPassEnv, "proxy-pass-env", "", "read proxy password from environment variable")
 		if code, ok := parseFlags(fs, args[1:]); !ok {
 			return code
 		}
@@ -600,9 +605,15 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 			fmt.Fprintf(stderr, "syncctl account start-oauth: %v\n", err)
 			return exitUsage
 		}
+		proxyInput, proxySecret, err := parseOptionalProxyFlags(visited, proxyMode, proxyAddr, proxyUser, proxyPass, proxyPassEnv, false)
+		if err != nil {
+			fmt.Fprintf(stderr, "syncctl account start-oauth: %v\n", err)
+			return exitUsage
+		}
 		params.ClientSecret = secret
+		params.Proxy = proxyInput
 		var res ipc.StartOAuthResult
-		if code := callRPC(ctx, opts, ipc.MethodAccountStartOAuth, params, &res, stderr, secret); code != exitOK {
+		if code := callRPC(ctx, opts, ipc.MethodAccountStartOAuth, params, &res, stderr, secret, proxySecret); code != exitOK {
 			return code
 		}
 		if opts.jsonOutput {
@@ -639,7 +650,7 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 	case "add-webdav":
 		fs := newFlagSet("account add-webdav", stderr)
 		var params ipc.AddWebDAVParams
-		var passEnv, bearerEnv string
+		var passEnv, bearerEnv, proxyMode, proxyAddr, proxyUser, proxyPass, proxyPassEnv string
 		fs.StringVar(&params.AccountID, "id", "", "optional account ID")
 		fs.StringVar(&params.DisplayName, "name", "", "display name")
 		fs.StringVar(&params.URL, "url", "", "WebDAV server URL (required)")
@@ -649,6 +660,11 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 		fs.StringVar(&passEnv, "pass-env", "", "read WebDAV password from environment variable")
 		fs.StringVar(&params.BearerToken, "bearer", "", "WebDAV bearer token")
 		fs.StringVar(&bearerEnv, "bearer-env", "", "read WebDAV bearer token from environment variable")
+		fs.StringVar(&proxyMode, "proxy-mode", "", "proxy mode: direct, http, or socks5")
+		fs.StringVar(&proxyAddr, "proxy-address", "", "proxy host:port")
+		fs.StringVar(&proxyUser, "proxy-user", "", "proxy username")
+		fs.StringVar(&proxyPass, "proxy-pass", "", "proxy password")
+		fs.StringVar(&proxyPassEnv, "proxy-pass-env", "", "read proxy password from environment variable")
 		if code, ok := parseFlags(fs, args[1:]); !ok {
 			return code
 		}
@@ -670,10 +686,16 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 			fmt.Fprintf(stderr, "syncctl account add-webdav: %v\n", err)
 			return exitUsage
 		}
+		proxyInput, proxySecret, err := parseOptionalProxyFlags(visited, proxyMode, proxyAddr, proxyUser, proxyPass, proxyPassEnv, false)
+		if err != nil {
+			fmt.Fprintf(stderr, "syncctl account add-webdav: %v\n", err)
+			return exitUsage
+		}
 		params.Password = pass
 		params.BearerToken = bearer
+		params.Proxy = proxyInput
 		var res ipc.AddWebDAVResult
-		if code := callRPC(ctx, opts, ipc.MethodAccountAddWebDAV, params, &res, stderr, pass, bearer); code != exitOK {
+		if code := callRPC(ctx, opts, ipc.MethodAccountAddWebDAV, params, &res, stderr, pass, bearer, proxySecret); code != exitOK {
 			return code
 		}
 		if opts.jsonOutput {
@@ -685,7 +707,8 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 	case "reauth":
 		fs := newFlagSet("account reauth", stderr)
 		var params ipc.AccountReauthParams
-		var secretEnv, passEnv, bearerEnv string
+		var secretEnv, passEnv, bearerEnv, proxyMode, proxyAddr, proxyUser, proxyPass, proxyPassEnv string
+		var proxyClearPass bool
 		fs.StringVar(&params.AccountID, "id", "", "account ID (required)")
 		fs.StringVar(&params.DisplayName, "name", "", "updated display name")
 		fs.StringVar(&params.ClientID, "client-id", "", "OAuth client ID")
@@ -704,6 +727,12 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 		fs.StringVar(&passEnv, "pass-env", "", "read updated WebDAV password from environment variable")
 		fs.StringVar(&params.BearerToken, "bearer", "", "updated WebDAV bearer token")
 		fs.StringVar(&bearerEnv, "bearer-env", "", "read updated WebDAV bearer token from environment variable")
+		fs.StringVar(&proxyMode, "proxy-mode", "", "updated proxy mode: direct, http, or socks5")
+		fs.StringVar(&proxyAddr, "proxy-address", "", "updated proxy host:port")
+		fs.StringVar(&proxyUser, "proxy-user", "", "updated proxy username")
+		fs.StringVar(&proxyPass, "proxy-pass", "", "updated proxy password")
+		fs.StringVar(&proxyPassEnv, "proxy-pass-env", "", "read updated proxy password from environment variable")
+		fs.BoolVar(&proxyClearPass, "proxy-clear-pass", false, "clear saved proxy password")
 		if code, ok := parseFlags(fs, args[1:]); !ok {
 			return code
 		}
@@ -729,11 +758,17 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 			fmt.Fprintf(stderr, "syncctl account reauth: %v\n", err)
 			return exitUsage
 		}
+		proxyInput, proxySecret, err := parseOptionalProxyFlags(visited, proxyMode, proxyAddr, proxyUser, proxyPass, proxyPassEnv, proxyClearPass)
+		if err != nil {
+			fmt.Fprintf(stderr, "syncctl account reauth: %v\n", err)
+			return exitUsage
+		}
 		params.ClientSecret = secret
 		params.Password = pass
 		params.BearerToken = bearer
+		params.Proxy = proxyInput
 		var res ipc.AccountReauthResult
-		if code := callRPC(ctx, opts, ipc.MethodAccountReauth, params, &res, stderr, secret, pass, bearer); code != exitOK {
+		if code := callRPC(ctx, opts, ipc.MethodAccountReauth, params, &res, stderr, secret, pass, bearer, proxySecret); code != exitOK {
 			return code
 		}
 		if opts.jsonOutput {
@@ -744,6 +779,59 @@ func runAccount(ctx context.Context, opts globalOptions, args []string, stdout, 
 			fmt.Fprintln(stdout)
 			printStartOAuth(stdout, *res.OAuth)
 		}
+		return exitOK
+
+	case "set-proxy":
+		fs := newFlagSet("account set-proxy", stderr)
+		var idFlag, mode, addr, user, pass, passEnv string
+		var clearPass bool
+		fs.StringVar(&idFlag, "id", "", "account ID (required)")
+		fs.StringVar(&mode, "mode", "", "proxy mode: direct, http, or socks5 (required)")
+		fs.StringVar(&addr, "address", "", "proxy host:port (required for http/socks5)")
+		fs.StringVar(&user, "user", "", "proxy username")
+		fs.StringVar(&pass, "pass", "", "proxy password")
+		fs.StringVar(&passEnv, "pass-env", "", "read proxy password from environment variable")
+		fs.BoolVar(&clearPass, "clear-pass", false, "clear saved proxy password")
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
+		}
+		id, err := resolveSingleID(fs.Args(), idFlag, "--id", "account ID")
+		if err != nil {
+			fmt.Fprintf(stderr, "syncctl account set-proxy: %v\n", err)
+			return exitUsage
+		}
+		if strings.TrimSpace(mode) == "" {
+			fmt.Fprintln(stderr, "syncctl account set-proxy: --mode is required")
+			return exitUsage
+		}
+		visited := visitedFlags(fs)
+		if (visited["pass"] || visited["pass-env"]) && clearPass {
+			fmt.Fprintln(stderr, "syncctl account set-proxy: cannot specify both password and --clear-pass")
+			return exitUsage
+		}
+		resolvedPass, err := resolveSecret(pass, visited["pass"], passEnv, visited["pass-env"], "--pass", "--pass-env")
+		if err != nil {
+			fmt.Fprintf(stderr, "syncctl account set-proxy: %v\n", err)
+			return exitUsage
+		}
+		params := ipc.AccountSetProxyParams{
+			AccountID: id,
+			Proxy: &ipc.ProxyInput{
+				Mode:          strings.TrimSpace(mode),
+				Address:       strings.TrimSpace(addr),
+				Username:      strings.TrimSpace(user),
+				Password:      resolvedPass,
+				ClearPassword: clearPass,
+			},
+		}
+		var res ipc.AccountSetProxyResult
+		if code := callRPC(ctx, opts, ipc.MethodAccountSetProxy, params, &res, stderr, resolvedPass); code != exitOK {
+			return code
+		}
+		if opts.jsonOutput {
+			return printJSON(stdout, res)
+		}
+		printAccountsTable(stdout, []ipc.AccountInfo{res.Account})
 		return exitOK
 
 	case "remove":
@@ -1392,11 +1480,46 @@ func printStartOAuth(w io.Writer, res ipc.StartOAuthResult) {
 	}
 }
 
+func parseOptionalProxyFlags(visited map[string]bool, mode, addr, user, pass, passEnv string, clearPass bool) (*ipc.ProxyInput, string, error) {
+	anySet := visited["proxy-mode"] || visited["proxy-address"] || visited["proxy-user"] || visited["proxy-pass"] || visited["proxy-pass-env"] || clearPass
+	if !anySet {
+		return nil, "", nil
+	}
+	if !visited["proxy-mode"] || strings.TrimSpace(mode) == "" {
+		return nil, "", errors.New("--proxy-mode is required when specifying proxy flags")
+	}
+	if (visited["proxy-pass"] || visited["proxy-pass-env"]) && clearPass {
+		return nil, "", errors.New("cannot specify both --proxy-pass/--proxy-pass-env and --proxy-clear-pass")
+	}
+	resolvedPass, err := resolveSecret(pass, visited["proxy-pass"], passEnv, visited["proxy-pass-env"], "--proxy-pass", "--proxy-pass-env")
+	if err != nil {
+		return nil, "", err
+	}
+	return &ipc.ProxyInput{
+		Mode:          strings.TrimSpace(mode),
+		Address:       strings.TrimSpace(addr),
+		Username:      strings.TrimSpace(user),
+		Password:      resolvedPass,
+		ClearPassword: clearPass,
+	}, resolvedPass, nil
+}
+
+func formatAccountProxy(p ipc.ProxyInfo) string {
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	if mode == "" || mode == "direct" {
+		return "direct"
+	}
+	if p.Username != "" {
+		return fmt.Sprintf("%s://%s@%s", mode, p.Username, p.Address)
+	}
+	return fmt.Sprintf("%s://%s", mode, p.Address)
+}
+
 func printAccountsTable(w io.Writer, accounts []ipc.AccountInfo) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tPROVIDER\tNAME\tSTATUS")
+	fmt.Fprintln(tw, "ID\tPROVIDER\tNAME\tSTATUS\tPROXY")
 	for _, a := range accounts {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", a.ID, a.Provider, a.DisplayName, a.Status)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", a.ID, a.Provider, a.DisplayName, a.Status, formatAccountProxy(a.Proxy))
 	}
 	_ = tw.Flush()
 }
@@ -1469,10 +1592,11 @@ Commands:
   shutdown
 
   account list
-  account start-oauth --provider <p> [--id <id>] [--name <n>] [--client-id <id>] [--client-secret <s> | --client-secret-env <ENV>] [--auth-url <u>] [--token-url <u>] [--region <r>] [--tenant <t>] [--listen-addr <a>] [--headless]
+  account start-oauth --provider <p> [--id <id>] [--name <n>] [--client-id <id>] [--client-secret <s> | --client-secret-env <ENV>] [--auth-url <u>] [--token-url <u>] [--region <r>] [--tenant <t>] [--listen-addr <a>] [--headless] [--proxy-mode <direct|http|socks5> --proxy-address <host:port> [--proxy-user <u>] [--proxy-pass <p> | --proxy-pass-env <ENV>]]
   account complete-oauth --session <id> --code <code-or-url>
-  account add-webdav --url <url> [--id <id>] [--name <n>] [--vendor <v>] [--user <u>] [--pass <p> | --pass-env <ENV>] [--bearer <t> | --bearer-env <ENV>]
-  account reauth --id <id> [OAuth or WebDAV flags]
+  account add-webdav --url <url> [--id <id>] [--name <n>] [--vendor <v>] [--user <u>] [--pass <p> | --pass-env <ENV>] [--bearer <t> | --bearer-env <ENV>] [--proxy-mode <direct|http|socks5> --proxy-address <host:port> [--proxy-user <u>] [--proxy-pass <p> | --proxy-pass-env <ENV>]]
+  account reauth --id <id> [OAuth, WebDAV, or proxy flags]
+  account set-proxy --id <id> --mode <direct|http|socks5> [--address <host:port>] [--user <u>] [--pass <p> | --pass-env <ENV>] [--clear-pass]
   account remove --id <id>
 
   mapping list [--account <id>]

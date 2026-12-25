@@ -50,15 +50,54 @@ func (p *pendingOAuth) clearSecrets() {
 	p.mu.Unlock()
 }
 
-func toAccountInfo(a state.Account) ipc.AccountInfo {
+func (s *Server) accountInfo(a state.Account) ipc.AccountInfo {
+	proxy := ipc.ProxyInfo{Mode: rcloneadapter.ProxyModeDirect}
+	if s.vault != nil && a.CredentialKey != "" {
+		if creds, err := s.vault.Get(a.CredentialKey); err == nil {
+			cfg, normErr := rcloneadapter.NormalizeProxyConfig(rcloneadapter.ProxyConfigFromCredentials(creds))
+			if normErr == nil {
+				proxy = ipc.ProxyInfo{
+					Mode:        cfg.Mode,
+					Address:     cfg.Address,
+					Username:    cfg.Username,
+					HasPassword: cfg.Password != "",
+				}
+			}
+		}
+	}
 	return ipc.AccountInfo{
 		ID:          a.ID,
 		Provider:    a.Provider,
 		DisplayName: a.DisplayName,
 		Status:      a.Status,
+		Proxy:       proxy,
 		CreatedAt:   a.CreatedAt,
 		UpdatedAt:   a.UpdatedAt,
 	}
+}
+
+func resolveProxyInput(input *ipc.ProxyInput, existing *credentials.Credentials) (rcloneadapter.ProxyConfig, error) {
+	if input == nil {
+		if existing != nil {
+			return rcloneadapter.NormalizeProxyConfig(rcloneadapter.ProxyConfigFromCredentials(*existing))
+		}
+		return rcloneadapter.ProxyConfig{Mode: rcloneadapter.ProxyModeDirect}, nil
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(input.Mode))
+	if mode == "" {
+		mode = rcloneadapter.ProxyModeDirect
+	}
+	pass := input.Password
+	if mode != rcloneadapter.ProxyModeDirect && pass == "" && !input.ClearPassword && existing != nil {
+		pass = existing.ProxyPassword
+	}
+	return rcloneadapter.NormalizeProxyConfig(rcloneadapter.ProxyConfig{
+		Mode:     mode,
+		Address:  input.Address,
+		Username: input.Username,
+		Password: pass,
+	})
 }
 
 func (s *Server) handleAccountList(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
@@ -72,7 +111,7 @@ func (s *Server) handleAccountList(ctx context.Context, _ *connState, rawParams 
 	}
 	out := make([]ipc.AccountInfo, 0, len(accounts))
 	for _, a := range accounts {
-		out = append(out, toAccountInfo(a))
+		out = append(out, s.accountInfo(a))
 	}
 	return ipc.AccountListResult{Accounts: out}, nil, nil
 }
@@ -84,9 +123,16 @@ func (s *Server) handleAccountStartOAuth(ctx context.Context, _ *connState, rawP
 	}
 
 	reqSecrets := []string{params.ClientSecret}
+	if params.Proxy != nil {
+		reqSecrets = append(reqSecrets, params.Proxy.Password)
+	}
 	provider, err := rcloneadapter.NormalizeProvider(params.Provider)
 	if err != nil || provider == "webdav" {
 		return nil, nil, rpcError(ipc.CodeInvalidParams, "unsupported OAuth provider", reqSecrets...)
+	}
+	proxyCfg, err := resolveProxyInput(params.Proxy, nil)
+	if err != nil {
+		return nil, nil, toRPCError(err, reqSecrets...)
 	}
 
 	accountID := strings.TrimSpace(params.AccountID)
@@ -128,6 +174,7 @@ func (s *Server) handleAccountStartOAuth(ctx context.Context, _ *connState, rawP
 		Tenant:       params.Tenant,
 		ListenAddr:   params.ListenAddr,
 		Headless:     params.Headless,
+		Proxy:        proxyCfg,
 	}
 
 	startRes, rpcErr := s.startOAuthSession(accountID, credKey, provider, displayName, false, oauthReq, reqSecrets)
@@ -160,7 +207,7 @@ func (s *Server) handleAccountCompleteOAuth(ctx context.Context, _ *connState, r
 		if completed.err != nil {
 			return nil, nil, toRPCError(completed.err, reqSecrets...)
 		}
-		return ipc.CompleteOAuthResult{Account: toAccountInfo(completed.acct)}, nil, nil
+		return ipc.CompleteOAuthResult{Account: s.accountInfo(completed.acct)}, nil, nil
 	}
 
 	allSecrets := append(p.getSecrets(), reqSecrets...)
@@ -179,7 +226,7 @@ func (s *Server) handleAccountCompleteOAuth(ctx context.Context, _ *connState, r
 				if p.finalErr != nil {
 					return nil, nil, toRPCError(p.finalErr, allSecrets...)
 				}
-				return ipc.CompleteOAuthResult{Account: toAccountInfo(p.finalAcct)}, nil, nil
+				return ipc.CompleteOAuthResult{Account: s.accountInfo(p.finalAcct)}, nil, nil
 			case <-ctx.Done():
 				return nil, nil, toRPCError(ctx.Err(), allSecrets...)
 			}
@@ -188,7 +235,7 @@ func (s *Server) handleAccountCompleteOAuth(ctx context.Context, _ *connState, r
 		if finErr != nil {
 			return nil, nil, toRPCError(finErr, allSecrets...)
 		}
-		return ipc.CompleteOAuthResult{Account: toAccountInfo(acct)}, nil, nil
+		return ipc.CompleteOAuthResult{Account: s.accountInfo(acct)}, nil, nil
 	}
 
 	allSecrets = append(allSecrets, secretsFromCredentials(creds)...)
@@ -196,7 +243,7 @@ func (s *Server) handleAccountCompleteOAuth(ctx context.Context, _ *connState, r
 	if finErr != nil {
 		return nil, nil, toRPCError(finErr, allSecrets...)
 	}
-	return ipc.CompleteOAuthResult{Account: toAccountInfo(acct)}, nil, nil
+	return ipc.CompleteOAuthResult{Account: s.accountInfo(acct)}, nil, nil
 }
 
 func (s *Server) handleAccountAddWebDAV(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
@@ -205,11 +252,18 @@ func (s *Server) handleAccountAddWebDAV(ctx context.Context, _ *connState, rawPa
 		return nil, nil, err
 	}
 	reqSecrets := []string{params.Password, params.BearerToken}
+	if params.Proxy != nil {
+		reqSecrets = append(reqSecrets, params.Proxy.Password)
+	}
 
 	rawURL := strings.TrimSpace(params.URL)
 	parsedURL, err := validateWebDAVURL(rawURL)
 	if err != nil {
 		return nil, nil, rpcError(ipc.CodeInvalidParams, err.Error(), reqSecrets...)
+	}
+	proxyCfg, err := resolveProxyInput(params.Proxy, nil)
+	if err != nil {
+		return nil, nil, toRPCError(err, reqSecrets...)
 	}
 
 	accountID := strings.TrimSpace(params.AccountID)
@@ -245,6 +299,10 @@ func (s *Server) handleAccountAddWebDAV(ctx context.Context, _ *connState, rawPa
 		WebDAVUser:        params.User,
 		WebDAVPass:        params.Password,
 		WebDAVBearerToken: params.BearerToken,
+		ProxyMode:         proxyCfg.Mode,
+		ProxyAddress:      proxyCfg.Address,
+		ProxyUsername:     proxyCfg.Username,
+		ProxyPassword:     proxyCfg.Password,
 	}
 	if err := s.vault.Set(credKey, creds); err != nil {
 		return nil, nil, toRPCError(err, reqSecrets...)
@@ -263,7 +321,7 @@ func (s *Server) handleAccountAddWebDAV(ctx context.Context, _ *connState, rawPa
 		}
 		return nil, nil, toRPCError(err, reqSecrets...)
 	}
-	return ipc.AddWebDAVResult{Account: toAccountInfo(created)}, nil, nil
+	return ipc.AddWebDAVResult{Account: s.accountInfo(created)}, nil, nil
 }
 
 func (s *Server) handleAccountRemove(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
@@ -326,6 +384,9 @@ func (s *Server) handleAccountReauth(ctx context.Context, _ *connState, rawParam
 		return nil, nil, err
 	}
 	reqSecrets := []string{params.ClientSecret, params.Password, params.BearerToken}
+	if params.Proxy != nil {
+		reqSecrets = append(reqSecrets, params.Proxy.Password)
+	}
 
 	accountID := strings.TrimSpace(params.AccountID)
 	if accountID == "" {
@@ -344,6 +405,11 @@ func (s *Server) handleAccountReauth(ctx context.Context, _ *connState, rawParam
 	allSecrets := append(reqSecrets, secretsFromCredentials(existingCreds)...)
 
 	provider, err := rcloneadapter.NormalizeProvider(acct.Provider)
+	if err != nil {
+		return nil, nil, toRPCError(err, allSecrets...)
+	}
+
+	proxyCfg, err := resolveProxyInput(params.Proxy, &existingCreds)
 	if err != nil {
 		return nil, nil, toRPCError(err, allSecrets...)
 	}
@@ -373,6 +439,10 @@ func (s *Server) handleAccountReauth(ctx context.Context, _ *connState, rawParam
 		if params.BearerToken != "" {
 			updatedCreds.WebDAVBearerToken = params.BearerToken
 		}
+		updatedCreds.ProxyMode = proxyCfg.Mode
+		updatedCreds.ProxyAddress = proxyCfg.Address
+		updatedCreds.ProxyUsername = proxyCfg.Username
+		updatedCreds.ProxyPassword = proxyCfg.Password
 
 		if err := s.vault.Set(acct.CredentialKey, updatedCreds); err != nil {
 			return nil, nil, toRPCError(err, allSecrets...)
@@ -399,7 +469,7 @@ func (s *Server) handleAccountReauth(ctx context.Context, _ *connState, rawParam
 		if err := s.reloadAccountMappings(ctx, updatedAcct.ID); err != nil {
 			return nil, nil, toRPCError(err, allSecrets...)
 		}
-		return ipc.AccountReauthResult{Account: toAccountInfo(updatedAcct)}, nil, nil
+		return ipc.AccountReauthResult{Account: s.accountInfo(updatedAcct)}, nil, nil
 	}
 
 	displayName := strings.TrimSpace(params.DisplayName)
@@ -417,6 +487,7 @@ func (s *Server) handleAccountReauth(ctx context.Context, _ *connState, rawParam
 		Tenant:       firstNonEmpty(params.Tenant, existingCreds.Tenant),
 		ListenAddr:   params.ListenAddr,
 		Headless:     params.Headless,
+		Proxy:        proxyCfg,
 	}
 
 	startRes, rpcErr := s.startOAuthSession(acct.ID, acct.CredentialKey, provider, displayName, true, oauthReq, allSecrets)
@@ -424,9 +495,66 @@ func (s *Server) handleAccountReauth(ctx context.Context, _ *connState, rawParam
 		return nil, nil, rpcErr
 	}
 	return ipc.AccountReauthResult{
-		Account: toAccountInfo(acct),
+		Account: s.accountInfo(acct),
 		OAuth:   startRes,
 	}, nil, nil
+}
+
+func (s *Server) handleAccountSetProxy(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.AccountSetProxyParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	var reqSecrets []string
+	if params.Proxy != nil {
+		reqSecrets = append(reqSecrets, params.Proxy.Password)
+	}
+
+	accountID := strings.TrimSpace(params.AccountID)
+	if accountID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "account_id is required", reqSecrets...)
+	}
+	if params.Proxy == nil {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "proxy is required", reqSecrets...)
+	}
+
+	acct, err := s.store.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, nil, toRPCError(err, reqSecrets...)
+	}
+
+	existingCreds, credErr := s.vault.Get(acct.CredentialKey)
+	if credErr != nil {
+		return nil, nil, toRPCError(credErr, reqSecrets...)
+	}
+	allSecrets := append(reqSecrets, secretsFromCredentials(existingCreds)...)
+
+	proxyCfg, err := resolveProxyInput(params.Proxy, &existingCreds)
+	if err != nil {
+		return nil, nil, toRPCError(err, allSecrets...)
+	}
+
+	updatedCreds := existingCreds
+	updatedCreds.ProxyMode = proxyCfg.Mode
+	updatedCreds.ProxyAddress = proxyCfg.Address
+	updatedCreds.ProxyUsername = proxyCfg.Username
+	updatedCreds.ProxyPassword = proxyCfg.Password
+
+	if err := s.vault.Set(acct.CredentialKey, updatedCreds); err != nil {
+		return nil, nil, toRPCError(err, allSecrets...)
+	}
+
+	updatedAcct, err := s.store.UpdateAccount(ctx, acct)
+	if err != nil {
+		rollbackErr := s.vault.Set(acct.CredentialKey, existingCreds)
+		return nil, nil, toRPCError(errors.Join(err, rollbackErr), allSecrets...)
+	}
+
+	s.invalidateAccount(updatedAcct.ID)
+	if err := s.reloadAccountMappings(ctx, updatedAcct.ID); err != nil {
+		return nil, nil, toRPCError(err, allSecrets...)
+	}
+	return ipc.AccountSetProxyResult{Account: s.accountInfo(updatedAcct)}, nil, nil
 }
 
 func (s *Server) startOAuthSession(

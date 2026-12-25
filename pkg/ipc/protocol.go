@@ -36,7 +36,7 @@ const (
 	CodeInvalidState     = -32009
 )
 
-// IPC RPC method names (29 total).
+// IPC RPC method names (30 total).
 const (
 	// Daemon lifecycle & event streaming.
 	MethodDaemonPing      = "daemon.ping"
@@ -51,6 +51,7 @@ const (
 	MethodAccountAddWebDAV     = "account.add_webdav"
 	MethodAccountRemove        = "account.remove"
 	MethodAccountReauth        = "account.reauth"
+	MethodAccountSetProxy      = "account.set_proxy"
 
 	// Mapping management.
 	MethodMappingList   = "mapping.list"
@@ -170,6 +171,24 @@ type ShutdownResult struct {
 	Stopping bool `json:"stopping"`
 }
 
+// ProxyInfo is the sanitized public representation of an account's proxy configuration.
+// It must never include the proxy password.
+type ProxyInfo struct {
+	Mode        string `json:"mode"`
+	Address     string `json:"address,omitempty"`
+	Username    string `json:"username,omitempty"`
+	HasPassword bool   `json:"has_password"`
+}
+
+// ProxyInput supplies per-account proxy settings over the local secured IPC transport.
+type ProxyInput struct {
+	Mode          string `json:"mode"`
+	Address       string `json:"address,omitempty"`
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
+	ClearPassword bool   `json:"clear_password,omitempty"`
+}
+
 // AccountInfo is the sanitized public representation of an account.
 // It must never include CredentialKey, OAuth tokens, client secrets, passwords, or bearer tokens.
 type AccountInfo struct {
@@ -177,6 +196,7 @@ type AccountInfo struct {
 	Provider    string    `json:"provider"`
 	DisplayName string    `json:"display_name"`
 	Status      string    `json:"status"`
+	Proxy       ProxyInfo `json:"proxy"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
@@ -188,17 +208,18 @@ type AccountListResult struct {
 
 // StartOAuthParams starts an OAuth2 authorization session.
 type StartOAuthParams struct {
-	AccountID    string `json:"account_id,omitempty"`
-	Provider     string `json:"provider"`
-	DisplayName  string `json:"display_name,omitempty"`
-	ClientID     string `json:"client_id,omitempty"`
-	ClientSecret string `json:"client_secret,omitempty"`
-	AuthURL      string `json:"auth_url,omitempty"`
-	TokenURL     string `json:"token_url,omitempty"`
-	Region       string `json:"region,omitempty"`
-	Tenant       string `json:"tenant,omitempty"`
-	ListenAddr   string `json:"listen_addr,omitempty"`
-	Headless     bool   `json:"headless,omitempty"`
+	AccountID    string      `json:"account_id,omitempty"`
+	Provider     string      `json:"provider"`
+	DisplayName  string      `json:"display_name,omitempty"`
+	ClientID     string      `json:"client_id,omitempty"`
+	ClientSecret string      `json:"client_secret,omitempty"`
+	AuthURL      string      `json:"auth_url,omitempty"`
+	TokenURL     string      `json:"token_url,omitempty"`
+	Region       string      `json:"region,omitempty"`
+	Tenant       string      `json:"tenant,omitempty"`
+	ListenAddr   string      `json:"listen_addr,omitempty"`
+	Headless     bool        `json:"headless,omitempty"`
+	Proxy        *ProxyInput `json:"proxy,omitempty"`
 }
 
 // StartOAuthResult returns session metadata for completing an OAuth2 flow.
@@ -226,13 +247,14 @@ type CompleteOAuthResult struct {
 // AddWebDAVParams creates a WebDAV account. Secrets are only accepted over the local secured IPC
 // transport and are never returned in responses.
 type AddWebDAVParams struct {
-	AccountID   string `json:"account_id,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
-	URL         string `json:"url"`
-	Vendor      string `json:"vendor,omitempty"`
-	User        string `json:"user,omitempty"`
-	Password    string `json:"password,omitempty"`
-	BearerToken string `json:"bearer_token,omitempty"`
+	AccountID   string      `json:"account_id,omitempty"`
+	DisplayName string      `json:"display_name,omitempty"`
+	URL         string      `json:"url"`
+	Vendor      string      `json:"vendor,omitempty"`
+	User        string      `json:"user,omitempty"`
+	Password    string      `json:"password,omitempty"`
+	BearerToken string      `json:"bearer_token,omitempty"`
+	Proxy       *ProxyInput `json:"proxy,omitempty"`
 }
 
 // AddWebDAVResult returns the sanitized WebDAV account record.
@@ -247,27 +269,39 @@ type AccountRemoveParams struct {
 
 // AccountReauthParams initiates re-authentication for an existing OAuth or WebDAV account.
 type AccountReauthParams struct {
-	AccountID    string `json:"account_id"`
-	DisplayName  string `json:"display_name,omitempty"`
-	ClientID     string `json:"client_id,omitempty"`
-	ClientSecret string `json:"client_secret,omitempty"`
-	AuthURL      string `json:"auth_url,omitempty"`
-	TokenURL     string `json:"token_url,omitempty"`
-	Region       string `json:"region,omitempty"`
-	Tenant       string `json:"tenant,omitempty"`
-	ListenAddr   string `json:"listen_addr,omitempty"`
-	Headless     bool   `json:"headless,omitempty"`
-	URL          string `json:"url,omitempty"`
-	Vendor       string `json:"vendor,omitempty"`
-	User         string `json:"user,omitempty"`
-	Password     string `json:"password,omitempty"`
-	BearerToken  string `json:"bearer_token,omitempty"`
+	AccountID    string      `json:"account_id"`
+	DisplayName  string      `json:"display_name,omitempty"`
+	ClientID     string      `json:"client_id,omitempty"`
+	ClientSecret string      `json:"client_secret,omitempty"`
+	AuthURL      string      `json:"auth_url,omitempty"`
+	TokenURL     string      `json:"token_url,omitempty"`
+	Region       string      `json:"region,omitempty"`
+	Tenant       string      `json:"tenant,omitempty"`
+	ListenAddr   string      `json:"listen_addr,omitempty"`
+	Headless     bool        `json:"headless,omitempty"`
+	URL          string      `json:"url,omitempty"`
+	Vendor       string      `json:"vendor,omitempty"`
+	User         string      `json:"user,omitempty"`
+	Password     string      `json:"password,omitempty"`
+	BearerToken  string      `json:"bearer_token,omitempty"`
+	Proxy        *ProxyInput `json:"proxy,omitempty"`
 }
 
 // AccountReauthResult returns the account record and, for OAuth providers, the started session.
 type AccountReauthResult struct {
 	Account AccountInfo       `json:"account"`
 	OAuth   *StartOAuthResult `json:"oauth,omitempty"`
+}
+
+// AccountSetProxyParams updates an existing account's proxy configuration.
+type AccountSetProxyParams struct {
+	AccountID string      `json:"account_id"`
+	Proxy     *ProxyInput `json:"proxy"`
+}
+
+// AccountSetProxyResult returns the sanitized account with updated proxy metadata.
+type AccountSetProxyResult struct {
+	Account AccountInfo `json:"account"`
 }
 
 // MappingInfo describes a configured directory mapping and its latest runtime status.

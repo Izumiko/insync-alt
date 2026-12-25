@@ -128,7 +128,7 @@ type Server struct {
 	wg             sync.WaitGroup
 }
 
-// NewServer validates opts and constructs a Server with all 29 IPC RPC handlers registered.
+// NewServer validates opts and constructs a Server with all 30 IPC RPC handlers registered.
 func NewServer(opts Options) (*Server, error) {
 	if opts.Store == nil {
 		return nil, errors.New("rpc: Options.Store cannot be nil")
@@ -184,6 +184,7 @@ func NewServer(opts Options) (*Server, error) {
 		ipc.MethodAccountAddWebDAV:     s.handleAccountAddWebDAV,
 		ipc.MethodAccountRemove:        s.handleAccountRemove,
 		ipc.MethodAccountReauth:        s.handleAccountReauth,
+		ipc.MethodAccountSetProxy:      s.handleAccountSetProxy,
 
 		ipc.MethodMappingList:   s.handleMappingList,
 		ipc.MethodMappingCreate: s.handleMappingCreate,
