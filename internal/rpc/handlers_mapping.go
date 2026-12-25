@@ -130,7 +130,7 @@ func (s *Server) handleMappingCreate(ctx context.Context, _ *connState, rawParam
 
 	secrets := s.accountSecrets(ctx, accountID)
 	if err := s.coord.AddMapping(ctx, created.ID); err != nil {
-		_ = s.store.DeleteMapping(ctx, created.ID)
+		_ = s.store.DeleteMapping(s.ctx, created.ID)
 		return nil, nil, toRPCError(err, secrets...)
 	}
 	if !created.Paused {

@@ -1201,7 +1201,11 @@ func runRemote(ctx context.Context, opts globalOptions, args []string, stdout, s
 		if !rejectExtraArgs(fs, stderr) {
 			return exitUsage
 		}
-		if strings.TrimSpace(params.AccountID) == "" {
+		params.AccountID = strings.TrimSpace(params.AccountID)
+		params.RemoteDriveID = strings.TrimSpace(params.RemoteDriveID)
+		params.RemoteDriveType = strings.TrimSpace(params.RemoteDriveType)
+		params.RemoteRootID = strings.TrimSpace(params.RemoteRootID)
+		if params.AccountID == "" {
 			fmt.Fprintln(stderr, "syncctl remote ls: --account is required")
 			return exitUsage
 		}
@@ -1796,7 +1800,7 @@ Commands:
 
   mapping list [--account <id>]
   mapping create --account <id> --local <dir> --mode <two_way|backup|download> [--id <id>] [--remote <path>] [--remote-drive-id <id>] [--remote-drive-type <t>] [--remote-root-id <id>] [--backup-delete-remote] [--download-delete-local] [--selective-default <include|exclude>] [--include <p>] [--include-auto <p>] [--exclude <p>] [--conflict-policy <p>] [--poll-interval <sec>] [--paused]
-  mapping update --id <id> [mapping fields] [--include <p> | --include-auto <p> | --exclude <p> | --clear-rules]
+  mapping update --id <id> [--local <dir>] [--remote <path>] [--remote-drive-id <id>] [--remote-drive-type <t>] [--remote-root-id <id>] [--mode <two_way|backup|download>] [--backup-delete-remote[=bool]] [--download-delete-local[=bool]] [--selective-default <include|exclude>] [--conflict-policy <p>] [--poll-interval <sec>] [--paused[=bool]] [--include <p> | --include-auto <p> | --exclude <p> | --clear-rules]
   mapping delete --id <id>
   mapping pause --id <id>
   mapping resume --id <id>

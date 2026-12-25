@@ -253,7 +253,7 @@ func renderConflictsTab(vs *viewState) {
 								ui.Text(func() string {
 									return mappingLabel(vs.snapshot.Get(), m)
 								}).Style(ellipsisTextStyle)
-								ui.Text(func() string { return friendlySyncMode(mode) }).Style(mappingModeBadgeStyle(mode))
+								ui.Text(func() string { return friendlyMode(mode) }).Style(mappingModeBadgeStyle(mode))
 								ui.SelectNamed(rowPolicy, conflictPolicies, friendlyPolicy).Label(func() string {
 									return trf("conflicts.policy.for_mapping", map[string]any{"id": m.ID})
 								}).Disabled(func() bool {
@@ -422,9 +422,9 @@ func renderConflictRow(vs *viewState, item ipc.ConflictInfo, selected *ui.Set[st
 			}).Style(smallMutedStyle)
 			ui.Text(func() string {
 				if m, ok := findMapping(vs.snapshot.Get(), item.MappingID); ok {
-					return friendlySyncMode(m.Mode)
+					return friendlyMode(m.Mode)
 				}
-				return friendlySyncMode("two_way")
+				return friendlyMode("two_way")
 			}).Style(s.Dynamic(func() s.Attr {
 				if m, ok := findMapping(vs.snapshot.Get(), item.MappingID); ok {
 					return mappingModeBadgeStyle(m.Mode)

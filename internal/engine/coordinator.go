@@ -1455,7 +1455,7 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 				if tl, ok := remote.(targetedRemoteLister); ok {
 					rawRemote, listErr = tl.ListTargets(passCtx, remoteRoot, includePaths)
 				} else {
-					rawRemote, listErr = listTargetsFallback(passCtx, remote, remoteRoot, includePaths)
+					rawRemote, listErr = listTargetsFallback(passCtx, remote, remoteRoot, includePaths, a.coord.caseInsensitiveFS)
 				}
 				if remoteRoot != "" && errors.Is(listErr, backend.ErrNotFound) {
 					rawRemote = nil
@@ -2571,9 +2571,16 @@ func listTargetsFallback(
 	remote backend.RemoteStore,
 	remoteRoot string,
 	includePaths []string,
+	caseInsensitive bool,
 ) ([]backend.RemoteEntry, error) {
 	if len(includePaths) == 0 {
 		return nil, nil
+	}
+	keyFor := func(rel string) string {
+		if caseInsensitive {
+			return pathutil.NormKey(rel)
+		}
+		return rel
 	}
 	seen := make(map[string]struct{})
 	seenAncestors := make(map[string]struct{})
@@ -2582,10 +2589,11 @@ func listTargetsFallback(
 		if e.RelPath == "" {
 			return
 		}
-		if _, ok := seen[e.RelPath]; ok {
+		k := keyFor(e.RelPath)
+		if _, ok := seen[k]; ok {
 			return
 		}
-		seen[e.RelPath] = struct{}{}
+		seen[k] = struct{}{}
 		out = append(out, e)
 	}
 
@@ -2619,11 +2627,12 @@ func listTargetsFallback(
 			for i := 1; i <= len(parts); i++ {
 				ancRel := strings.Join(parts[:i], "/")
 				fullAnc := joinRemoteRel(remoteRoot, ancRel)
-				if _, ok := seenAncestors[fullAnc]; ok {
+				ancKey := keyFor(fullAnc)
+				if _, ok := seenAncestors[ancKey]; ok {
 					continue
 				}
-				seenAncestors[fullAnc] = struct{}{}
-				if _, ok := seen[fullAnc]; ok {
+				seenAncestors[ancKey] = struct{}{}
+				if _, ok := seen[ancKey]; ok {
 					continue
 				}
 				ancEntry, ancErr := remote.Stat(ctx, fullAnc)

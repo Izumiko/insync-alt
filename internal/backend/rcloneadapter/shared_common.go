@@ -36,7 +36,7 @@ func sanitizeTopLevelSegment(rawName, fallbackID string) string {
 		if r == 0 {
 			return -1
 		}
-		if r == '/' || r == '\\' {
+		if r == '/' || r == '\\' || r == ':' {
 			return '_'
 		}
 		return r
@@ -66,11 +66,12 @@ func sanitizeIDForPath(id string) string {
 
 func shortRemoteID8(id string) string {
 	var b strings.Builder
-	b.Grow(8)
+	count := 0
 	for _, r := range id {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			b.WriteRune(r)
-			if b.Len() >= 8 {
+			count++
+			if count >= 8 {
 				break
 			}
 		}

@@ -478,11 +478,12 @@ func newOneDriveSharedStore(
 	proxyCfg ProxyConfig,
 ) (*oneDriveSharedStore, error) {
 	fsName := sanitizeFsName(account.ID, mapping.RemoteDriveID, mapping.RemoteDriveType, mapping.RemoteRootID)
-	httpClient, err := mgr.oauthHTTPClient(ctx, fsName, account.CredentialKey, "onedrive", creds, proxyCfg, nil, mgr.oneDriveHTTPClient)
+	cacheCtx := context.WithoutCancel(ctx)
+	httpClient, err := mgr.oauthHTTPClient(cacheCtx, fsName, account.CredentialKey, "onedrive", creds, proxyCfg, nil, mgr.oneDriveHTTPClient)
 	if err != nil {
 		return nil, err
 	}
-	unauthClient, err := newOneDriveUnauthHTTPClient(ctx, mgr, proxyCfg)
+	unauthClient, err := newOneDriveUnauthHTTPClient(cacheCtx, mgr, proxyCfg)
 	if err != nil {
 		return nil, err
 	}

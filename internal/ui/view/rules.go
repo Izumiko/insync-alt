@@ -298,10 +298,10 @@ func renderRulesTab(vs *viewState) {
 				Recursive:       false,
 			})
 			c.Post(func() {
-				loadingDirs.Delete(relPath)
 				if seq != selLoadSeq || selectedMappingID.Peek() != mapID {
 					return
 				}
+				loadingDirs.Delete(relPath)
 				if err != nil {
 					selectiveErr.Set(err.Error())
 					expandedDirs.Delete(relPath)

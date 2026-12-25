@@ -635,6 +635,10 @@ func TestEngineDownloadMode_ZeroRemoteMutationsAndSafety(t *testing.T) {
 			byPath[c.RelPath] = c
 		}
 
+		// Pause mapping before removing Gamma.txt so watcher does not race with keep_remote restoration.
+		if err := coord.PauseMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("PauseMapping: %v", err)
+		}
 		// Delete local Gamma.txt before resolving gamma.txt with keep_remote to verify primary is re-downloaded if missing.
 		if err := os.Remove(filepath.Join(mp.LocalRoot, "Gamma.txt")); err != nil {
 			t.Fatalf("Remove Gamma.txt: %v", err)
@@ -648,6 +652,9 @@ func TestEngineDownloadMode_ZeroRemoteMutationsAndSafety(t *testing.T) {
 		}
 		if err := coord.ResolveConflict(h.ctx, byPath["beta.txt"].ID, "keep_both"); err != nil {
 			t.Fatalf("ResolveConflict(beta.txt, keep_both): %v", err)
+		}
+		if err := coord.ResumeMapping(h.ctx, mp.ID); err != nil {
+			t.Fatalf("ResumeMapping: %v", err)
 		}
 		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
 
@@ -1040,5 +1047,91 @@ func TestEngineTwoWayReadOnlyPermissionDeniedHint(t *testing.T) {
 	}
 	if !sawHint {
 		t.Fatalf("expected warning activity suggesting switching mode to download, got %+v", acts)
+	}
+}
+
+func TestSelectiveOptIn_MixedCaseAndNonEmptyRemoteRoot(t *testing.T) {
+	for _, useTargeted := range []bool{false, true} {
+		name := "fallback"
+		if useTargeted {
+			name = "targeted"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newTestHarness(t)
+			caps := defaultCaps()
+			caps.SupportsChangeNotify = false
+			caps.CaseSensitive = false
+			acct, mp, drv := h.createAccountAndMapping("acc-ci-"+name, "map-ci-"+name, state.ModeDownload, state.PolicyQueue, false, caps)
+			mp.RemoteRoot = "RootSub"
+			mp.SelectiveDefault = state.SelectiveDefaultExclude
+			if _, err := h.store.UpdateMapping(h.ctx, mp); err != nil {
+				t.Fatalf("UpdateMapping: %v", err)
+			}
+			_ = acct
+			if err := h.store.SetSelectiveRules(h.ctx, mp.ID, []state.SelectiveRule{
+				{MappingID: mp.ID, RelPath: "Docs/Sub", Rule: state.SelectiveInclude},
+				{MappingID: mp.ID, RelPath: "docs/sub/extra.txt", Rule: state.SelectiveInclude},
+				{MappingID: mp.ID, RelPath: "DOCS/File.txt", Rule: state.SelectiveInclude},
+			}); err != nil {
+				t.Fatalf("SetSelectiveRules: %v", err)
+			}
+
+			spy := newSpyRemoteDrive(drv)
+			if useTargeted {
+				h.setRemoteStore(mp.ID, &spyTargetedDrive{spyRemoteDrive: spy})
+			} else {
+				h.setRemoteStore(mp.ID, spy)
+			}
+
+			now := time.Now().UTC()
+			if _, err := drv.SimulateEdit("RootSub/Docs/Sub/extra.txt", []byte("extra"), now); err != nil {
+				t.Fatalf("SimulateEdit extra: %v", err)
+			}
+			if _, err := drv.SimulateEdit("RootSub/Docs/File.txt", []byte("doc-file"), now); err != nil {
+				t.Fatalf("SimulateEdit file: %v", err)
+			}
+			if _, err := drv.SimulateEdit("RootSub/Other/skip.txt", []byte("skip"), now); err != nil {
+				t.Fatalf("SimulateEdit skip: %v", err)
+			}
+
+			// Verify direct fallback deduplicates mixed-case entries under non-empty RemoteRoot.
+			// Use a coordinator with CaseInsensitiveFS=true.
+			coord := h.newCoordinator(func(o *engine.Options) {
+				o.CaseInsensitiveFS = boolPtr(true)
+			})
+			if err := coord.Start(h.ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer func() { _ = coord.Stop(context.Background()) }()
+			waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+			if got, ok := readLocalFile(t, mp.LocalRoot, "Docs/Sub/extra.txt"); !ok || got != "extra" {
+				t.Fatalf("Docs/Sub/extra.txt = %q (ok=%v), want extra", got, ok)
+			}
+			if got, ok := readLocalFile(t, mp.LocalRoot, "Docs/File.txt"); !ok || got != "doc-file" {
+				t.Fatalf("Docs/File.txt = %q (ok=%v), want doc-file", got, ok)
+			}
+			if _, ok := readLocalFile(t, mp.LocalRoot, "Other/skip.txt"); ok {
+				t.Fatal("Other/skip.txt must not be downloaded")
+			}
+
+			lists, stats, _ := spy.snapshotCalls()
+			if !useTargeted {
+				// Ancestor "RootSub/Docs" must only be Stat'd once across mixed-case include paths.
+				docsStats := 0
+				for _, s := range stats {
+					if strings.EqualFold(s, "RootSub/Docs") {
+						docsStats++
+					}
+				}
+				if docsStats > 1 {
+					t.Fatalf("expected RootSub/Docs Stat at most once with case-insensitive dedup, got stats=%v lists=%v", stats, lists)
+				}
+				if slices.Contains(lists, "RootSub/Other") || slices.Contains(stats, "RootSub/Other") {
+					t.Fatalf("must not probe unselected RootSub/Other, lists=%v stats=%v", lists, stats)
+				}
+			}
+			spy.assertZeroMutations(t)
+		})
 	}
 }

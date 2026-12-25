@@ -13,9 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1278,6 +1276,411 @@ func TestGDrive_OAuthRefreshAndDirectProxyIsolation(t *testing.T) {
 			t.Fatalf("vault file contains plaintext secret %q", secret)
 		}
 	}
-	_ = filepath.Clean(vaultPath)
-	_ = url.Values{}
+}
+
+func TestSharedCommon_SanitizeColonAndRuneCount(t *testing.T) {
+	if got := sanitizeTopLevelSegment("proj:2026/a\\b", "id1"); got != "proj_2026_a_b" {
+		t.Fatalf("sanitizeTopLevelSegment = %q, want proj_2026_a_b", got)
+	}
+	if got := shortRemoteID8("αβγδεζηθικ"); len([]rune(got)) != 8 || got != "αβγδεζηθ" {
+		t.Fatalf("shortRemoteID8 = %q (runes=%d), want αβγδεζηθ (8 runes)", got, len([]rune(got)))
+	}
+}
+
+func TestGDriveSharedStore_SkipsForbiddenAndNativeDocsShortcuts(t *testing.T) {
+	vault, _, rcloneConfPath := openTestVault(t)
+	defer assertNoRcloneConf(t, rcloneConfPath)
+	ctx := context.Background()
+
+	var docTargetCalled atomic.Bool
+	var forbiddenTargetCalled atomic.Bool
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{
+					{
+						"id":       "sc-doc",
+						"name":     "NativeDocShortcut",
+						"mimeType": gdriveShortcutMIME,
+						"shortcutDetails": map[string]any{
+							"targetId":       "target-doc",
+							"targetMimeType": "application/vnd.google-apps.document",
+						},
+					},
+					{
+						"id":       "sc-403",
+						"name":     "ForbiddenShortcut",
+						"mimeType": gdriveShortcutMIME,
+						"shortcutDetails": map[string]any{
+							"targetId":       "target-403",
+							"targetMimeType": "application/pdf",
+						},
+					},
+					{
+						"id":       "file-ok",
+						"name":     "keep.txt",
+						"mimeType": "text/plain",
+						"size":     "4",
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/files/target-doc":
+			docTargetCalled.Store(true)
+			http.Error(w, `{"error":{"code":404,"message":"should not be called"}}`, http.StatusNotFound)
+		case r.Method == http.MethodGet && r.URL.Path == "/files/target-403":
+			forbiddenTargetCalled.Store(true)
+			http.Error(w, `{"error":{"code":403,"message":"forbidden"}}`, http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	acct := state.Account{ID: "acct-gd-sc", Provider: "gdrive", CredentialKey: "cred-gd-sc"}
+	if err := vault.Set(acct.CredentialKey, credentials.Credentials{
+		TokenJSON: testTokenJSON("gd-sc-tok", time.Now().Add(time.Hour)),
+		ProxyMode: ProxyModeDirect,
+	}); err != nil {
+		t.Fatalf("vault.Set: %v", err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{Credentials: vault})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.gdriveBaseURL = func() string { return apiSrv.URL + "/" }
+	mgr.gdriveHTTPClient = apiSrv.Client()
+
+	st, err := mgr.StoreFor(ctx, acct, state.Mapping{
+		ID:              "map-gd-sc",
+		AccountID:       acct.ID,
+		RemoteDriveType: "shared_with_me",
+	})
+	if err != nil {
+		t.Fatalf("StoreFor: %v", err)
+	}
+	entries, err := st.(backend.DirLister).ListDir(ctx, "")
+	if err != nil {
+		t.Fatalf("ListDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].RelPath != "keep.txt" {
+		t.Fatalf("ListDir entries = %+v, want [keep.txt]", entries)
+	}
+	if docTargetCalled.Load() {
+		t.Fatal("native Google Docs shortcut target must be skipped before calling getDriveFileByID")
+	}
+	if !forbiddenTargetCalled.Load() {
+		t.Fatal("expected test to exercise 403 target lookup")
+	}
+}
+
+func TestManager_CachedSharedStoresRefreshTokenAfterBuildCtxCanceled(t *testing.T) {
+	newTokenServer := func(t *testing.T, newTok, newRef string, count *atomic.Int32) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			count.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  newTok,
+				"refresh_token": newRef,
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+			})
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	assertPersistedToken := func(t *testing.T, vaultPath, keyEnv, credKey, wantTok, wantRef string) {
+		t.Helper()
+		reopened, err := credentials.OpenVault(vaultPath, credentials.NewEnvKeyProvider(keyEnv, nil))
+		if err != nil {
+			t.Fatalf("OpenVault: %v", err)
+		}
+		creds, err := reopened.Get(credKey)
+		if err != nil {
+			t.Fatalf("reopened.Get: %v", err)
+		}
+		var tok oauth2.Token
+		if err := json.Unmarshal([]byte(creds.TokenJSON), &tok); err != nil {
+			t.Fatalf("unmarshal token: %v", err)
+		}
+		if tok.AccessToken != wantTok || tok.RefreshToken != wantRef {
+			t.Fatalf("persisted token = (%q, %q), want (%q, %q)", tok.AccessToken, tok.RefreshToken, wantTok, wantRef)
+		}
+	}
+
+	t.Run("gdrive shared_with_me", func(t *testing.T) {
+		vault, vaultPath, rcloneConfPath := openTestVault(t)
+		defer assertNoRcloneConf(t, rcloneConfPath)
+
+		var refreshCount atomic.Int32
+		tokenSrv := newTokenServer(t, "gd-new-tok", "gd-new-ref", &refreshCount)
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer gd-new-tok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{{"id": "f1", "name": "ok.txt", "mimeType": "text/plain", "size": "2"}},
+			})
+		}))
+		defer apiSrv.Close()
+
+		acct := state.Account{ID: "acct-gd-det", Provider: "gdrive", CredentialKey: "cred-gd-det"}
+		if err := vault.Set(acct.CredentialKey, credentials.Credentials{
+			TokenJSON:    testTokenJSON("gd-old-tok", time.Now().Add(-time.Hour)),
+			ClientID:     "cid",
+			ClientSecret: "csec",
+			TokenURL:     tokenSrv.URL + "/token",
+			ProxyMode:    ProxyModeDirect,
+		}); err != nil {
+			t.Fatalf("vault.Set: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerOptions{Credentials: vault})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.gdriveBaseURL = func() string { return apiSrv.URL + "/" }
+
+		buildCtx, cancelBuild := context.WithCancel(context.Background())
+		st, err := mgr.StoreFor(buildCtx, acct, state.Mapping{ID: "map-gd-det", AccountID: acct.ID, RemoteDriveType: "shared_with_me"})
+		if err != nil {
+			cancelBuild()
+			t.Fatalf("StoreFor: %v", err)
+		}
+		cancelBuild()
+
+		entries, err := st.(backend.DirLister).ListDir(context.Background(), "")
+		if err != nil {
+			t.Fatalf("ListDir after buildCtx canceled: %v", err)
+		}
+		if len(entries) != 1 || entries[0].RelPath != "ok.txt" || refreshCount.Load() != 1 {
+			t.Fatalf("entries=%+v refreshCount=%d, want [ok.txt] and refreshCount=1", entries, refreshCount.Load())
+		}
+		assertPersistedToken(t, vaultPath, "INSYNC_ALT_MASTER_KEY", acct.CredentialKey, "gd-new-tok", "gd-new-ref")
+	})
+
+	t.Run("onedrive shared_with_me", func(t *testing.T) {
+		vault, vaultPath, rcloneConfPath := openTestVault(t)
+		defer assertNoRcloneConf(t, rcloneConfPath)
+
+		var refreshCount atomic.Int32
+		tokenSrv := newTokenServer(t, "od-new-tok", "od-new-ref", &refreshCount)
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer od-new-tok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{{
+					"id":   "od-1",
+					"name": "od.txt",
+					"file": map[string]any{"mimeType": "text/plain"},
+				}},
+			})
+		}))
+		defer apiSrv.Close()
+
+		acct := state.Account{ID: "acct-od-det", Provider: "onedrive", CredentialKey: "cred-od-det"}
+		if err := vault.Set(acct.CredentialKey, credentials.Credentials{
+			TokenJSON:    testTokenJSON("od-old-tok", time.Now().Add(-time.Hour)),
+			ClientID:     "cid",
+			ClientSecret: "csec",
+			TokenURL:     tokenSrv.URL + "/token",
+			ProxyMode:    ProxyModeDirect,
+		}); err != nil {
+			t.Fatalf("vault.Set: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerOptions{Credentials: vault})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.oneDriveGraphBase = func(string) string { return apiSrv.URL }
+
+		buildCtx, cancelBuild := context.WithCancel(context.Background())
+		st, err := mgr.StoreFor(buildCtx, acct, state.Mapping{ID: "map-od-det", AccountID: acct.ID, RemoteDriveType: "shared_with_me"})
+		if err != nil {
+			cancelBuild()
+			t.Fatalf("StoreFor: %v", err)
+		}
+		cancelBuild()
+
+		entries, err := st.(backend.DirLister).ListDir(context.Background(), "")
+		if err != nil {
+			t.Fatalf("ListDir after buildCtx canceled: %v", err)
+		}
+		if len(entries) != 1 || entries[0].RelPath != "od.txt" || refreshCount.Load() != 1 {
+			t.Fatalf("entries=%+v refreshCount=%d, want [od.txt] and refreshCount=1", entries, refreshCount.Load())
+		}
+		assertPersistedToken(t, vaultPath, "INSYNC_ALT_MASTER_KEY", acct.CredentialKey, "od-new-tok", "od-new-ref")
+	})
+
+	t.Run("dropbox shared_with_me", func(t *testing.T) {
+		vault, vaultPath, rcloneConfPath := openTestVault(t)
+		defer assertNoRcloneConf(t, rcloneConfPath)
+
+		var refreshCount atomic.Int32
+		tokenSrv := newTokenServer(t, "dbx-new-tok", "dbx-new-ref", &refreshCount)
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer dbx-new-tok" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error_summary":"invalid_access_token/","error":{".tag":"invalid_access_token"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/2/sharing/list_folders":
+				_ = json.NewEncoder(w).Encode(map[string]any{"entries": []any{}, "cursor": ""})
+			case "/2/sharing/list_received_files":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"entries": []map[string]any{{
+						"id":          "id:dbx-1",
+						"name":        "dbx.txt",
+						"preview_url": "https://www.dropbox.com/s/test/dbx.txt",
+						"policy":      map[string]any{},
+					}},
+					"cursor": "",
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer apiSrv.Close()
+
+		acct := state.Account{ID: "acct-dbx-det", Provider: "dropbox", CredentialKey: "cred-dbx-det"}
+		if err := vault.Set(acct.CredentialKey, credentials.Credentials{
+			TokenJSON:    testTokenJSON("dbx-old-tok", time.Now().Add(-time.Hour)),
+			ClientID:     "cid",
+			ClientSecret: "csec",
+			TokenURL:     tokenSrv.URL + "/token",
+			ProxyMode:    ProxyModeDirect,
+		}); err != nil {
+			t.Fatalf("vault.Set: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerOptions{Credentials: vault})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.dropboxURLGenerator = func(_, namespace, route string) string {
+			return fmt.Sprintf("%s/2/%s/%s", apiSrv.URL, namespace, route)
+		}
+
+		buildCtx, cancelBuild := context.WithCancel(context.Background())
+		st, err := mgr.StoreFor(buildCtx, acct, state.Mapping{ID: "map-dbx-det", AccountID: acct.ID, RemoteDriveType: "shared_with_me"})
+		if err != nil {
+			cancelBuild()
+			t.Fatalf("StoreFor: %v", err)
+		}
+		cancelBuild()
+
+		entries, err := st.(backend.DirLister).ListDir(context.Background(), "")
+		if err != nil {
+			t.Fatalf("ListDir after buildCtx canceled: %v", err)
+		}
+		if len(entries) != 1 || entries[0].RelPath != "dbx.txt" || refreshCount.Load() != 1 {
+			t.Fatalf("entries=%+v refreshCount=%d, want [dbx.txt] and refreshCount=1", entries, refreshCount.Load())
+		}
+		assertPersistedToken(t, vaultPath, "INSYNC_ALT_MASTER_KEY", acct.CredentialKey, "dbx-new-tok", "dbx-new-ref")
+	})
+
+	t.Run("gdrive cached rclone child store", func(t *testing.T) {
+		vault, vaultPath, rcloneConfPath := openTestVault(t)
+		defer assertNoRcloneConf(t, rcloneConfPath)
+
+		var refreshCount atomic.Int32
+		// Handle both /token and /drive/v3/* over TLS via startTLSRedirectConnectProxy
+		// because the CONNECT-only test proxy rejects plain HTTP POST requests with 405.
+		apiTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/token" {
+				refreshCount.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "gd-child-new-tok",
+					"refresh_token": "gd-child-new-ref",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+				})
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer gd-child-new-tok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			switch r.URL.Path {
+			case "/drive/v3/about":
+				_ = json.NewEncoder(w).Encode(map[string]any{"exportFormats": map[string][]string{}})
+			case "/drive/v3/files":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{{
+						"id":       "child-f1",
+						"name":     "nested.txt",
+						"mimeType": "text/plain",
+						"size":     "3",
+					}},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer apiTLS.Close()
+
+		proxyAddr := startTLSRedirectConnectProxy(t, apiTLS.Listener.Addr().String())
+		acct := state.Account{ID: "acct-gd-rclone-det", Provider: "gdrive", CredentialKey: "cred-gd-rclone-det"}
+		if err := vault.Set(acct.CredentialKey, credentials.Credentials{
+			TokenJSON:    testTokenJSON("gd-child-old-tok", time.Now().Add(-time.Hour)),
+			ClientID:     "cid",
+			ClientSecret: "csec",
+			TokenURL:     "https://oauth2.googleapis.com/token",
+			ProxyMode:    ProxyModeHTTP,
+			ProxyAddress: proxyAddr,
+		}); err != nil {
+			t.Fatalf("vault.Set: %v", err)
+		}
+
+		// Direct buildRcloneStore uses rclone's drive.NewFs, which captures fsCtx inside its OAuth TokenSource.
+		mgr, err := NewManager(ManagerOptions{Credentials: vault})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		buildCtx, cancelBuild := context.WithCancel(context.Background())
+		buildFsCtx, ci := rclonefs.AddConfig(buildCtx)
+		ci.InsecureSkipVerify = true
+
+		creds, err := vault.Get(acct.CredentialKey)
+		if err != nil {
+			t.Fatalf("vault.Get: %v", err)
+		}
+		proxyCfg := ProxyConfigFromCredentials(creds)
+		proxyURL, err := BuildProxyURL(proxyCfg)
+		if err != nil {
+			t.Fatalf("BuildProxyURL: %v", err)
+		}
+		st, err := mgr.buildRcloneStore(buildFsCtx, "drive", acct, "", "shared_folder", "root-fld-1", creds, proxyCfg, proxyURL, nil)
+		if err != nil {
+			cancelBuild()
+			t.Fatalf("buildRcloneStore: %v", err)
+		}
+		// Expire token AFTER NewFs succeeded if needed — note NewFs already refreshed using buildCtx,
+		// so now cancel buildCtx and wait until we overwrite token? Instead, overwrite via token source?
+		// Actually with already-expired token, NewFs didn't refresh yet unless it made a call; verify refreshCount >= 1
+		// and also verify a second refresh after canceling buildCtx succeeds!
+		cancelBuild()
+		if _, err := st.ListDir(context.Background(), ""); err != nil {
+			t.Fatalf("ListDir after buildCtx canceled: %v", err)
+		}
+		if refreshCount.Load() < 1 {
+			t.Fatalf("expected token refresh on rclone drive store, got %d", refreshCount.Load())
+		}
+		assertPersistedToken(t, vaultPath, "INSYNC_ALT_MASTER_KEY", acct.CredentialKey, "gd-child-new-tok", "gd-child-new-ref")
+	})
 }

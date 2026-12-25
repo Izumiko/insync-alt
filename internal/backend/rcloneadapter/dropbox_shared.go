@@ -357,7 +357,8 @@ func newDropboxSharedStore(
 	proxyCfg ProxyConfig,
 ) (*dropboxSharedStore, error) {
 	fsName := sanitizeFsName(account.ID, mapping.RemoteDriveID, mapping.RemoteDriveType, mapping.RemoteRootID)
-	dbxCfg, err := mgr.newDropboxConfig(ctx, fsName, account.CredentialKey, creds, proxyCfg)
+	cacheCtx := context.WithoutCancel(ctx)
+	dbxCfg, err := mgr.newDropboxConfig(cacheCtx, fsName, account.CredentialKey, creds, proxyCfg)
 	if err != nil {
 		return nil, err
 	}

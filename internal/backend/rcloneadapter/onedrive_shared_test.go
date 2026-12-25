@@ -481,8 +481,6 @@ func TestOneDriveSharedStore(t *testing.T) {
 	archiveSHA := hex.EncodeToString(archiveSum[:])
 
 	reportBytes := []byte("onedrive-shared-folder-report-content")
-	reportSum := sha256.Sum256(reportBytes)
-	_ = reportSum
 
 	quickXorRaw := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
 	quickXorB64 := base64.StdEncoding.EncodeToString(quickXorRaw)

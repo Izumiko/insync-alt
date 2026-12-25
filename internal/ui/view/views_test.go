@@ -3353,3 +3353,502 @@ func TestMappingsTab_EditDownloadOptInMappingPreservesFieldsAndUseFolder(t *test
 
 	h.assertCleanGraph()
 }
+
+func newConcurrentViewTestHarness(
+	t *testing.T,
+	tab int,
+	opts Options,
+	handler func(req ipc.Request) (any, *ipc.RPCError),
+) *viewTestHarness {
+	t.Helper()
+
+	clientConn, serverConn := net.Pipe()
+	codec := ipc.NewCodec(serverConn)
+	var writeMu sync.Mutex
+	var shutdownSeen atomic.Bool
+	done := make(chan struct{})
+	var reqWG sync.WaitGroup
+	go func() {
+		defer close(done)
+		defer func() { _ = codec.Close() }()
+		for {
+			raw, err := codec.ReadRawFrame()
+			if err != nil {
+				return
+			}
+			var req ipc.Request
+			if err := json.Unmarshal(raw, &req); err != nil {
+				continue
+			}
+			if req.Method == ipc.MethodDaemonShutdown {
+				shutdownSeen.Store(true)
+			}
+			reqWG.Add(1)
+			go func(r ipc.Request) {
+				defer reqWG.Done()
+				res, rpcErr := handler(r)
+				resp := ipc.Response{
+					JSONRPC: ipc.JSONRPCVersion,
+					ID:      r.ID,
+					Error:   rpcErr,
+				}
+				if rpcErr == nil && res != nil {
+					if data, err := json.Marshal(res); err == nil {
+						resp.Result = data
+					}
+				}
+				writeMu.Lock()
+				_ = codec.WriteJSON(resp)
+				writeMu.Unlock()
+			}(req)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = codec.Close()
+		<-done
+		reqWG.Wait()
+	})
+
+	client := ipcclient.New(ipcclient.Options{
+		Endpoint:    "pipe://test-async-views-" + t.Name(),
+		NoAutostart: true,
+		Dial: func(ctx context.Context, endpoint string) (*ipc.Client, error) {
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	if err := client.Start(context.Background()); err != nil {
+		t.Fatalf("client.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	opts.Client = client
+	if opts.Version == "" {
+		opts.Version = "0.1.0"
+	}
+	vs := newViewState(client, opts)
+	vs.activeTab.Set(tab)
+
+	srv := &mockIPCServer{codec: codec, done: done}
+	srv.shutdownSeen.Store(shutdownSeen.Load())
+	h := &viewTestHarness{
+		t:      t,
+		srv:    srv,
+		client: client,
+		vs:     vs,
+	}
+	root := mainView(vs)
+	h.tt = ui.NewTester(func() {
+		h.uiCtx = ui.Current()
+		root()
+	}, 1080, 760)
+	t.Cleanup(h.tt.Close)
+
+	unsub := client.Subscribe(func(snap ipcclient.Snapshot) {
+		h.uiCtx.Post(func() {
+			vs.applySnapshot(snap)
+		})
+		h.posted.Add(1)
+	})
+	t.Cleanup(unsub)
+
+	waitUntil(t, 2*time.Second, "initial snapshot connected", client.Connected)
+	h.tt.Frame()
+	return h
+}
+
+func TestRulesTab_StaleSelectiveChildLoadDoesNotClearNewMappingLoading(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	m1ChildRelease := make(chan struct{})
+	m2ChildRelease := make(chan struct{})
+	m1ChildStarted := make(chan struct{}, 1)
+	m2ChildStarted := make(chan struct{}, 1)
+
+	mappings := []ipc.MappingInfo{
+		{
+			ID: "map-1", AccountID: "acc-1", RemoteDriveID: "drv-1",
+			LocalRoot: "/m1", RemoteRoot: "", Mode: "two_way", SelectiveDefault: "include",
+			Status: "idle", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "map-2", AccountID: "acc-1", RemoteDriveID: "drv-2",
+			LocalRoot: "/m2", RemoteRoot: "", Mode: "two_way", SelectiveDefault: "include",
+			Status: "idle", CreatedAt: now, UpdatedAt: now,
+		},
+	}
+
+	h := newConcurrentViewTestHarness(t, TabRules, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 1, MappingCount: len(mappings)}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-1", Provider: "onedrive", DisplayName: "OD", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{Mappings: slices.Clone(mappings)}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodIgnoreGet:
+			return ipc.IgnoreGetResult{Scope: "global"}, nil
+		case ipc.MethodSelectiveSyncGet:
+			var p ipc.SelectiveSyncGetParams
+			_ = json.Unmarshal(req.Params, &p)
+			return ipc.SelectiveSyncGetResult{MappingID: p.MappingID}, nil
+		case ipc.MethodRemoteListTree:
+			var p ipc.RemoteListTreeParams
+			_ = json.Unmarshal(req.Params, &p)
+			if p.Path == "" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "Shared", IsDir: true},
+				}}, nil
+			}
+			if p.RemoteDriveID == "drv-1" && p.Path == "Shared" {
+				select {
+				case m1ChildStarted <- struct{}{}:
+				default:
+				}
+				<-m1ChildRelease
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "Shared/from-m1.txt", IsDir: false, Size: 10},
+				}}, nil
+			}
+			if p.RemoteDriveID == "drv-2" && p.Path == "Shared" {
+				select {
+				case m2ChildStarted <- struct{}{}:
+				default:
+				}
+				<-m2ChildRelease
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "Shared/from-m2.txt", IsDir: false, Size: 20},
+				}}, nil
+			}
+			return ipc.RemoteListTreeResult{}, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+	t.Cleanup(func() {
+		select {
+		case <-m1ChildRelease:
+		default:
+			close(m1ChildRelease)
+		}
+		select {
+		case <-m2ChildRelease:
+		default:
+			close(m2ChildRelease)
+		}
+	})
+
+	waitUntil(t, 2*time.Second, "map-1 root loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Shared")
+	})
+
+	// Expand Shared on map-1 and wait for its child RPC to block.
+	if err := h.tt.Focus("Remote Files & Folders"); err != nil {
+		t.Fatalf("focus tree map-1: %v", err)
+	}
+	h.tt.Key(0, ui.KeyDown)
+	h.tt.Key(0, ui.KeyRight)
+	waitUntil(t, 2*time.Second, "map-1 Shared child load started", func() bool {
+		h.tt.Frame()
+		select {
+		case <-m1ChildStarted:
+			return true
+		default:
+			return false
+		}
+	})
+
+	// Switch to map-2, wait for root, and expand same-named Shared folder.
+	h.selectOption("Mapping", "OD (/m2 → /)")
+	waitUntil(t, 2*time.Second, "map-2 root loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Shared") && !h.tt.HasText("Loading…")
+	})
+	if err := h.tt.Focus("Remote Files & Folders"); err != nil {
+		t.Fatalf("focus tree map-2: %v", err)
+	}
+	h.tt.Key(0, ui.KeyDown)
+	h.tt.Key(0, ui.KeyRight)
+	waitUntil(t, 2*time.Second, "map-2 Shared child load started", func() bool {
+		h.tt.Frame()
+		select {
+		case <-m2ChildStarted:
+			return true
+		default:
+			return false
+		}
+	})
+	if !h.tt.HasText("Loading…") {
+		t.Fatalf("expected Loading… indicator for map-2 Shared; texts=%v", h.tt.Texts())
+	}
+
+	// Release slow map-1 response; map-2 MUST still show Loading…!
+	close(m1ChildRelease)
+	time.Sleep(80 * time.Millisecond)
+	h.tt.Frame()
+	if !h.tt.HasText("Loading…") {
+		t.Fatalf("stale map-1 response cleared map-2 loadingDirs indicator; texts=%v", h.tt.Texts())
+	}
+	if h.tt.HasText("from-m1.txt") {
+		t.Fatalf("stale map-1 entry leaked into map-2 tree; texts=%v", h.tt.Texts())
+	}
+
+	// Release map-2 response and verify it completes cleanly.
+	close(m2ChildRelease)
+	waitUntil(t, 2*time.Second, "map-2 Shared child loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("from-m2.txt") && !h.tt.HasText("Loading…")
+	})
+	h.assertCleanGraph()
+}
+
+func TestMappingsTab_SharePointSiteClearAndStaleRemoteBrowseIgnored(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	staleSiteTreeRelease := make(chan struct{})
+	staleSiteTreeStarted := make(chan struct{}, 1)
+	staleAccTreeRelease := make(chan struct{})
+	staleAccTreeStarted := make(chan struct{}, 1)
+
+	var siteReturnZero atomic.Bool
+
+	h := newConcurrentViewTestHarness(t, TabAccounts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 2, MappingCount: 1}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{
+				{ID: "acc-od", Provider: "onedrive", DisplayName: "Work OD", Status: "active", CreatedAt: now, UpdatedAt: now},
+				{ID: "acc-gd", Provider: "gdrive", DisplayName: "Personal GD", Status: "active", CreatedAt: now, UpdatedAt: now},
+			}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{Mappings: []ipc.MappingInfo{{
+				ID: "map-sp", AccountID: "acc-od", RemoteDriveID: "drv-sp", RemoteDriveType: "documentLibrary",
+				RemoteRootID: "root-1", LocalRoot: "/sp", Mode: "download", Status: "idle", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodRemoteListDrives:
+			var p ipc.RemoteListDrivesParams
+			_ = json.Unmarshal(req.Params, &p)
+			if p.AccountID == "acc-od" && p.SiteID == "site-fin" {
+				if siteReturnZero.Load() {
+					return ipc.RemoteListDrivesResult{Drives: nil}, nil
+				}
+				return ipc.RemoteListDrivesResult{Drives: []ipc.RemoteDriveInfo{
+					{ID: "drv-fin", DriveType: "documentLibrary", Name: "Finance Docs"},
+				}}, nil
+			}
+			if p.AccountID == "acc-od" {
+				return ipc.RemoteListDrivesResult{Drives: []ipc.RemoteDriveInfo{
+					{ID: "drv-me", DriveType: "personal", Name: "OneDrive", IsDefault: true},
+				}}, nil
+			}
+			return ipc.RemoteListDrivesResult{Drives: []ipc.RemoteDriveInfo{
+				{ID: "", DriveType: "", Name: "My Drive", IsDefault: true},
+			}}, nil
+		case ipc.MethodRemoteSearchSites:
+			var p ipc.RemoteSearchSitesParams
+			_ = json.Unmarshal(req.Params, &p)
+			if p.Query == "Empty" {
+				return ipc.RemoteSearchSitesResult{}, nil
+			}
+			return ipc.RemoteSearchSitesResult{Sites: []ipc.RemoteSiteInfo{
+				{ID: "site-fin", Name: "Finance Portal"},
+			}}, nil
+		case ipc.MethodRemoteListTree:
+			var p ipc.RemoteListTreeParams
+			_ = json.Unmarshal(req.Params, &p)
+			if p.RemoteDriveID == "drv-fin" {
+				select {
+				case staleSiteTreeStarted <- struct{}{}:
+				default:
+				}
+				<-staleSiteTreeRelease
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "stale-finance.pdf", IsDir: false, Size: 99},
+				}}, nil
+			}
+			if p.RemoteDriveID == "drv-me" {
+				select {
+				case staleAccTreeStarted <- struct{}{}:
+				default:
+				}
+				<-staleAccTreeRelease
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "stale-onedrive.txt", IsDir: false, Size: 42},
+				}}, nil
+			}
+			return ipc.RemoteListTreeResult{}, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+	t.Cleanup(func() {
+		select {
+		case <-staleSiteTreeRelease:
+		default:
+			close(staleSiteTreeRelease)
+		}
+		select {
+		case <-staleAccTreeRelease:
+		default:
+			close(staleAccTreeRelease)
+		}
+	})
+
+	// Verify live locale switch updates mappingSpaceBadges and friendlyMode("download").
+	h.tt.SetLocale(LocaleEn)
+	t.Cleanup(func() { h.tt.SetLocale("") })
+	h.tt.Frame()
+	if !h.tt.HasText("SharePoint") || !h.tt.HasText("Pinned") {
+		t.Fatalf("expected English space badges SharePoint and Pinned; texts=%v", h.tt.Texts())
+	}
+	if got := friendlyMode("download"); got != tr("mode.download") {
+		t.Fatalf("friendlyMode(download) = %q, want %q", got, tr("mode.download"))
+	}
+	h.tt.SetLocale(LocaleZh)
+	h.tt.Frame()
+	if !h.tt.HasText("已固定共享目录") {
+		t.Fatalf("expected live locale switch to update pinned space badge to 已固定共享目录; texts=%v", h.tt.Texts())
+	}
+	h.tt.SetLocale(LocaleEn)
+	h.tt.Frame()
+
+	// Open New Mapping and verify no_sites does NOT appear before searching.
+	if err := h.tt.Click("New Mapping"); err != nil {
+		t.Fatalf("click New Mapping: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "onedrive drives loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("OneDrive · Personal")
+	})
+	if err := h.tt.Click("Search SharePoint Sites"); err != nil {
+		t.Fatalf("open SharePoint search: %v", err)
+	}
+	h.fillInput("SharePoint Site Query", "Empty")
+	h.tt.Frame()
+	if h.tt.HasText("No SharePoint sites found.") {
+		t.Fatalf("no_sites must NOT appear before clicking Search Sites; texts=%v", h.tt.Texts())
+	}
+	if err := h.tt.Click("Search Sites"); err != nil {
+		t.Fatalf("search Empty sites: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "no_sites shown after empty search", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("No SharePoint sites found.")
+	})
+
+	// Search real site, select it, start slow Load Remote, then click Back to Personal Spaces (Clear Site).
+	h.fillInput("SharePoint Site Query", "Finance")
+	if err := h.tt.Click("Search Sites"); err != nil {
+		t.Fatalf("search Finance sites: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "Finance Portal shown", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Finance Portal")
+	})
+	if err := h.tt.Click("Finance Portal"); err != nil {
+		t.Fatalf("select Finance Portal: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "Finance Docs selected", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Finance Docs · SharePoint")
+	})
+
+	if err := h.tt.Click("Load Remote"); err != nil {
+		t.Fatalf("click Load Remote on site: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "site ListRemoteTree started", func() bool {
+		h.tt.Frame()
+		select {
+		case <-staleSiteTreeStarted:
+			return true
+		default:
+			return false
+		}
+	})
+
+	// Clear site: must reset spaceKey to Personal and ignore stale Finance tree response.
+	if err := h.tt.Click("Back to Personal Spaces"); err != nil {
+		t.Fatalf("click Back to Personal Spaces: %v", err)
+	}
+	close(staleSiteTreeRelease)
+	time.Sleep(80 * time.Millisecond)
+	h.tt.Frame()
+	if h.tt.HasText("stale-finance.pdf") {
+		t.Fatalf("stale SharePoint ListRemoteTree leaked after Clear Site; texts=%v", h.tt.Texts())
+	}
+	waitUntil(t, 2*time.Second, "OneDrive personal space restored after Clear Site", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("OneDrive · Personal")
+	})
+
+	// Selecting a site that returns zero drives must reset spaceKey back to default.
+	siteReturnZero.Store(true)
+	if err := h.tt.Click("Search SharePoint Sites"); err != nil {
+		t.Fatalf("reopen SharePoint search: %v", err)
+	}
+	h.fillInput("SharePoint Site Query", "Finance")
+	if err := h.tt.Click("Search Sites"); err != nil {
+		t.Fatalf("search Finance sites again: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "Finance Portal shown again", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Finance Portal")
+	})
+	if err := h.tt.Click("Finance Portal"); err != nil {
+		t.Fatalf("select zero-drive Finance Portal: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "spaceKey reset to Main Drive on zero-drive site", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Main Drive") && !h.tt.HasText("Finance Docs · SharePoint")
+	})
+	siteReturnZero.Store(false)
+
+	// Return to personal spaces so personal drive is active, then start slow Load Remote and switch account.
+	if err := h.tt.Click("Back to Personal Spaces"); err != nil {
+		t.Fatalf("click Back to Personal Spaces 2: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "OneDrive personal space restored 2", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("OneDrive · Personal")
+	})
+	if err := h.tt.Click("Load Remote"); err != nil {
+		t.Fatalf("click Load Remote on personal OD: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "OD personal ListRemoteTree started", func() bool {
+		h.tt.Frame()
+		select {
+		case <-staleAccTreeStarted:
+			return true
+		default:
+			return false
+		}
+	})
+	h.selectOption("Account", "Personal GD")
+	close(staleAccTreeRelease)
+	time.Sleep(80 * time.Millisecond)
+	h.tt.Frame()
+	if h.tt.HasText("stale-onedrive.txt") {
+		t.Fatalf("stale OneDrive ListRemoteTree leaked after account switch; texts=%v", h.tt.Texts())
+	}
+	waitUntil(t, 2*time.Second, "gdrive My Drive loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("My Drive")
+	})
+
+	h.assertCleanGraph()
+}

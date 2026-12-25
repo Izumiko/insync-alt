@@ -193,19 +193,6 @@ func isDownloadMapping(snap ipcclient.Snapshot, mappingID string) bool {
 	return ok && strings.EqualFold(strings.TrimSpace(m.Mode), "download")
 }
 
-func friendlySyncMode(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "two_way":
-		return tr("mode.two_way")
-	case "backup":
-		return tr("mode.backup")
-	case "download":
-		return tr("mode.download")
-	default:
-		return raw
-	}
-}
-
 func mappingModeBadgeStyle(mode string) s.Attr {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "backup":
@@ -281,21 +268,21 @@ func formatRemoteDriveLabel(d ipc.RemoteDriveInfo) string {
 	return label
 }
 
-func mappingSpaceBadges(m ipc.MappingInfo) []string {
+func mappingSpaceBadges(m ipc.MappingInfo) []func() string {
 	dt := strings.TrimSpace(m.RemoteDriveType)
 	id := strings.TrimSpace(m.RemoteDriveID)
 	rootID := strings.TrimSpace(m.RemoteRootID)
 	if dt == "" && id == "" && rootID == "" {
 		return nil
 	}
-	var badges []string
+	var badges []func() string
 	if dt != "" {
-		badges = append(badges, friendlyDriveType(dt))
+		badges = append(badges, func() string { return friendlyDriveType(dt) })
 	} else if id != "" {
-		badges = append(badges, id)
+		badges = append(badges, func() string { return id })
 	}
 	if rootID != "" {
-		badges = append(badges, tr("mappings.space_pinned"))
+		badges = append(badges, func() string { return tr("mappings.space_pinned") })
 	}
 	return badges
 }
@@ -668,7 +655,7 @@ func renderMappingRow(vs *viewState, m ipc.MappingInfo, onEdit, onDelete func())
 			for _, badge := range mappingSpaceBadges(m) {
 				ui.Text(badge).Style(badgePillStyle)
 			}
-			ui.Text(func() string { return friendlySyncMode(mode) }).Style(mappingModeBadgeStyle(mode))
+			ui.Text(func() string { return friendlyMode(mode) }).Style(mappingModeBadgeStyle(mode))
 			if mode == "backup" && m.BackupDeleteRemote {
 				ui.Text(func() string { return tr("mappings.backup_delete_remote") }).Style(backupBadgeStyle)
 			}
@@ -1481,6 +1468,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 		siteResults := ui.NewSignalFunc([]ipc.RemoteSiteInfo(nil), nil)
 		sitesLoading := ui.NewSignal(false)
 		sitesErr := ui.NewSignal("")
+		hasSearchedSites := ui.NewSignal(false)
 		activeSiteID := ui.NewSignal("")
 		activeSiteName := ui.NewSignal("")
 
@@ -1532,6 +1520,18 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			selectiveDefault.Set(res.SelectiveDefault)
 		}
 
+		loadSeq := 0
+		resetBrowserAndPinState := func() {
+			loadSeq++
+			pinnedTop = pinnedSharedFolder{}
+			pinnedLabel.Set("")
+			checkedEntries.Clear()
+			browsePath.Set("")
+			browseEntries.Set(nil)
+			browseErr.Set("")
+			browseLoading.Set(false)
+		}
+
 		drivesSeq := 0
 		loadDrives := func(c *ui.Context, accID, siteID string) {
 			if vs.client == nil || accID == "" {
@@ -1557,10 +1557,14 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 						return
 					}
 					drives.Set(res)
-					if siteID != "" && len(res) > 0 {
-						first := remoteSpaceRef{DriveID: res[0].ID, DriveType: res[0].DriveType, RootID: res[0].RootID}
-						pinnedLabel.Set("")
-						applySpaceChange(first)
+					if siteID != "" {
+						resetBrowserAndPinState()
+						if len(res) > 0 {
+							first := remoteSpaceRef{DriveID: res[0].ID, DriveType: res[0].DriveType, RootID: res[0].RootID}
+							applySpaceChange(first)
+							return
+						}
+						applySpaceChange(remoteSpaceRef{})
 						return
 					}
 					if !req.edit && spaceKey.Peek() == (remoteSpaceRef{}).key() {
@@ -1592,6 +1596,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			seq := sitesSeq
 			sitesLoading.Set(true)
 			sitesErr.Set("")
+			hasSearchedSites.Set(false)
 			go func() {
 				res, err := vs.client.SearchRemoteSites(context.Background(), ipc.RemoteSearchSitesParams{
 					AccountID: accID,
@@ -1607,12 +1612,12 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 						siteResults.Set(nil)
 						return
 					}
+					hasSearchedSites.Set(true)
 					siteResults.Set(res)
 				})
 			}()
 		}
 
-		loadSeq := 0
 		loadRemoteEntries := func(c *ui.Context, targetPath string) {
 			if vs.client == nil {
 				return
@@ -1624,11 +1629,12 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			}
 			loadSeq++
 			seq := loadSeq
+			expectedSpaceKey := spaceKey.Peek()
 			targetPath = cleanRemoteRelPath(targetPath)
 			browsePath.Set(targetPath)
 			browseLoading.Set(true)
 			browseErr.Set("")
-			curSpace := parseRemoteSpaceKey(spaceKey.Peek())
+			curSpace := parseRemoteSpaceKey(expectedSpaceKey)
 			go func() {
 				entries, err := vs.client.ListRemoteTree(context.Background(), ipc.RemoteListTreeParams{
 					AccountID:       accID,
@@ -1639,7 +1645,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 					Recursive:       false,
 				})
 				c.Post(func() {
-					if !isCurrentDialog() || seq != loadSeq {
+					if !isCurrentDialog() || seq != loadSeq || accountID.Peek() != accID || spaceKey.Peek() != expectedSpaceKey {
 						return
 					}
 					browseLoading.Set(false)
@@ -1667,19 +1673,17 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			return accountID.Get()
 		}, func(accID, prevAccID string) {
 			if prevAccID != "" && accID != prevAccID {
+				sitesSeq++
 				siteSearchOpen.Set(false)
 				siteQuery.Set("")
 				siteResults.Set(nil)
+				sitesLoading.Set(false)
 				sitesErr.Set("")
+				hasSearchedSites.Set(false)
 				activeSiteID.Set("")
 				activeSiteName.Set("")
-				pinnedTop = pinnedSharedFolder{}
-				pinnedLabel.Set("")
-				checkedEntries.Clear()
+				resetBrowserAndPinState()
 				browserOpen.Set(false)
-				browsePath.Set("")
-				browseEntries.Set(nil)
-				browseErr.Set("")
 				applySpaceChange(remoteSpaceRef{})
 			}
 			if accID != "" {
@@ -1802,12 +1806,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 					})
 					ui.SelectNamed(spaceKey, spaceOptions, spaceOptionName).Label(func() string { return tr("mapping_dialog.space") }).OnChange(func() {
 						nextSpace := parseRemoteSpaceKey(spaceKey.Peek())
-						pinnedTop = pinnedSharedFolder{}
-						pinnedLabel.Set("")
-						checkedEntries.Clear()
-						browsePath.Set("")
-						browseEntries.Set(nil)
-						browseErr.Set("")
+						resetBrowserAndPinState()
 						applySpaceChange(nextSpace)
 						if browserOpen.Peek() {
 							loadRemoteEntries(ui.Current(), "")
@@ -1842,8 +1841,10 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 									return trf("mapping_dialog.active_site", map[string]any{"name": activeSiteName.Get()})
 								}).Style(badgePillStyle)
 								ui.Button(func() string { return tr("mapping_dialog.clear_site") }).OnClick(func() {
+									resetBrowserAndPinState()
 									activeSiteID.Set("")
 									activeSiteName.Set("")
+									applySpaceChange(remoteSpaceRef{})
 									loadDrives(ui.Current(), accountID.Peek(), "")
 								})
 							})
@@ -1851,7 +1852,9 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 						ui.Show(siteSearchOpen.Get, func() {
 							ui.Column().Style(subPanelStyle).Children(func() {
 								ui.Row().Style(rowCenterStyle).Children(func() {
-									ui.TextInput(siteQuery).Label(func() string { return tr("mapping_dialog.site_query_label") }).Placeholder(func() string { return tr("mapping_dialog.site_query_placeholder") }).Style(s.Grow(1), s.MinWidth(0))
+									ui.TextInput(siteQuery).Label(func() string { return tr("mapping_dialog.site_query_label") }).Placeholder(func() string { return tr("mapping_dialog.site_query_placeholder") }).Style(s.Grow(1), s.MinWidth(0)).OnChange(func() {
+										hasSearchedSites.Set(false)
+									})
 									ui.Button(func() string { return tr("mapping_dialog.search_sites_btn") }).Disabled(func() bool {
 										return vs.client == nil || sitesLoading.Get() || strings.TrimSpace(siteQuery.Get()) == ""
 									}).OnClick(func() {
@@ -1870,6 +1873,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 												return site.ID
 											}, func(site ipc.RemoteSiteInfo) {
 												ui.Button(site.Name).Style(s.Justify(s.Start)).OnClick(func() {
+													resetBrowserAndPinState()
 													activeSiteID.Set(site.ID)
 													activeSiteName.Set(site.Name)
 													siteSearchOpen.Set(false)
@@ -1878,7 +1882,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 											})
 										})
 									}, func() {
-										ui.Show(func() bool { return strings.TrimSpace(siteQuery.Get()) != "" && sitesErr.Get() == "" }, func() {
+										ui.Show(func() bool { return hasSearchedSites.Get() && sitesErr.Get() == "" }, func() {
 											ui.Text(func() string { return tr("mapping_dialog.no_sites") }).Style(smallMutedStyle)
 										})
 									})
@@ -2046,7 +2050,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 				ui.Row().Style(rowStyle).Children(func() {
 					ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
 						ui.Text(func() string { return tr("mapping_dialog.mode") }).Style(fieldLabelStyle)
-						ui.SelectNamed(mode, mappingModes, friendlySyncMode).Label(func() string { return tr("mapping_dialog.mode") }).OnChange(func() {
+						ui.SelectNamed(mode, mappingModes, friendlyMode).Label(func() string { return tr("mapping_dialog.mode") }).OnChange(func() {
 							modeOverridden = true
 						})
 					})

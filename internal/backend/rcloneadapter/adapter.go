@@ -236,7 +236,13 @@ func (m *Manager) buildRcloneStore(
 		}
 	}
 
-	rfs, err := ri.NewFs(fsCtx, fsName, "", rcloneCfg)
+	// Detach the cached rclone Fs and its OAuth TokenSource from short-lived caller contexts.
+	cacheCtx := context.WithoutCancel(ctx)
+	cacheFsCtx, cacheCI := fs.AddConfig(cacheCtx)
+	cacheCI.LowLevelRetries = m.lowLevelRetries
+	cacheCI.HTTPProxy = proxyURL
+
+	rfs, err := ri.NewFs(cacheFsCtx, fsName, "", rcloneCfg)
 	if err != nil {
 		return nil, mapError(err)
 	}

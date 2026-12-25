@@ -122,7 +122,7 @@ func (m *Manager) buildSharedWithMeStore(
 ) (backend.RemoteStore, error) {
 	switch rcloneName {
 	case "drive":
-		return newGDriveSharedStore(ctx, m, account, mapping, creds, proxyCfg)
+		return newGDriveSharedStore(context.WithoutCancel(ctx), m, account, mapping, creds, proxyCfg)
 	default:
 		return nil, fmt.Errorf("rcloneadapter: shared_with_me store for provider %q is not implemented", account.Provider)
 	}
@@ -157,7 +157,8 @@ func newGDriveSharedStore(
 	proxyCfg ProxyConfig,
 ) (*gdriveSharedStore, error) {
 	fsName := sanitizeFsName(account.ID, mapping.RemoteDriveID, mapping.RemoteDriveType, mapping.RemoteRootID)
-	svc, httpClient, err := mgr.newGDriveService(ctx, fsName, account.CredentialKey, creds, proxyCfg)
+	cacheCtx := context.WithoutCancel(ctx)
+	svc, httpClient, err := mgr.newGDriveService(cacheCtx, fsName, account.CredentialKey, creds, proxyCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -295,13 +296,12 @@ func (g *gdriveSharedStore) Stat(ctx context.Context, remoteRelPath string) (bac
 	if err != nil {
 		return backend.RemoteEntry{}, err
 	}
-	topName, subRel := splitTopSegment(rel)
+	_, subRel := splitTopSegment(rel)
 	item, _, err := g.resolvePath(ctx, rel, subRel == "")
 	if err != nil {
 		return backend.RemoteEntry{}, err
 	}
 	if subRel == "" {
-		_ = topName
 		return item.Entry, nil
 	}
 	if !item.IsDir {
@@ -637,12 +637,15 @@ func (g *gdriveSharedStore) refreshTopLevel(ctx context.Context) ([]sharedTopIte
 			if f.ShortcutDetails == nil || f.ShortcutDetails.TargetId == "" {
 				continue
 			}
+			if isGoogleNativeNonFolder(f.ShortcutDetails.TargetMimeType) {
+				continue
+			}
 			targetID = f.ShortcutDetails.TargetId
 			targetRK := f.ShortcutDetails.TargetResourceKey
 			target, err := g.getDriveFileByID(ctx, targetID, targetRK)
 			if err != nil {
-				if errors.Is(err, backend.ErrNotFound) {
-					// Skip dangling shortcuts cleanly.
+				if errors.Is(err, backend.ErrNotFound) || errors.Is(err, backend.ErrPermissionDenied) {
+					// Skip dangling or unreadable shortcuts cleanly.
 					continue
 				}
 				return nil, err

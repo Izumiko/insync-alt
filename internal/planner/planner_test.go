@@ -2991,3 +2991,139 @@ func TestPlanDownloadMode_CanonicalVsCaseCollisionBaseResolution(t *testing.T) {
 		}
 	})
 }
+
+func TestPlan_DownloadMode_DirToFileWithSurvivingLocalChildren(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+
+	t.Run("queue suppresses DeleteLocal and Download and records conflict", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: true,
+				ConflictPolicy:      state.PolicyQueue,
+			},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Hostname:                "host",
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("docs", "d1", "rd1", t0),
+				makeBaseFile("docs/old.txt", "f-old", "r-old", 5, t0, "h-old", "e-old"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("docs", "d1", t0),
+				makeLocalFile("docs/old.txt", "f-old", 5, t0, "h-old"),
+				makeLocalFile("docs/local_only.txt", "f-loc", 9, t1, "h-loc"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("docs", "r-file", 12, t1, "h-file", "e-file"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		if dels := findActions(res.Actions, planner.DeleteLocal, "docs"); len(dels) != 0 {
+			t.Fatalf("must NOT DeleteLocal(docs) with surviving local-only child, got %+v", res.Actions)
+		}
+		if dls := findActions(res.Actions, planner.Download, "docs"); len(dls) != 0 {
+			t.Fatalf("must NOT schedule Download(docs) onto non-empty directory, got %+v", res.Actions)
+		}
+		cfs := findActions(res.Actions, planner.RecordConflict, "docs")
+		if len(cfs) != 1 || !cfs[0].IsDir || cfs[0].ConflictKind != planner.ConflictLocalEditRemoteEdit {
+			t.Fatalf("expected RecordConflict(docs, IsDir=true, local_edit_remote_edit), got %+v", res.Actions)
+		}
+	})
+
+	t.Run("auto_rename renames local dir before Download and clears descendant base without deleting inside renamed dir", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: true,
+				ConflictPolicy:      state.PolicyAutoRename,
+			},
+			EffectiveConflictPolicy: state.PolicyAutoRename,
+			Hostname:                "host",
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("docs", "d1", "rd1", t0),
+				makeBaseFile("docs/old.txt", "f-old", "r-old", 5, t0, "h-old", "e-old"),
+				makeBaseFile("docs/mod.txt", "f-mod", "r-mod", 5, t0, "h-mod", "e-mod"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("docs", "d1", t0),
+				makeLocalFile("docs/old.txt", "f-old", 5, t0, "h-old"),
+				makeLocalFile("docs/mod.txt", "f-mod", 7, t1, "h-mod-edited"),
+				makeLocalFile("docs/local_only.txt", "f-loc", 9, t1, "h-loc"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("docs", "r-file", 12, t1, "h-file", "e-file"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		assertNoActionKind(t, res.Actions, planner.DeleteLocal)
+		if len(findActions(res.Actions, planner.RecordConflict, "docs/mod.txt")) != 0 ||
+			len(findActions(res.Actions, planner.AutoRenameLocalConflict, "docs/mod.txt")) != 0 {
+			t.Fatalf("must not emit child conflict actions inside auto-renamed docs dir, got %+v", res.Actions)
+		}
+		for _, child := range []string{"docs/old.txt", "docs/mod.txt"} {
+			ms := findActions(res.Actions, planner.MarkSynced, child)
+			if len(ms) != 1 || ms[0].Local != nil || ms[0].Remote != nil || ms[0].Base == nil {
+				t.Fatalf("expected MarkSynced base cleanup for %s, got %+v", child, res.Actions)
+			}
+		}
+		renameIdx, dlIdx := -1, -1
+		for i, a := range res.Actions {
+			if a.Kind == planner.AutoRenameLocalConflict && a.RelPath == "docs" && a.IsDir {
+				renameIdx = i
+			}
+			if a.Kind == planner.Download && a.RelPath == "docs" {
+				dlIdx = i
+			}
+		}
+		if renameIdx < 0 || dlIdx < 0 || renameIdx >= dlIdx {
+			t.Fatalf("expected AutoRenameLocalConflict(docs, IsDir=true) before Download(docs), got %+v", res.Actions)
+		}
+	})
+
+	t.Run("no surviving local children still deletes dir then downloads file", func(t *testing.T) {
+		res := planner.Plan(planner.PlanInput{
+			Mapping: state.Mapping{
+				ID:                  "map-1",
+				Mode:                state.ModeDownload,
+				DownloadDeleteLocal: true,
+				ConflictPolicy:      state.PolicyQueue,
+			},
+			EffectiveConflictPolicy: state.PolicyQueue,
+			Hostname:                "host",
+			Now:                     t1,
+			Base: []state.Entry{
+				makeBaseDir("docs", "d1", "rd1", t0),
+				makeBaseFile("docs/old.txt", "f-old", "r-old", 5, t0, "h-old", "e-old"),
+			},
+			Local: []watcher.LocalEntry{
+				makeLocalDir("docs", "d1", t0),
+				makeLocalFile("docs/old.txt", "f-old", 5, t0, "h-old"),
+			},
+			Remote: []backend.RemoteEntry{
+				makeRemoteFile("docs", "r-file", 12, t1, "h-file", "e-file"),
+			},
+		})
+		assertNeverMutatesRemote(t, res.Actions)
+		assertNoActionKind(t, res.Actions, planner.RecordConflict, planner.AutoRenameLocalConflict)
+		delChildIdx, delDirIdx, dlIdx := -1, -1, -1
+		for i, a := range res.Actions {
+			if a.Kind == planner.DeleteLocal && a.RelPath == "docs/old.txt" {
+				delChildIdx = i
+			}
+			if a.Kind == planner.DeleteLocal && a.RelPath == "docs" && a.IsDir {
+				delDirIdx = i
+			}
+			if a.Kind == planner.Download && a.RelPath == "docs" {
+				dlIdx = i
+			}
+		}
+		if delChildIdx < 0 || delDirIdx < 0 || dlIdx < 0 || !(delChildIdx < delDirIdx && delDirIdx < dlIdx) {
+			t.Fatalf("expected DeleteLocal(docs/old.txt) < DeleteLocal(docs) < Download(docs), got %+v", res.Actions)
+		}
+	})
+}

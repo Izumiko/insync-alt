@@ -66,7 +66,7 @@
 - **损坏兜底**：启动阶段执行 `PRAGMA quick_check`；若检测到库损坏，将损坏库重命名为 `state.db.corrupt.<timestamp>` 保留现场，重建空快照库并写入恢复告警，绝不静默删除本地或云端数据。
 
 ### 3.3 网盘后端与凭据安全
-- **内嵌 `rclone/fs` 驱动与原生发现/共享接口**：直接内嵌 `github.com/rclone/rclone/fs` 及其 `drive`、`onedrive`、`dropbox`、`webdav` 四个后端，并复用已有依赖（`google.golang.org/api`、Microsoft Graph API、`dropbox-sdk-go-unofficial`）提供团队空间发现与「与我共享」适配，不依赖外部 `rclone` 可执行文件，也绝不读取或修改用户主机上的 `~/.config/rclone/rclone.conf`。
+- **内嵌 `rclone/fs` 驱动与原生发现/共享接口**：直接内嵌 `github.com/rclone/rclone/fs` 及其 `drive`、`onedrive`、`dropbox`、`webdav` 四个后端，并复用已有依赖（`google.golang.org/api`、`dropbox-sdk-go-unofficial`）与直接调用 Microsoft Graph HTTP API 提供团队空间发现与「与我共享」适配，不依赖外部 `rclone` 可执行文件，也绝不读取或修改用户主机上的 `~/.config/rclone/rclone.conf`。
 - **隔离配置与令牌刷新**：通过内存 `configmap.Mapper` 构造驱动配置，按 `(account_id, remote_drive_id, remote_drive_type, remote_root_id)` 隔离缓存后端实例；无论是 `rclone` 后端还是空间发现与共享包装层触发的 OAuth Token 刷新，均通过 `ConfigSet` 串行原子回写到加密凭据库。
 - **加密凭据库与主密钥链**：所有凭据与代理口令以 `AES-256-GCM` 加密保存于 `<DataDir>/credentials.enc`（`0600`）；32 字节主密钥按 `INSYNC_ALT_MASTER_KEY` 环境变量 → systemd `$CREDENTIALS_DIRECTORY/insync-alt-master-key` → OS 原生密钥链（`zalando/go-keyring`） → 本地 `0600` `master.key` 的顺序自动解析，保障桌面与无头自启场景均可免交互解锁。
 

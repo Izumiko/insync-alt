@@ -1796,7 +1796,12 @@ func reconcileTrees(
 		return strings.Compare(triplesByKey[ka].rel, triplesByKey[kb].rel)
 	})
 
+	type deferredDirReplace struct {
+		del     Action
+		replace Action
+	}
 	blockedTypeConflictDirs := make(map[string]bool)
+	var deferredDirReplaces []deferredDirReplace
 	var deferredDirDeletes []Action
 
 	for _, k := range keys {
@@ -1834,6 +1839,24 @@ func reconcileTrees(
 			blockedTypeConflictDirs[t.rel] = true
 		}
 
+		// Defer download-mode dir -> file replacements until after child triples run so surviving
+		// local children never leave Download(file) targeting an existing non-empty directory.
+		if mode == state.ModeDownload && len(itemActs) == 2 &&
+			itemActs[0].Kind == DeleteLocal && itemActs[0].IsDir &&
+			itemActs[1].Kind == Download && itemActs[1].RelPath == itemActs[0].RelPath {
+			deferredDirReplaces = append(deferredDirReplaces, deferredDirReplace{
+				del:     itemActs[0],
+				replace: itemActs[1],
+			})
+			if t.local != nil {
+				survivingLocal[t.rel] = true
+			}
+			if t.remote != nil {
+				survivingRemote[t.rel] = true
+			}
+			continue
+		}
+
 		localRemoved := false
 		remoteRemoved := false
 		for _, a := range itemActs {
@@ -1857,6 +1880,77 @@ func reconcileTrees(
 		if t.remote != nil && !remoteRemoved {
 			survivingRemote[t.rel] = true
 		}
+	}
+
+	// Finalize deferred download-mode dir -> file replacements once all descendants are classified.
+	for _, rep := range deferredDirReplaces {
+		if !hasSurvivingDescendant(rep.del.RelPath, survivingLocal, caseInsensitiveFS) {
+			actions = append(actions, rep.del, rep.replace)
+			continue
+		}
+		if policy == state.PolicyAutoRename {
+			autoRenamedLocalDirs[rep.del.RelPath] = true
+			dirKey := pathKey(rep.del.RelPath, caseInsensitiveFS)
+			cleanedBase := make(map[string]bool)
+			filtered := make([]Action, 0, len(actions))
+			for _, a := range actions {
+				aKey := pathKey(a.RelPath, caseInsensitiveFS)
+				if !isStrictAncestor(dirKey, aKey) {
+					filtered = append(filtered, a)
+					continue
+				}
+				if a.Kind == MarkSynced && a.Local == nil && a.Remote == nil && a.Base != nil {
+					if !cleanedBase[aKey] {
+						cleanedBase[aKey] = true
+						filtered = append(filtered, a)
+					}
+					continue
+				}
+				if a.Base != nil && !cleanedBase[aKey] {
+					cleanedBase[aKey] = true
+					filtered = append(filtered, Action{
+						Kind:    MarkSynced,
+						RelPath: a.RelPath,
+						IsDir:   a.IsDir,
+						Reason:  "parent directory auto-renamed due to remote file replacement",
+						Base:    a.Base,
+					})
+				}
+			}
+			actions = filtered
+
+			keptDeferred := make([]Action, 0, len(deferredDirDeletes))
+			for _, dd := range deferredDirDeletes {
+				ddKey := pathKey(dd.RelPath, caseInsensitiveFS)
+				if dd.Kind == DeleteLocal && isStrictAncestor(dirKey, ddKey) {
+					if dd.Base != nil && !cleanedBase[ddKey] {
+						cleanedBase[ddKey] = true
+						actions = append(actions, Action{
+							Kind:    MarkSynced,
+							RelPath: dd.RelPath,
+							IsDir:   dd.IsDir,
+							Reason:  "parent directory auto-renamed due to remote file replacement",
+							Base:    dd.Base,
+						})
+					}
+					continue
+				}
+				keptDeferred = append(keptDeferred, dd)
+			}
+			deferredDirDeletes = keptDeferred
+		}
+
+		conflictActs := emitDownloadConflict(
+			rep.del.RelPath,
+			ConflictLocalEditRemoteEdit,
+			"remote replaced directory with file while local directory has surviving items",
+			policy,
+			alloc,
+			rep.del.Base,
+			rep.del.Local,
+			rep.replace.Remote,
+		)
+		actions = append(actions, conflictActs...)
 	}
 
 	// Emit deferred directory deletes only when no surviving child remains on that side.

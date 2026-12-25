@@ -11,12 +11,14 @@
 - **纯 Go 零 CGO 交付**：单语言工具链直接交叉编译 Windows 与 Linux 原生二进制，无需 Python、Electron 或 WebView 运行时。
 - **多网盘与多账号**：直嵌 `rclone/fs` 驱动支持 **OneDrive**、**Google Drive**（自动设置 `skip_gdocs=true` 跳过原生在线文档）、**Dropbox** 与 **WebDAV**；内置开箱即用 OAuth 参数，同时支持自有 `client_id` / `client_secret`（BYOCID）与无头环境手动回调登录。
 - **任意多目录自由映射**：同一账号或不同账号可绑定多个本地目录到指定云端目录（自动校验并禁止目录相互嵌套或重叠）。
-- **双同步模式**：
+- **团队空间、SharePoint 与「与我共享」**：通过 `remote.list_drives` 与 `remote.search_sites` 发现 Google Shared Drives、OneDrive / SharePoint 文档库、Dropbox Team Space 与各平台「与我共享」空间，支持固定子目录或按条目接入。
+- **三同步模式**：
   - `two_way`：基于三方快照基线（Base × Local × Remote）的实时双向同步，支持基于 OS `file_id` / `inode` 的移动与重命名关联、Unicode NFC 归一化与大小写碰撞检测。
   - `backup`：本地 → 云端单向备份（默认 `backup_delete_remote=false`，本地删除不联动删云端备份，严禁静默覆盖或改写本地文件）。
-- **选择性同步与忽略规则**：支持按子目录树包含/排除（`selective_rules`），以及全局与单映射级 `.gitignore` 风格忽略规则（默认内置过滤临时文件、Office 锁文件及系统垃圾文件）。
+  - `download`：云端 → 本地单向下载（默认 `download_delete_local=false`，云端删除不联动删本地副本，严禁对远端产生任何写操作）。
+- **选择性同步与忽略规则**：支持默认包含或默认排除（opt-in 文件与文件夹粒度）的 `selective_rules`，以及全局与单映射级 `.gitignore` 风格忽略规则（默认内置过滤临时文件、Office 锁文件及系统垃圾文件）。
 - **可控冲突处理**：支持全局默认或单映射覆盖两种策略：
-  - `queue`：挂起冲突路径进入冲突队列，可选择 `keep_local`、`keep_remote`（仅 `two_way`）或 `keep_both`。
+  - `queue`：挂起冲突路径进入冲突队列，按模式约束可选择 `keep_local`（`download` 模式下禁用）、`keep_remote`（`backup` 模式下禁用）或 `keep_both`。
   - `auto_rename`：自动改名保留双方版本并记录活动日志。
 - **凭据隔离与无头自启**：不读取也不修改 `~/.config/rclone/rclone.conf`；凭据使用 `AES-256-GCM` 加密保存，主密钥按 `INSYNC_ALT_MASTER_KEY` 环境变量 → systemd `LoadCredential` → OS 原生密钥链 → 本地 `0600` `master.key` 顺序解析。
 - **UI 与守护进程解耦**：关闭窗口仅隐藏到系统托盘，退出或强杀 `syncui` 均不会中断同步；重新打开 `syncui` 可自动拉起并重连 `syncd` 恢复完整状态。
@@ -118,7 +120,9 @@ syncctl account start-oauth --provider drive --name "My Google Drive"
 export WEBDAV_PASS="your-password"
 syncctl account add-webdav --name "NAS" --url "https://dav.example.com/remote.php/dav/files/user" --user alice --pass-env WEBDAV_PASS
 
-# 浏览远端目录并创建本地映射（two_way 或 backup）
+# 发现团队空间 / SharePoint 站点，浏览远端目录并创建本地映射（two_way / backup / download）
+syncctl remote drives --account <account_id>
+syncctl remote sites --account <account_id> --query <keyword>
 syncctl remote ls --account <account_id>
 syncctl mapping create --account <account_id> --local /path/to/local --remote /Work --mode two_way
 
@@ -189,4 +193,5 @@ CGO_ENABLED=1 go test -mod=readonly -race ./...
 - [协作与开发规约](AGENTS.md)
 - [TLA+ 形式化验证说明](formal/README.md)
 - [架构设计文档](docs/superpowers/specs/2026-12-23-insync-alt-design.md)
+- [团队空间与下载模式设计文档（v0.2.0）](docs/superpowers/specs/2026-12-25-shared-drives-and-download-mode-design.md)
 - [后台托管部署说明](deploy/README.md)
