@@ -389,7 +389,7 @@ func (s *executionSession) executeUpload(ctx context.Context, relPath string) er
 	defer s.deps.bus.CompleteTransfer(s.mapping.ID, relPath)
 
 	err = withRetry(ctx, s.deps.backoff, func() error {
-		f, openErr := os.Open(diskPath)
+		f, openErr := openFileForUpload(diskPath)
 		if openErr != nil {
 			if errors.Is(openErr, os.ErrNotExist) {
 				return errLocalVanished
@@ -420,7 +420,7 @@ func (s *executionSession) executeUpload(ctx context.Context, relPath string) er
 		localID = fid
 
 		hasher := sha256.New()
-		reader := io.TeeReader(f, hasher)
+		reader := io.TeeReader(io.LimitReader(f, stBefore.Size()), hasher)
 		progressCb := func(written, total int64) {
 			if total <= 0 {
 				total = stBefore.Size()
@@ -449,26 +449,41 @@ func (s *executionSession) executeUpload(ctx context.Context, relPath string) er
 		return fmt.Errorf("upload %q: %w", relPath, err)
 	}
 
-	stAfter, statErr := os.Stat(diskPath)
-	if statErr != nil || stAfter.Size() != stBefore.Size() || !stAfter.ModTime().Equal(stBefore.ModTime()) {
-		return errLocalVanished
+	entrySize := stBefore.Size()
+	if remEntry.Size >= 0 {
+		entrySize = remEntry.Size
 	}
-
+	contentHash := localHash
+	if remEntry.ContentHash != "" {
+		contentHash = remEntry.ContentHash
+	}
 	entry := state.Entry{
 		MappingID:     s.mapping.ID,
 		RelPath:       relPath,
 		Kind:          state.EntryKindFile,
 		LocalFileID:   localID,
 		RemoteID:      remEntry.RemoteID,
-		Size:          stBefore.Size(),
+		Size:          entrySize,
 		LocalMtimeNS:  toUnixNano(stBefore.ModTime()),
 		RemoteMtimeNS: toUnixNano(remEntry.ModTime),
-		ContentHash:   localHash,
+		ContentHash:   contentHash,
 		RemoteETag:    remEntry.ETag,
 		SyncState:     "synced",
 		UpdatedAt:     s.deps.now().UTC(),
 	}
-	return s.upsertBase(ctx, entry)
+	if err := s.upsertBase(ctx, entry); err != nil {
+		return err
+	}
+
+	stAfter, statErr := os.Stat(diskPath)
+	if statErr != nil || stAfter.Size() != stBefore.Size() || !stAfter.ModTime().Equal(stBefore.ModTime()) {
+		return errLocalVanished
+	}
+	fidAfter, fidErr := watcher.FileID(diskPath)
+	if fidErr != nil || fidAfter != localID {
+		return errLocalVanished
+	}
+	return nil
 }
 
 func (s *executionSession) executeDownload(ctx context.Context, remoteRelPath, localRelPath string, hint *backend.RemoteEntry) error {
@@ -1186,8 +1201,12 @@ func (s *executionSession) executeAutoRenameLocalConflict(ctx context.Context, a
 			return err
 		}
 	} else {
-		if err := s.executeUpload(ctx, act.TargetRelPath); err != nil && !errors.Is(err, errLocalVanished) {
-			return err
+		if err := s.executeUpload(ctx, act.TargetRelPath); err != nil {
+			if errors.Is(err, errLocalVanished) {
+				s.markNeedsRescan()
+			} else {
+				return err
+			}
 		}
 	}
 
@@ -1389,6 +1408,7 @@ func (s *executionSession) uploadDirTree(ctx context.Context, rootRel string) er
 		}
 		err = s.executeUpload(ctx, rel)
 		if errors.Is(err, errLocalVanished) {
+			s.markNeedsRescan()
 			return nil
 		}
 		return err

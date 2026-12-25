@@ -71,6 +71,10 @@
    - **反例**：`runSinglePass` 先行 `drainTrigger()` 后连续 3 轮遇到 `needsRescan = TRUE`，退出 `runReconcile` 循环后未重新调用 `enqueueTrigger()`，导致无新文件系统事件时 actor 永久处于 `idle`。
    - **修复**：在 `internal/engine/coordinator.go` 的 `runReconcile` 退出循环前检查若 `lastNeedsRescan && !paused && runCtx.Err() == nil`，调用 `a.enqueueTrigger()` 重新入队。
 
+7. **上传期间并发本地变更导致远端写入后未落库 `Base` 快照（`SyncCore`, `executeUpload`）**
+   - **反例**：新建本地文件在 `s.remote.Upload` 提交后、本地 `os.Stat` 复检前被并发修改（如写入刚创建的文件）或删除，原先直接返回 `errLocalVanished` 而未调用 `upsertBase`，导致 `Base` 仍为空；后续重扫在 `backup` / `two_way` 模式下会误判为初始双端冲突或把刚删除的本地文件重新下载回来。
+   - **修复**：在 `internal/engine/executor.go` 的 `executeUpload` 中用 `io.LimitReader(f, stBefore.Size())` 精确限定上传字节并先调用 `s.upsertBase` 持久化已提交的远端快照，再校验 `stAfter`/`FileID` 返回 `errLocalVanished` 触发重扫；同步补充 Windows 下 `openFileForUpload`（`FILE_SHARE_DELETE`）与 `SyncCore.tla` 中 `upload` 双分支并发模型。
+
 ---
 
 ## 3. 运行验证方法与实测结果
@@ -84,6 +88,6 @@ java -XX:+UseParallelGC -cp <path-to-tla2tools.jar> tlc2.TLC -noGenerateSpecTE -
 ```
 
 最新实测（TLC2 Version 2026.12.24.201134, Windows 11, OpenJDK 25.0.5.1）：
-- **`SyncCore.tla`（`SyncCore.cfg`, `GuardLocalMutations = TRUE`）**：生成 **50,000** 个状态（**21,678** 个不同状态），搜索深度 **16**，耗时 **03s**，全部 7 项不变式与 `EventualConvergence` **0 错误通过**。
+- **`SyncCore.tla`（`SyncCore.cfg`, `GuardLocalMutations = TRUE`）**：生成 **51,289** 个状态（**21,987** 个不同状态），搜索深度 **16**，耗时 **04s**，全部 7 项不变式与 `EventualConvergence` **0 错误通过**。
 - **`CoordinatorLifecycle.tla`（`CoordinatorLifecycle.cfg`, `ReenqueueOnRescanCap = TRUE`）**：生成 **3,233,937** 个状态（**1,635,349** 个不同状态），搜索深度 **65**，耗时 **04min 03s**，全部 5 项不变式与 `NoLostTriggerOnIdle` **0 错误通过**。
 - 回归基准校验（临时关闭开关）：`ReenqueueOnRescanCap = FALSE` 以 11 个状态反例路径复现 `NoLostTriggerOnIdle` 违例；`GuardLocalMutations = FALSE` 以 5 个状态反例路径复现 `NoSilentLocalDataLoss` 违例。

@@ -465,12 +465,27 @@ StepExecute ==
        CASE act.kind = "upload" ->
             IF ~local[act.path].present \/
                (act.expLocal.present /\ ~LocalMatchesExpected(local[act.path], act.expLocal)) THEN
-                \* errLocalVanished -> markNeedsRescan and continue without corrupting remote
-                /\ needsRescan' = TRUE
-                /\ dirty' = TRUE
-                /\ planQueue' = rest
-                /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                \* errLocalVanished: local may mutate/vanish either before remote PUT or after PUT + upsertBase
+                \/ ( /\ needsRescan' = TRUE
+                     /\ dirty' = TRUE
+                     /\ planQueue' = rest
+                     /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
+                     /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>> )
+                \/ ( /\ act.expLocal.present
+                     /\ LET ridNew == IF remote[act.path].present THEN remote[act.path].rid
+                                      ELSE IF act.expBase.present /\ act.expBase.rid # 0 THEN act.expBase.rid
+                                      ELSE nextID
+                            bumpID == IF remote[act.path].present \/ (act.expBase.present /\ act.expBase.rid # 0) THEN 0 ELSE 1
+                        IN
+                        /\ remote' = [remote EXCEPT ![act.path] = RemoteItem(act.expLocal.ver, ridNew)]
+                        /\ base' = [base EXCEPT ![act.path] = BaseItem(act.expLocal.ver, act.expLocal.fid, ridNew)]
+                        /\ nextID' = nextID + bumpID
+                        /\ unsyncedLocalVers' = unsyncedLocalVers \ {act.expLocal.ver}
+                        /\ needsRescan' = TRUE
+                        /\ dirty' = TRUE
+                        /\ planQueue' = rest
+                        /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
+                        /\ UNCHANGED <<mode, policy, backupDelRemote, local, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, extCount, crashCount, protectedUnsync, strandedSwaps>> )
             ELSE
                 LET lNow == local[act.path]
                     ridNew == IF remote[act.path].present THEN remote[act.path].rid

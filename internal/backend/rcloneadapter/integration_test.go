@@ -439,12 +439,12 @@ func TestIntegration_TwoWaySyncWebDAV(t *testing.T) {
 	localRoot := filepath.Join(t.TempDir(), "two-way")
 
 	_, mp := createDAVAccountAndMapping(t, ctx, store, vault, ws, "acct-2w", "map-2w", localRoot, state.ModeTwoWay, state.PolicyQueue, false)
-	coord := startIntegrationCoordinator(t, ctx, store, vault, engine.NewProgressBus(), fastTestBackoff())
 
 	// Phase 1: local create -> WebDAV.
 	writeLocalFile(t, localRoot, "notes.txt", []byte("initial-notes-v1"))
 	writeLocalFile(t, localRoot, "docs/rename-me.txt", []byte("local-rename-body"))
 	writeLocalFile(t, localRoot, "delete-local.txt", []byte("will-delete-locally"))
+	coord := startIntegrationCoordinator(t, ctx, store, vault, engine.NewProgressBus(), fastTestBackoff())
 	if err := coord.TriggerScan(ctx, mp.ID); err != nil {
 		t.Fatalf("TriggerScan(local create): %v", err)
 	}
@@ -522,12 +522,12 @@ func TestIntegration_BackupModeWebDAV(t *testing.T) {
 	localRoot := filepath.Join(t.TempDir(), "backup")
 
 	_, mp := createDAVAccountAndMapping(t, ctx, store, vault, ws, "acct-bak", "map-bak", localRoot, state.ModeBackup, state.PolicyQueue, false)
-	coord := startIntegrationCoordinator(t, ctx, store, vault, engine.NewProgressBus(), fastTestBackoff())
 
 	// Seed local files and upload to WebDAV.
 	writeLocalFile(t, localRoot, "keep-local.txt", []byte("original-keep-v1"))
 	writeLocalFile(t, localRoot, "reupload.txt", []byte("original-reupload-v1"))
 	writeLocalFile(t, localRoot, "deleted-local.txt", []byte("must-survive-on-remote"))
+	coord := startIntegrationCoordinator(t, ctx, store, vault, engine.NewProgressBus(), fastTestBackoff())
 	if err := coord.TriggerScan(ctx, mp.ID); err != nil {
 		t.Fatalf("TriggerScan(initial backup): %v", err)
 	}

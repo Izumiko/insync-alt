@@ -1422,3 +1422,209 @@ func TestActor_RunReconcile_ReenqueuesTriggerWhenRescanCapReached(t *testing.T) 
 		t.Fatal("expected pendingForceTrigger=true when trigger re-enqueued after rescan cap")
 	}
 }
+
+type uploadMidMutationStore struct {
+	*mockdrive.MockDrive
+	mu       sync.Mutex
+	fired    bool
+	onUpload func(relPath string)
+}
+
+func (s *uploadMidMutationStore) Upload(ctx context.Context, remoteRelPath string, r io.Reader, size int64, modTime time.Time, progress backend.ProgressFunc) (backend.RemoteEntry, error) {
+	entry, err := s.MockDrive.Upload(ctx, remoteRelPath, r, size, modTime, progress)
+	if err != nil {
+		return entry, err
+	}
+	s.mu.Lock()
+	cb := s.onUpload
+	shouldRun := cb != nil && !s.fired
+	if shouldRun {
+		s.fired = true
+	}
+	s.mu.Unlock()
+	if shouldRun {
+		cb(remoteRelPath)
+	}
+	return entry, nil
+}
+
+func TestExecuteUpload_ConcurrentLocalMutation_PersistsBaseAndConverges(t *testing.T) {
+	t.Run("backup_mode_new_file_grows_mid_upload", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatalf("state.Open: %v", err)
+		}
+		defer func() { _ = res.Store.Close() }()
+
+		localRoot := filepath.Join(dir, "sync")
+		if err := os.MkdirAll(localRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		localPath := filepath.Join(localRoot, "keep-local.txt")
+		if err := os.WriteFile(localPath, nil, 0o644); err != nil {
+			t.Fatalf("WriteFile(initial empty): %v", err)
+		}
+
+		acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-up-bak", Provider: "mockdrive", CredentialKey: "k"})
+		if err != nil {
+			t.Fatalf("CreateAccount: %v", err)
+		}
+		mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+			ID:             "m-up-bak",
+			AccountID:      acct.ID,
+			LocalRoot:      localRoot,
+			Mode:           state.ModeBackup,
+			ConflictPolicy: state.PolicyQueue,
+		})
+		if err != nil {
+			t.Fatalf("CreateMapping: %v", err)
+		}
+
+		bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+		defer func() { _ = bw.Close() }()
+
+		drv := &uploadMidMutationStore{
+			MockDrive: mockdrive.New(backend.Capabilities{SupportsHash: true}),
+			onUpload: func(relPath string) {
+				if relPath == "keep-local.txt" {
+					_ = os.WriteFile(localPath, []byte("original-keep-v1"), 0o644)
+				}
+			},
+		}
+		coord := &Coordinator{
+			store:       res.Store,
+			batchWriter: bw,
+			bus:         NewProgressBus(),
+			backoff:     DefaultBackoffPolicy(),
+			workerCount: 1,
+			now:         time.Now,
+			states:      make(map[string]string),
+		}
+		actor := &mappingActor{
+			coord:          coord,
+			mappingID:      mp.ID,
+			localRoot:      localRoot,
+			remote:         drv,
+			triggerCh:      make(chan struct{}, 1),
+			unsyncWarnings: make(map[string]string),
+			actorCtx:       ctx,
+		}
+
+		if err := actor.runReconcile(ctx, "full_reconcile"); err != nil {
+			t.Fatalf("runReconcile: %v", err)
+		}
+
+		var remoteBuf bytes.Buffer
+		if _, err := drv.Download(ctx, "keep-local.txt", &remoteBuf, nil); err != nil {
+			t.Fatalf("Download(keep-local.txt): %v", err)
+		}
+		if remoteBuf.String() != "original-keep-v1" {
+			t.Fatalf("remote keep-local.txt = %q, want %q", remoteBuf.String(), "original-keep-v1")
+		}
+		conflicts, err := res.Store.ListConflicts(ctx, mp.ID, state.ConflictPending)
+		if err != nil {
+			t.Fatalf("ListConflicts: %v", err)
+		}
+		if len(conflicts) != 0 {
+			t.Fatalf("expected 0 pending conflicts, got %+v", conflicts)
+		}
+		ent, err := res.Store.GetEntry(ctx, mp.ID, "keep-local.txt")
+		if err != nil {
+			t.Fatalf("GetEntry(keep-local.txt): %v", err)
+		}
+		if ent.Size != int64(len("original-keep-v1")) {
+			t.Fatalf("base entry Size = %d, want %d", ent.Size, len("original-keep-v1"))
+		}
+	})
+
+	t.Run("two_way_new_file_deleted_mid_upload", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatalf("state.Open: %v", err)
+		}
+		defer func() { _ = res.Store.Close() }()
+
+		localRoot := filepath.Join(dir, "sync")
+		if err := os.MkdirAll(localRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		localPath := filepath.Join(localRoot, "ephemeral.txt")
+		if err := os.WriteFile(localPath, []byte("temp-data"), 0o644); err != nil {
+			t.Fatalf("WriteFile(ephemeral.txt): %v", err)
+		}
+
+		acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-up-del", Provider: "mockdrive", CredentialKey: "k"})
+		if err != nil {
+			t.Fatalf("CreateAccount: %v", err)
+		}
+		mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+			ID:             "m-up-del",
+			AccountID:      acct.ID,
+			LocalRoot:      localRoot,
+			Mode:           state.ModeTwoWay,
+			ConflictPolicy: state.PolicyQueue,
+		})
+		if err != nil {
+			t.Fatalf("CreateMapping: %v", err)
+		}
+
+		bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+		defer func() { _ = bw.Close() }()
+
+		var removeErr error
+		drv := &uploadMidMutationStore{
+			MockDrive: mockdrive.New(backend.Capabilities{SupportsHash: true}),
+			onUpload: func(relPath string) {
+				if relPath == "ephemeral.txt" {
+					removeErr = os.Remove(localPath)
+				}
+			},
+		}
+		coord := &Coordinator{
+			store:       res.Store,
+			batchWriter: bw,
+			bus:         NewProgressBus(),
+			backoff:     DefaultBackoffPolicy(),
+			workerCount: 1,
+			now:         time.Now,
+			states:      make(map[string]string),
+		}
+		actor := &mappingActor{
+			coord:          coord,
+			mappingID:      mp.ID,
+			localRoot:      localRoot,
+			remote:         drv,
+			triggerCh:      make(chan struct{}, 1),
+			unsyncWarnings: make(map[string]string),
+			actorCtx:       ctx,
+		}
+
+		if err := actor.runReconcile(ctx, "full_reconcile"); err != nil {
+			t.Fatalf("runReconcile: %v", err)
+		}
+		if removeErr != nil {
+			t.Fatalf("os.Remove mid-upload: %v", removeErr)
+		}
+
+		if _, err := os.Lstat(localPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected local ephemeral.txt to remain deleted, stat err=%v", err)
+		}
+		if _, err := drv.Stat(ctx, "ephemeral.txt"); !errors.Is(err, backend.ErrNotFound) {
+			t.Fatalf("expected remote ephemeral.txt to be deleted, stat err=%v", err)
+		}
+		if _, err := res.Store.GetEntry(ctx, mp.ID, "ephemeral.txt"); !errors.Is(err, state.ErrNotFound) {
+			t.Fatalf("expected Base entry ephemeral.txt to be deleted, err=%v", err)
+		}
+		conflicts, err := res.Store.ListConflicts(ctx, mp.ID, state.ConflictPending)
+		if err != nil {
+			t.Fatalf("ListConflicts: %v", err)
+		}
+		if len(conflicts) != 0 {
+			t.Fatalf("expected 0 pending conflicts, got %+v", conflicts)
+		}
+	})
+}
