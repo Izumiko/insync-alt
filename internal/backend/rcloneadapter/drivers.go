@@ -30,8 +30,8 @@ func NormalizeProvider(provider string) (string, error) {
 	}
 }
 
-// BuildConfigValues builds an in-memory rclone option map for the given provider and credentials.
-func BuildConfigValues(rcloneName string, creds credentials.Credentials, remoteDriveID, remoteDriveType string) (map[string]string, error) {
+// BuildConfigValues builds an in-memory rclone option map for the given provider, credentials, and space identifiers.
+func BuildConfigValues(rcloneName string, creds credentials.Credentials, remoteDriveID, remoteDriveType, remoteRootID string) (map[string]string, error) {
 	normalized, err := NormalizeProvider(rcloneName)
 	if err != nil {
 		return nil, err
@@ -43,6 +43,7 @@ func BuildConfigValues(rcloneName string, creds credentials.Credentials, remoteD
 		setOAuthValues(cfg, creds)
 		cfg["skip_gdocs"] = "true"
 		setIfNonEmpty(cfg, "team_drive", remoteDriveID)
+		setIfNonEmpty(cfg, "root_folder_id", remoteRootID)
 	case "onedrive":
 		setOAuthValues(cfg, creds)
 		driveID := remoteDriveID
@@ -55,6 +56,7 @@ func BuildConfigValues(rcloneName string, creds credentials.Credentials, remoteD
 		}
 		setIfNonEmpty(cfg, "drive_id", driveID)
 		setIfNonEmpty(cfg, "drive_type", driveType)
+		setIfNonEmpty(cfg, "root_folder_id", remoteRootID)
 		setIfNonEmpty(cfg, "region", creds.Region)
 		setIfNonEmpty(cfg, "tenant", creds.Tenant)
 		if creds.Extra != nil {
@@ -63,6 +65,9 @@ func BuildConfigValues(rcloneName string, creds credentials.Credentials, remoteD
 		}
 	case "dropbox":
 		setOAuthValues(cfg, creds)
+		if remoteDriveType == "dropbox_namespace" && remoteDriveID != "" {
+			cfg["root_namespace"] = remoteDriveID
+		}
 	case "webdav":
 		if strings.TrimSpace(creds.WebDAVURL) == "" {
 			return nil, errors.New("rcloneadapter: webdav url is required")

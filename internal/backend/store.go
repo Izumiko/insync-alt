@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"insync-alt/internal/state"
 )
 
 var (
@@ -52,6 +54,26 @@ type Capabilities struct {
 	CaseSensitive        bool
 }
 
+// RemoteDrive describes a discoverable cloud drive, team space, shared folder, or virtual space.
+type RemoteDrive struct {
+	ID        string
+	DriveType string
+	RootID    string
+	Name      string
+	WebURL    string
+	Owner     string
+	ReadOnly  bool
+	IsShared  bool
+	IsDefault bool
+}
+
+// RemoteSite describes a discoverable collaboration site (such as a SharePoint site).
+type RemoteSite struct {
+	ID     string
+	Name   string
+	WebURL string
+}
+
 // RemoteEntry describes a single file or directory stored in a RemoteStore.
 type RemoteEntry struct {
 	RelPath     string
@@ -62,6 +84,11 @@ type RemoteEntry struct {
 	ModTime     time.Time
 	ContentHash string
 	ETag        string
+	ReadOnly    bool
+	Owner       string
+	DriveID     string
+	DriveType   string
+	RootID      string
 }
 
 // ChangeEvent notifies watchers that a remote path was created, updated, moved, or deleted.
@@ -82,6 +109,18 @@ type DirLister interface {
 // DirModTimeSetter is optionally implemented by RemoteStores that can set modification times on remote directories.
 type DirModTimeSetter interface {
 	SetDirModTime(ctx context.Context, remoteRelPath string, modTime time.Time) error
+}
+
+// TargetedLister is optionally implemented by RemoteStores that can list specific include targets
+// without traversing unselected remote folders.
+type TargetedLister interface {
+	ListTargets(ctx context.Context, remoteRoot string, includePaths []string) ([]RemoteEntry, error)
+}
+
+// DriveDiscoverer discovers remote drives/spaces and searches collaboration sites for an account.
+type DriveDiscoverer interface {
+	ListDrives(ctx context.Context, account state.Account, siteID string) ([]RemoteDrive, error)
+	SearchSites(ctx context.Context, account state.Account, query string) ([]RemoteSite, error)
 }
 
 // RemoteStore defines the provider-agnostic contract for remote cloud storage backends.

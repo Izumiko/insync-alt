@@ -100,22 +100,34 @@ func TestBuildConfigValues(t *testing.T) {
 			AuthURL:      "https://auth.example.test",
 			TokenURL:     "https://token.example.test",
 		}
-		cfg, err := BuildConfigValues("drive", creds, "0ATeamDriveID", "")
+		cfg, err := BuildConfigValues("drive", creds, "0ATeamDriveID", "team_drive", "folder-root-1")
 		if err != nil {
 			t.Fatalf("BuildConfigValues(drive) error: %v", err)
 		}
 		want := map[string]string{
-			"skip_gdocs":    "true",
-			"team_drive":    "0ATeamDriveID",
-			"token":         creds.TokenJSON,
-			"client_id":     creds.ClientID,
-			"client_secret": creds.ClientSecret,
-			"auth_url":      creds.AuthURL,
-			"token_url":     creds.TokenURL,
+			"skip_gdocs":     "true",
+			"team_drive":     "0ATeamDriveID",
+			"root_folder_id": "folder-root-1",
+			"token":          creds.TokenJSON,
+			"client_id":      creds.ClientID,
+			"client_secret":  creds.ClientSecret,
+			"auth_url":       creds.AuthURL,
+			"token_url":      creds.TokenURL,
 		}
 		assertMapEqual(t, cfg, want)
 
-		cfgNoTeam, err := BuildConfigValues("drive", credentials.Credentials{TokenJSON: creds.TokenJSON}, "", "")
+		cfgSharedFolder, err := BuildConfigValues("drive", creds, "", "shared_folder", "shared-dir-99")
+		if err != nil {
+			t.Fatalf("BuildConfigValues(drive shared_folder) error: %v", err)
+		}
+		if cfgSharedFolder["root_folder_id"] != "shared-dir-99" {
+			t.Fatalf("expected root_folder_id=shared-dir-99, got %q", cfgSharedFolder["root_folder_id"])
+		}
+		if _, exists := cfgSharedFolder["team_drive"]; exists {
+			t.Fatalf("did not expect team_drive for shared_folder: %+v", cfgSharedFolder)
+		}
+
+		cfgNoTeam, err := BuildConfigValues("drive", credentials.Credentials{TokenJSON: creds.TokenJSON}, "", "", "")
 		if err != nil {
 			t.Fatalf("BuildConfigValues(drive no team) error: %v", err)
 		}
@@ -124,6 +136,9 @@ func TestBuildConfigValues(t *testing.T) {
 		}
 		if _, exists := cfgNoTeam["team_drive"]; exists {
 			t.Fatalf("did not expect team_drive when remoteDriveID is empty: %+v", cfgNoTeam)
+		}
+		if _, exists := cfgNoTeam["root_folder_id"]; exists {
+			t.Fatalf("did not expect root_folder_id when remoteRootID is empty: %+v", cfgNoTeam)
 		}
 	})
 
@@ -137,20 +152,21 @@ func TestBuildConfigValues(t *testing.T) {
 			Region:       "us",
 			Tenant:       "tenant-123",
 		}
-		cfg, err := BuildConfigValues("onedrive", creds, "drv-999", "business")
+		cfg, err := BuildConfigValues("onedrive", creds, "drv-999", "business", "item-root-7")
 		if err != nil {
 			t.Fatalf("BuildConfigValues(onedrive) error: %v", err)
 		}
 		want := map[string]string{
-			"token":         creds.TokenJSON,
-			"client_id":     creds.ClientID,
-			"client_secret": creds.ClientSecret,
-			"auth_url":      creds.AuthURL,
-			"token_url":     creds.TokenURL,
-			"drive_id":      "drv-999",
-			"drive_type":    "business",
-			"region":        "us",
-			"tenant":        "tenant-123",
+			"token":          creds.TokenJSON,
+			"client_id":      creds.ClientID,
+			"client_secret":  creds.ClientSecret,
+			"auth_url":       creds.AuthURL,
+			"token_url":      creds.TokenURL,
+			"drive_id":       "drv-999",
+			"drive_type":     "business",
+			"root_folder_id": "item-root-7",
+			"region":         "us",
+			"tenant":         "tenant-123",
 		}
 		assertMapEqual(t, cfg, want)
 	})
@@ -161,14 +177,14 @@ func TestBuildConfigValues(t *testing.T) {
 			DriveID:   "stored-drv-1",
 			DriveType: "personal",
 		}
-		cfg, err := BuildConfigValues("onedrive", creds, "", "")
+		cfg, err := BuildConfigValues("onedrive", creds, "", "", "")
 		if err != nil {
 			t.Fatalf("BuildConfigValues(onedrive stored drive) error: %v", err)
 		}
 		if cfg["drive_id"] != "stored-drv-1" || cfg["drive_type"] != "personal" {
 			t.Fatalf("expected stored drive fallback, got drive_id=%q drive_type=%q", cfg["drive_id"], cfg["drive_type"])
 		}
-		overrideCfg, err := BuildConfigValues("onedrive", creds, "explicit-drv-2", "business")
+		overrideCfg, err := BuildConfigValues("onedrive", creds, "explicit-drv-2", "business", "")
 		if err != nil {
 			t.Fatalf("BuildConfigValues(onedrive explicit drive) error: %v", err)
 		}
@@ -185,7 +201,7 @@ func TestBuildConfigValues(t *testing.T) {
 			AuthURL:      "https://dbx-auth.example.test",
 			TokenURL:     "https://dbx-token.example.test",
 		}
-		cfg, err := BuildConfigValues("dropbox", creds, "", "")
+		cfg, err := BuildConfigValues("dropbox", creds, "", "", "")
 		if err != nil {
 			t.Fatalf("BuildConfigValues(dropbox) error: %v", err)
 		}
@@ -197,6 +213,22 @@ func TestBuildConfigValues(t *testing.T) {
 			"token_url":     creds.TokenURL,
 		}
 		assertMapEqual(t, cfg, want)
+
+		nsCfg, err := BuildConfigValues("dropbox", creds, "ns-12345", "dropbox_namespace", "")
+		if err != nil {
+			t.Fatalf("BuildConfigValues(dropbox namespace) error: %v", err)
+		}
+		if nsCfg["root_namespace"] != "ns-12345" {
+			t.Fatalf("expected root_namespace=ns-12345, got %q", nsCfg["root_namespace"])
+		}
+
+		nonNsCfg, err := BuildConfigValues("dropbox", creds, "ns-12345", "other", "")
+		if err != nil {
+			t.Fatalf("BuildConfigValues(dropbox non-namespace) error: %v", err)
+		}
+		if _, exists := nonNsCfg["root_namespace"]; exists {
+			t.Fatalf("did not expect root_namespace for non-dropbox_namespace: %+v", nonNsCfg)
+		}
 	})
 
 	t.Run("webdav defaults vendor other and obscures pass", func(t *testing.T) {
@@ -207,7 +239,7 @@ func TestBuildConfigValues(t *testing.T) {
 			WebDAVPass:        plainPass,
 			WebDAVBearerToken: "bearer-xyz",
 		}
-		cfg, err := BuildConfigValues("webdav", creds, "", "")
+		cfg, err := BuildConfigValues("webdav", creds, "", "", "")
 		if err != nil {
 			t.Fatalf("BuildConfigValues(webdav) error: %v", err)
 		}
@@ -237,7 +269,7 @@ func TestBuildConfigValues(t *testing.T) {
 		creds.WebDAVVendor = "nextcloud"
 		creds.WebDAVPass = ""
 		creds.WebDAVBearerToken = ""
-		cfgCustom, err := BuildConfigValues("webdav", creds, "", "")
+		cfgCustom, err := BuildConfigValues("webdav", creds, "", "", "")
 		if err != nil {
 			t.Fatalf("BuildConfigValues(webdav nextcloud) error: %v", err)
 		}
@@ -250,10 +282,10 @@ func TestBuildConfigValues(t *testing.T) {
 	})
 
 	t.Run("rejects unsupported provider and missing webdav url", func(t *testing.T) {
-		if _, err := BuildConfigValues("s3", credentials.Credentials{}, "", ""); err == nil {
+		if _, err := BuildConfigValues("s3", credentials.Credentials{}, "", "", ""); err == nil {
 			t.Fatalf("expected error for unsupported provider")
 		}
-		if _, err := BuildConfigValues("webdav", credentials.Credentials{WebDAVUser: "alice"}, "", ""); err == nil {
+		if _, err := BuildConfigValues("webdav", credentials.Credentials{WebDAVUser: "alice"}, "", "", ""); err == nil {
 			t.Fatalf("expected error for missing webdav url")
 		}
 	})
@@ -514,7 +546,7 @@ func TestMemoryConfigMap_WithRcloneOAuthTokenSourceRefresh(t *testing.T) {
 		t.Fatalf("vault.Set initial creds: %v", err)
 	}
 
-	cfgValues, err := BuildConfigValues("drive", initialCreds, "", "")
+	cfgValues, err := BuildConfigValues("drive", initialCreds, "", "", "")
 	if err != nil {
 		t.Fatalf("BuildConfigValues failed: %v", err)
 	}
