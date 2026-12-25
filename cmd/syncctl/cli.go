@@ -898,14 +898,19 @@ func runMapping(ctx context.Context, opts globalOptions, args []string, stdout, 
 	case "create":
 		fs := newFlagSet("mapping create", stderr)
 		var params ipc.MappingCreateParams
+		var includes, includesAuto, excludes stringListFlag
 		fs.StringVar(&params.ID, "id", "", "optional mapping ID")
 		fs.StringVar(&params.AccountID, "account", "", "account ID (required)")
 		fs.StringVar(&params.RemoteDriveID, "remote-drive-id", "", "optional remote drive ID")
 		fs.StringVar(&params.RemoteDriveType, "remote-drive-type", "", "optional remote drive type")
+		fs.StringVar(&params.RemoteRootID, "remote-root-id", "", "optional remote root object ID")
 		fs.StringVar(&params.LocalRoot, "local", "", "local directory path (required)")
 		fs.StringVar(&params.RemoteRoot, "remote", "", "remote directory path")
-		fs.StringVar(&params.Mode, "mode", "", "sync mode: two_way or backup (required)")
+		fs.StringVar(&params.Mode, "mode", "", "sync mode: two_way, backup, or download (required)")
 		fs.BoolVar(&params.BackupDeleteRemote, "backup-delete-remote", false, "mirror local deletes in backup mode")
+		fs.BoolVar(&params.DownloadDeleteLocal, "download-delete-local", false, "mirror remote deletes in download mode")
+		fs.StringVar(&params.SelectiveDefault, "selective-default", "", "selective sync default: include or exclude")
+		registerSelectiveRuleFlags(fs, &includes, &includesAuto, &excludes)
 		fs.StringVar(&params.ConflictPolicy, "conflict-policy", "", "conflict policy: inherit, queue, or auto_rename")
 		fs.IntVar(&params.PollIntervalSec, "poll-interval", 0, "poll interval in seconds")
 		fs.BoolVar(&params.Paused, "paused", false, "create mapping in paused state")
@@ -923,6 +928,18 @@ func runMapping(ctx context.Context, opts globalOptions, args []string, stdout, 
 			fmt.Fprintln(stderr, "syncctl mapping create: --poll-interval must be >= 0")
 			return exitUsage
 		}
+		visited := visitedFlags(fs)
+		if visited["selective-default"] {
+			val := strings.TrimSpace(params.SelectiveDefault)
+			if val == "" {
+				fmt.Fprintln(stderr, "syncctl mapping create: --selective-default cannot be empty")
+				return exitUsage
+			}
+			params.SelectiveDefault = val
+		}
+		if rules := parseSelectiveRuleFlags(includes, includesAuto, excludes); len(rules) > 0 {
+			params.InitialSelectiveRules = rules
+		}
 		var res ipc.MappingInfo
 		if code := callRPC(ctx, opts, ipc.MethodMappingCreate, params, &res, stderr); code != exitOK {
 			return code
@@ -936,17 +953,23 @@ func runMapping(ctx context.Context, opts globalOptions, args []string, stdout, 
 	case "update":
 		fs := newFlagSet("mapping update", stderr)
 		var (
-			idFlag, localRoot, remoteRoot, driveID, driveType, mode, policy string
-			backupDelete, paused                                            bool
-			pollInterval                                                    int
+			idFlag, localRoot, remoteRoot, driveID, driveType, remoteRootID, mode, selectiveDefault, policy string
+			backupDelete, downloadDelete, clearRules, paused                                                bool
+			pollInterval                                                                                    int
+			includes, includesAuto, excludes                                                                stringListFlag
 		)
 		fs.StringVar(&idFlag, "id", "", "mapping ID (required)")
 		fs.StringVar(&localRoot, "local", "", "updated local directory path")
 		fs.StringVar(&remoteRoot, "remote", "", "updated remote directory path")
 		fs.StringVar(&driveID, "remote-drive-id", "", "updated remote drive ID")
 		fs.StringVar(&driveType, "remote-drive-type", "", "updated remote drive type")
-		fs.StringVar(&mode, "mode", "", "updated sync mode")
+		fs.StringVar(&remoteRootID, "remote-root-id", "", "updated remote root object ID")
+		fs.StringVar(&mode, "mode", "", "updated sync mode: two_way, backup, or download")
 		fs.BoolVar(&backupDelete, "backup-delete-remote", false, "mirror local deletes in backup mode")
+		fs.BoolVar(&downloadDelete, "download-delete-local", false, "mirror remote deletes in download mode")
+		fs.StringVar(&selectiveDefault, "selective-default", "", "updated selective sync default: include or exclude")
+		registerSelectiveRuleFlags(fs, &includes, &includesAuto, &excludes)
+		fs.BoolVar(&clearRules, "clear-rules", false, "replace selective sync rules with an empty list")
 		fs.StringVar(&policy, "conflict-policy", "", "updated conflict policy")
 		fs.IntVar(&pollInterval, "poll-interval", 0, "updated poll interval in seconds")
 		fs.BoolVar(&paused, "paused", false, "updated paused state")
@@ -956,6 +979,11 @@ func runMapping(ctx context.Context, opts globalOptions, args []string, stdout, 
 		id, err := resolveSingleID(fs.Args(), idFlag, "--id", "mapping ID")
 		if err != nil {
 			fmt.Fprintf(stderr, "syncctl mapping update: %v\n", err)
+			return exitUsage
+		}
+		rules := parseSelectiveRuleFlags(includes, includesAuto, excludes)
+		if clearRules && len(rules) > 0 {
+			fmt.Fprintln(stderr, "syncctl mapping update: --clear-rules cannot be combined with --include, --include-auto, or --exclude")
 			return exitUsage
 		}
 		visited := visitedFlags(fs)
@@ -977,12 +1005,37 @@ func runMapping(ctx context.Context, opts globalOptions, args []string, stdout, 
 			params.RemoteDriveType = &driveType
 			updatedAny = true
 		}
+		if visited["remote-root-id"] {
+			params.RemoteRootID = &remoteRootID
+			updatedAny = true
+		}
 		if visited["mode"] {
 			params.Mode = &mode
 			updatedAny = true
 		}
 		if visited["backup-delete-remote"] {
 			params.BackupDeleteRemote = &backupDelete
+			updatedAny = true
+		}
+		if visited["download-delete-local"] {
+			params.DownloadDeleteLocal = &downloadDelete
+			updatedAny = true
+		}
+		if visited["selective-default"] {
+			val := strings.TrimSpace(selectiveDefault)
+			if val == "" {
+				fmt.Fprintln(stderr, "syncctl mapping update: --selective-default cannot be empty")
+				return exitUsage
+			}
+			params.SelectiveDefault = &val
+			updatedAny = true
+		}
+		if clearRules {
+			empty := []ipc.SelectiveRuleDTO{}
+			params.SelectiveRules = &empty
+			updatedAny = true
+		} else if len(rules) > 0 {
+			params.SelectiveRules = &rules
 			updatedAny = true
 		}
 		if visited["conflict-policy"] {
@@ -1074,35 +1127,118 @@ func runMappingToggle(ctx context.Context, opts globalOptions, args []string, ac
 // --- Remote & rules commands ---
 
 func runRemote(ctx context.Context, opts globalOptions, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] != "ls" {
-		fmt.Fprintln(stderr, "syncctl remote: action required (ls)")
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "syncctl remote: action required (drives, sites, ls)")
 		return exitUsage
 	}
-	fs := newFlagSet("remote ls", stderr)
-	var params ipc.RemoteListTreeParams
-	fs.StringVar(&params.AccountID, "account", "", "account ID (required)")
-	fs.StringVar(&params.RemoteDriveID, "remote-drive-id", "", "optional remote drive ID")
-	fs.StringVar(&params.Path, "path", "", "remote path to list")
-	fs.BoolVar(&params.Recursive, "recursive", false, "list entries recursively")
-	if code, ok := parseFlags(fs, args[1:]); !ok {
-		return code
-	}
-	if !rejectExtraArgs(fs, stderr) {
+	switch args[0] {
+	case "drives":
+		fs := newFlagSet("remote drives", stderr)
+		var params ipc.RemoteListDrivesParams
+		fs.StringVar(&params.AccountID, "account", "", "account ID (required)")
+		fs.StringVar(&params.SiteID, "site-id", "", "optional collaboration site ID")
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
+		}
+		if !rejectExtraArgs(fs, stderr) {
+			return exitUsage
+		}
+		params.AccountID = strings.TrimSpace(params.AccountID)
+		params.SiteID = strings.TrimSpace(params.SiteID)
+		if params.AccountID == "" {
+			fmt.Fprintln(stderr, "syncctl remote drives: --account is required")
+			return exitUsage
+		}
+		var res ipc.RemoteListDrivesResult
+		if code := callRPC(ctx, opts, ipc.MethodRemoteListDrives, params, &res, stderr); code != exitOK {
+			return code
+		}
+		if opts.jsonOutput {
+			return printJSON(stdout, res)
+		}
+		printRemoteDrivesTable(stdout, res.Drives)
+		return exitOK
+
+	case "sites":
+		fs := newFlagSet("remote sites", stderr)
+		var params ipc.RemoteSearchSitesParams
+		fs.StringVar(&params.AccountID, "account", "", "account ID (required)")
+		fs.StringVar(&params.Query, "query", "", "site search query (required)")
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
+		}
+		if !rejectExtraArgs(fs, stderr) {
+			return exitUsage
+		}
+		params.AccountID = strings.TrimSpace(params.AccountID)
+		params.Query = strings.TrimSpace(params.Query)
+		if params.AccountID == "" || params.Query == "" {
+			fmt.Fprintln(stderr, "syncctl remote sites: --account and --query are required")
+			return exitUsage
+		}
+		var res ipc.RemoteSearchSitesResult
+		if code := callRPC(ctx, opts, ipc.MethodRemoteSearchSites, params, &res, stderr); code != exitOK {
+			return code
+		}
+		if opts.jsonOutput {
+			return printJSON(stdout, res)
+		}
+		printRemoteSitesTable(stdout, res.Sites)
+		return exitOK
+
+	case "ls":
+		fs := newFlagSet("remote ls", stderr)
+		var params ipc.RemoteListTreeParams
+		fs.StringVar(&params.AccountID, "account", "", "account ID (required)")
+		fs.StringVar(&params.RemoteDriveID, "remote-drive-id", "", "optional remote drive ID")
+		fs.StringVar(&params.RemoteDriveType, "remote-drive-type", "", "optional remote drive type")
+		fs.StringVar(&params.RemoteRootID, "remote-root-id", "", "optional remote root object ID")
+		fs.StringVar(&params.Path, "path", "", "remote path to list")
+		fs.BoolVar(&params.Recursive, "recursive", false, "list entries recursively")
+		if code, ok := parseFlags(fs, args[1:]); !ok {
+			return code
+		}
+		if !rejectExtraArgs(fs, stderr) {
+			return exitUsage
+		}
+		if strings.TrimSpace(params.AccountID) == "" {
+			fmt.Fprintln(stderr, "syncctl remote ls: --account is required")
+			return exitUsage
+		}
+		var res ipc.RemoteListTreeResult
+		if code := callRPC(ctx, opts, ipc.MethodRemoteListTree, params, &res, stderr); code != exitOK {
+			return code
+		}
+		if opts.jsonOutput {
+			return printJSON(stdout, res)
+		}
+		printRemoteTreeTable(stdout, res.Entries)
+		return exitOK
+
+	default:
+		fmt.Fprintf(stderr, "syncctl remote: unknown action %q\n", args[0])
 		return exitUsage
 	}
-	if strings.TrimSpace(params.AccountID) == "" {
-		fmt.Fprintln(stderr, "syncctl remote ls: --account is required")
-		return exitUsage
+}
+
+func registerSelectiveRuleFlags(fs *flag.FlagSet, includes, includesAuto, excludes *stringListFlag) {
+	fs.Var(includes, "include", "include relative path (repeatable)")
+	fs.Var(includesAuto, "include-auto", "include relative path with auto_sync_new_children (repeatable)")
+	fs.Var(excludes, "exclude", "exclude relative path (repeatable)")
+}
+
+func parseSelectiveRuleFlags(includes, includesAuto, excludes []string) []ipc.SelectiveRuleDTO {
+	rules := make([]ipc.SelectiveRuleDTO, 0, len(includes)+len(includesAuto)+len(excludes))
+	for _, p := range includes {
+		rules = append(rules, ipc.SelectiveRuleDTO{RelPath: p, Rule: "include"})
 	}
-	var res ipc.RemoteListTreeResult
-	if code := callRPC(ctx, opts, ipc.MethodRemoteListTree, params, &res, stderr); code != exitOK {
-		return code
+	for _, p := range includesAuto {
+		rules = append(rules, ipc.SelectiveRuleDTO{RelPath: p, Rule: "include", AutoSyncNewChildren: true})
 	}
-	if opts.jsonOutput {
-		return printJSON(stdout, res)
+	for _, p := range excludes {
+		rules = append(rules, ipc.SelectiveRuleDTO{RelPath: p, Rule: "exclude"})
 	}
-	printRemoteTreeTable(stdout, res.Entries)
-	return exitOK
+	return rules
 }
 
 func runSelective(ctx context.Context, opts globalOptions, args []string, stdout, stderr io.Writer) int {
@@ -1139,9 +1275,7 @@ func runSelective(ctx context.Context, opts globalOptions, args []string, stdout
 		var includes, includesAuto, excludes stringListFlag
 		var clearRules bool
 		fs.StringVar(&mappingFlag, "mapping", "", "mapping ID (required)")
-		fs.Var(&includes, "include", "include relative path (repeatable)")
-		fs.Var(&includesAuto, "include-auto", "include relative path with auto_sync_new_children (repeatable)")
-		fs.Var(&excludes, "exclude", "exclude relative path (repeatable)")
+		registerSelectiveRuleFlags(fs, &includes, &includesAuto, &excludes)
 		fs.BoolVar(&clearRules, "clear", false, "replace rules with an empty list")
 		if code, ok := parseFlags(fs, args[1:]); !ok {
 			return code
@@ -1153,16 +1287,7 @@ func runSelective(ctx context.Context, opts globalOptions, args []string, stdout
 			fmt.Fprintln(stderr, "syncctl selective set: --mapping is required")
 			return exitUsage
 		}
-		rules := make([]ipc.SelectiveRuleDTO, 0, len(includes)+len(includesAuto)+len(excludes))
-		for _, p := range includes {
-			rules = append(rules, ipc.SelectiveRuleDTO{RelPath: p, Rule: "include"})
-		}
-		for _, p := range includesAuto {
-			rules = append(rules, ipc.SelectiveRuleDTO{RelPath: p, Rule: "include", AutoSyncNewChildren: true})
-		}
-		for _, p := range excludes {
-			rules = append(rules, ipc.SelectiveRuleDTO{RelPath: p, Rule: "exclude"})
-		}
+		rules := parseSelectiveRuleFlags(includes, includesAuto, excludes)
 		if len(rules) == 0 && !clearRules {
 			fmt.Fprintln(stderr, "syncctl selective set: provide --include, --include-auto, --exclude, or --clear")
 			return exitUsage
@@ -1561,25 +1686,58 @@ func printAccountsTable(w io.Writer, accounts []ipc.AccountInfo) {
 	_ = tw.Flush()
 }
 
+func formatMappingSpace(m ipc.MappingInfo) string {
+	var parts []string
+	if m.RemoteDriveType != "" {
+		parts = append(parts, m.RemoteDriveType)
+	}
+	if m.RemoteDriveID != "" {
+		parts = append(parts, "drive="+m.RemoteDriveID)
+	}
+	if m.RemoteRootID != "" {
+		parts = append(parts, "root="+m.RemoteRootID)
+	}
+	return strings.Join(parts, ",")
+}
+
 func printMappingsTable(w io.Writer, mappings []ipc.MappingInfo) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tACCOUNT\tMODE\tSTATUS\tPAUSED\tLOCAL\tREMOTE")
+	fmt.Fprintln(tw, "ID\tACCOUNT\tMODE\tSELECTIVE\tDL_DEL_LOCAL\tSTATUS\tPAUSED\tSPACE\tLOCAL\tREMOTE")
 	for _, m := range mappings {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\t%s\n",
-			m.ID, m.AccountID, m.Mode, m.Status, m.Paused, m.LocalRoot, m.RemoteRoot)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\t%v\t%s\t%s\t%s\n",
+			m.ID, m.AccountID, m.Mode, m.SelectiveDefault, m.DownloadDeleteLocal, m.Status, m.Paused, formatMappingSpace(m), m.LocalRoot, m.RemoteRoot)
+	}
+	_ = tw.Flush()
+}
+
+func printRemoteDrivesTable(w io.Writer, drives []ipc.RemoteDriveInfo) {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tTYPE\tROOT_ID\tNAME\tOWNER\tREAD_ONLY\tSHARED\tDEFAULT")
+	for _, d := range drives {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%v\t%v\t%v\n",
+			d.ID, d.DriveType, d.RootID, d.Name, d.Owner, d.ReadOnly, d.IsShared, d.IsDefault)
+	}
+	_ = tw.Flush()
+}
+
+func printRemoteSitesTable(w io.Writer, sites []ipc.RemoteSiteInfo) {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tNAME\tWEB_URL")
+	for _, s := range sites {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", s.ID, s.Name, s.WebURL)
 	}
 	_ = tw.Flush()
 }
 
 func printRemoteTreeTable(w io.Writer, entries []ipc.RemoteTreeEntry) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "TYPE\tSIZE\tPATH")
+	fmt.Fprintln(tw, "TYPE\tSIZE\tREAD_ONLY\tOWNER\tPATH")
 	for _, e := range entries {
 		kind := "file"
 		if e.IsDir {
 			kind = "dir"
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\n", kind, e.Size, e.RelPath)
+		fmt.Fprintf(tw, "%s\t%d\t%v\t%s\t%s\n", kind, e.Size, e.ReadOnly, e.Owner, e.RelPath)
 	}
 	_ = tw.Flush()
 }
@@ -1637,13 +1795,15 @@ Commands:
   account remove --id <id>
 
   mapping list [--account <id>]
-  mapping create --account <id> --local <dir> --mode <two_way|backup> [--id <id>] [--remote <path>] [--remote-drive-id <id>] [--remote-drive-type <t>] [--backup-delete-remote] [--conflict-policy <p>] [--poll-interval <sec>] [--paused]
-  mapping update --id <id> [mapping fields]
+  mapping create --account <id> --local <dir> --mode <two_way|backup|download> [--id <id>] [--remote <path>] [--remote-drive-id <id>] [--remote-drive-type <t>] [--remote-root-id <id>] [--backup-delete-remote] [--download-delete-local] [--selective-default <include|exclude>] [--include <p>] [--include-auto <p>] [--exclude <p>] [--conflict-policy <p>] [--poll-interval <sec>] [--paused]
+  mapping update --id <id> [mapping fields] [--include <p> | --include-auto <p> | --exclude <p> | --clear-rules]
   mapping delete --id <id>
   mapping pause --id <id>
   mapping resume --id <id>
 
-  remote ls --account <id> [--remote-drive-id <id>] [--path <path>] [--recursive]
+  remote drives --account <id> [--site-id <id>]
+  remote sites --account <id> --query <q>
+  remote ls --account <id> [--remote-drive-id <id>] [--remote-drive-type <t>] [--remote-root-id <id>] [--path <path>] [--recursive]
   selective get --mapping <id>
   selective set --mapping <id> (--include <p> | --include-auto <p> | --exclude <p> | --clear)
   ignore get [--scope <global|mapping_id>]
