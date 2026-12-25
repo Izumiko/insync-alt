@@ -36,7 +36,7 @@ const (
 	CodeInvalidState     = -32009
 )
 
-// IPC RPC method names (30 total).
+// IPC RPC method names (32 total).
 const (
 	// Daemon lifecycle & event streaming.
 	MethodDaemonPing      = "daemon.ping"
@@ -62,8 +62,10 @@ const (
 	MethodMappingResume = "mapping.resume"
 
 	// Remote browsing & rules.
-	MethodRemoteListTree   = "remote.list_tree"
-	MethodSelectiveSyncGet = "selective_sync.get"
+	MethodRemoteListDrives  = "remote.list_drives"
+	MethodRemoteSearchSites = "remote.search_sites"
+	MethodRemoteListTree    = "remote.list_tree"
+	MethodSelectiveSyncGet  = "selective_sync.get"
 	MethodSelectiveSyncSet = "selective_sync.set"
 	MethodIgnoreGet        = "ignore.get"
 	MethodIgnoreSet        = "ignore.set"
@@ -310,10 +312,13 @@ type MappingInfo struct {
 	AccountID           string     `json:"account_id"`
 	RemoteDriveID       string     `json:"remote_drive_id,omitempty"`
 	RemoteDriveType     string     `json:"remote_drive_type,omitempty"`
+	RemoteRootID        string     `json:"remote_root_id,omitempty"`
 	LocalRoot           string     `json:"local_root"`
 	RemoteRoot          string     `json:"remote_root"`
 	Mode                string     `json:"mode"`
 	BackupDeleteRemote  bool       `json:"backup_delete_remote"`
+	DownloadDeleteLocal bool       `json:"download_delete_local"`
+	SelectiveDefault    string     `json:"selective_default"`
 	ConflictPolicy      string     `json:"conflict_policy"`
 	PollIntervalSec     int        `json:"poll_interval_sec"`
 	Paused              bool       `json:"paused"`
@@ -332,31 +337,39 @@ type MappingListResult struct {
 
 // MappingCreateParams creates a new mapping.
 type MappingCreateParams struct {
-	ID                 string `json:"id,omitempty"`
-	AccountID          string `json:"account_id"`
-	RemoteDriveID      string `json:"remote_drive_id,omitempty"`
-	RemoteDriveType    string `json:"remote_drive_type,omitempty"`
-	LocalRoot          string `json:"local_root"`
-	RemoteRoot         string `json:"remote_root"`
-	Mode               string `json:"mode"`
-	BackupDeleteRemote bool   `json:"backup_delete_remote,omitempty"`
-	ConflictPolicy     string `json:"conflict_policy,omitempty"`
-	PollIntervalSec    int    `json:"poll_interval_sec,omitempty"`
-	Paused             bool   `json:"paused,omitempty"`
+	ID                    string             `json:"id,omitempty"`
+	AccountID             string             `json:"account_id"`
+	RemoteDriveID         string             `json:"remote_drive_id,omitempty"`
+	RemoteDriveType       string             `json:"remote_drive_type,omitempty"`
+	RemoteRootID          string             `json:"remote_root_id,omitempty"`
+	LocalRoot             string             `json:"local_root"`
+	RemoteRoot            string             `json:"remote_root"`
+	Mode                  string             `json:"mode"`
+	BackupDeleteRemote    bool               `json:"backup_delete_remote,omitempty"`
+	DownloadDeleteLocal   bool               `json:"download_delete_local,omitempty"`
+	SelectiveDefault      string             `json:"selective_default,omitempty"`
+	InitialSelectiveRules []SelectiveRuleDTO `json:"initial_selective_rules,omitempty"`
+	ConflictPolicy        string             `json:"conflict_policy,omitempty"`
+	PollIntervalSec       int                `json:"poll_interval_sec,omitempty"`
+	Paused                bool               `json:"paused,omitempty"`
 }
 
 // MappingUpdateParams updates selected fields on an existing mapping.
 type MappingUpdateParams struct {
-	MappingID          string  `json:"mapping_id"`
-	LocalRoot          *string `json:"local_root,omitempty"`
-	RemoteRoot         *string `json:"remote_root,omitempty"`
-	RemoteDriveID      *string `json:"remote_drive_id,omitempty"`
-	RemoteDriveType    *string `json:"remote_drive_type,omitempty"`
-	Mode               *string `json:"mode,omitempty"`
-	BackupDeleteRemote *bool   `json:"backup_delete_remote,omitempty"`
-	ConflictPolicy     *string `json:"conflict_policy,omitempty"`
-	PollIntervalSec    *int    `json:"poll_interval_sec,omitempty"`
-	Paused             *bool   `json:"paused,omitempty"`
+	MappingID           string              `json:"mapping_id"`
+	LocalRoot           *string             `json:"local_root,omitempty"`
+	RemoteRoot          *string             `json:"remote_root,omitempty"`
+	RemoteDriveID       *string             `json:"remote_drive_id,omitempty"`
+	RemoteDriveType     *string             `json:"remote_drive_type,omitempty"`
+	RemoteRootID        *string             `json:"remote_root_id,omitempty"`
+	Mode                *string             `json:"mode,omitempty"`
+	BackupDeleteRemote  *bool               `json:"backup_delete_remote,omitempty"`
+	DownloadDeleteLocal *bool               `json:"download_delete_local,omitempty"`
+	SelectiveDefault    *string             `json:"selective_default,omitempty"`
+	SelectiveRules      *[]SelectiveRuleDTO `json:"selective_rules,omitempty"`
+	ConflictPolicy      *string             `json:"conflict_policy,omitempty"`
+	PollIntervalSec     *int                `json:"poll_interval_sec,omitempty"`
+	Paused              *bool               `json:"paused,omitempty"`
 }
 
 // MappingIDParams targets a single mapping.
@@ -364,21 +377,70 @@ type MappingIDParams struct {
 	MappingID string `json:"mapping_id"`
 }
 
+// RemoteListDrivesParams requests discoverable remote drives or spaces for an account.
+type RemoteListDrivesParams struct {
+	AccountID string `json:"account_id"`
+	SiteID    string `json:"site_id,omitempty"`
+}
+
+// RemoteDriveInfo describes a discoverable remote drive, team space, shared folder, or virtual space.
+type RemoteDriveInfo struct {
+	ID        string `json:"id"`
+	DriveType string `json:"drive_type,omitempty"`
+	RootID    string `json:"root_id,omitempty"`
+	Name      string `json:"name"`
+	WebURL    string `json:"web_url,omitempty"`
+	Owner     string `json:"owner,omitempty"`
+	ReadOnly  bool   `json:"read_only"`
+	IsShared  bool   `json:"is_shared"`
+	IsDefault bool   `json:"is_default"`
+}
+
+// RemoteListDrivesResult is returned by remote.list_drives.
+type RemoteListDrivesResult struct {
+	Drives []RemoteDriveInfo `json:"drives"`
+}
+
+// RemoteSearchSitesParams searches collaboration sites (such as SharePoint sites) for an account.
+type RemoteSearchSitesParams struct {
+	AccountID string `json:"account_id"`
+	Query     string `json:"query"`
+}
+
+// RemoteSiteInfo describes a discoverable collaboration site.
+type RemoteSiteInfo struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	WebURL string `json:"web_url,omitempty"`
+}
+
+// RemoteSearchSitesResult is returned by remote.search_sites.
+type RemoteSearchSitesResult struct {
+	Sites []RemoteSiteInfo `json:"sites"`
+}
+
 // RemoteListTreeParams requests a directory listing from a remote account.
 type RemoteListTreeParams struct {
-	AccountID     string `json:"account_id"`
-	RemoteDriveID string `json:"remote_drive_id,omitempty"`
-	Path          string `json:"path,omitempty"`
-	Recursive     bool   `json:"recursive,omitempty"`
+	AccountID       string `json:"account_id"`
+	RemoteDriveID   string `json:"remote_drive_id,omitempty"`
+	RemoteDriveType string `json:"remote_drive_type,omitempty"`
+	RemoteRootID    string `json:"remote_root_id,omitempty"`
+	Path            string `json:"path,omitempty"`
+	Recursive       bool   `json:"recursive,omitempty"`
 }
 
 // RemoteTreeEntry describes a single remote file or directory entry.
 type RemoteTreeEntry struct {
-	RelPath  string     `json:"rel_path"`
-	RemoteID string     `json:"remote_id,omitempty"`
-	IsDir    bool       `json:"is_dir"`
-	Size     int64      `json:"size"`
-	ModTime  *time.Time `json:"mod_time,omitempty"`
+	RelPath   string     `json:"rel_path"`
+	RemoteID  string     `json:"remote_id,omitempty"`
+	IsDir     bool       `json:"is_dir"`
+	Size      int64      `json:"size"`
+	ModTime   *time.Time `json:"mod_time,omitempty"`
+	ReadOnly  bool       `json:"read_only,omitempty"`
+	Owner     string     `json:"owner,omitempty"`
+	DriveID   string     `json:"drive_id,omitempty"`
+	DriveType string     `json:"drive_type,omitempty"`
+	RootID    string     `json:"root_id,omitempty"`
 }
 
 // RemoteListTreeResult is returned by remote.list_tree.

@@ -203,6 +203,7 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 		Store:             store,
 		Vault:             vault,
 		StoreFactory:      manager.StoreFactory(),
+		Discoverer:        manager,
 		InvalidateAccount: manager.InvalidateAccount,
 		OAuth:             oauthSvc,
 		Coordinator:       coord,
