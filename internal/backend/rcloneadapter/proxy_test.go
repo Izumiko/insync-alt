@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"insync-alt/internal/backend"
 	"insync-alt/internal/backend/credentials"
 	"insync-alt/internal/state"
 )
@@ -553,7 +554,7 @@ func TestManager_PerAccountProxyIsolationAndInvalidate(t *testing.T) {
 	}
 	stBad, badErr := mgr.StoreFor(ctx, badAcct, state.Mapping{ID: "map-bad", AccountID: badAcct.ID})
 	if badErr == nil {
-		_, badErr = stBad.ListDir(ctx, "")
+		_, badErr = stBad.(backend.DirLister).ListDir(ctx, "")
 	}
 	if badErr == nil {
 		t.Fatalf("expected proxy auth failure for wrong proxy password, got nil")

@@ -31,7 +31,64 @@ import (
 	"insync-alt/internal/rpc"
 	"insync-alt/internal/state"
 	"insync-alt/pkg/ipc"
+	"insync-alt/tests/mockdrive"
 )
+
+type stubDriveDiscoverer struct {
+	mu            sync.Mutex
+	drives        []backend.RemoteDrive
+	sites         []backend.RemoteSite
+	listErr       error
+	searchErr     error
+	listDrivesFn  func(ctx context.Context, account state.Account, siteID string) ([]backend.RemoteDrive, error)
+	searchSitesFn func(ctx context.Context, account state.Account, query string) ([]backend.RemoteSite, error)
+	listCalls     []struct {
+		accountID string
+		siteID    string
+	}
+	searchCalls []struct {
+		accountID string
+		query     string
+	}
+}
+
+func (s *stubDriveDiscoverer) ListDrives(ctx context.Context, account state.Account, siteID string) ([]backend.RemoteDrive, error) {
+	s.mu.Lock()
+	s.listCalls = append(s.listCalls, struct {
+		accountID string
+		siteID    string
+	}{accountID: account.ID, siteID: siteID})
+	fn := s.listDrivesFn
+	err := s.listErr
+	drives := append([]backend.RemoteDrive(nil), s.drives...)
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, account, siteID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return drives, nil
+}
+
+func (s *stubDriveDiscoverer) SearchSites(ctx context.Context, account state.Account, query string) ([]backend.RemoteSite, error) {
+	s.mu.Lock()
+	s.searchCalls = append(s.searchCalls, struct {
+		accountID string
+		query     string
+	}{accountID: account.ID, query: query})
+	fn := s.searchSitesFn
+	err := s.searchErr
+	sites := append([]backend.RemoteSite(nil), s.sites...)
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, account, query)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return sites, nil
+}
 
 type lockedBuffer struct {
 	mu  sync.Mutex
@@ -148,6 +205,7 @@ type rpcHarness struct {
 	store        *state.Store
 	vault        *credentials.Vault
 	mgr          *rcloneadapter.Manager
+	discoverer   *stubDriveDiscoverer
 	oauthSvc     *rcloneadapter.OAuthService
 	bus          *engine.ProgressBus
 	coord        *engine.Coordinator
@@ -228,6 +286,16 @@ func newRPCHarness(t *testing.T) *rpcHarness {
 		endpoint = `\\.\pipe\insync-alt-rpc-test-` + uuid.NewString()
 	}
 
+	discoverer := &stubDriveDiscoverer{
+		drives: []backend.RemoteDrive{
+			{ID: "", DriveType: "", Name: "Default", IsDefault: true},
+			{ID: "sd-1", DriveType: "team_drive", Name: "Team Drive", WebURL: "https://example.invalid/sd-1", Owner: "Ops", ReadOnly: true, IsShared: true},
+		},
+		sites: []backend.RemoteSite{
+			{ID: "site-1", Name: "Engineering", WebURL: "https://example.invalid/sites/eng"},
+		},
+	}
+
 	h := &rpcHarness{
 		t:          t,
 		dataDir:    dataDir,
@@ -235,6 +303,7 @@ func newRPCHarness(t *testing.T) *rpcHarness {
 		store:      store,
 		vault:      vault,
 		mgr:        mgr,
+		discoverer: discoverer,
 		oauthSvc:   oauthSvc,
 		bus:        bus,
 		coord:      coord,
@@ -247,6 +316,7 @@ func newRPCHarness(t *testing.T) *rpcHarness {
 		Store:        store,
 		Vault:        vault,
 		StoreFactory: mgr.StoreFactory(),
+		Discoverer:   discoverer,
 		InvalidateAccount: func(accountID string) {
 			h.invalidated.Store(accountID, true)
 			h.invalidCount.Add(1)
@@ -2659,5 +2729,758 @@ func TestRPC_ActivityAddedEventsCarryPositiveID(t *testing.T) {
 	}
 	if !found[connEv.Activity.ID] || !found[reauthEv.Activity.ID] {
 		t.Fatalf("activity.list missing event IDs %d / %d: %+v", connEv.Activity.ID, reauthEv.Activity.ID, listRes.Activities)
+	}
+}
+
+func TestRPC_RemoteListDrivesAndSearchSites(t *testing.T) {
+	h := newRPCHarness(t)
+
+	// Missing account_id and missing query validation errors.
+	h.expectRPCCode(ipc.MethodRemoteListDrives, ipc.RemoteListDrivesParams{}, ipc.CodeInvalidParams)
+	h.expectRPCCode(ipc.MethodRemoteSearchSites, ipc.RemoteSearchSitesParams{}, ipc.CodeInvalidParams)
+
+	const secretPass = "dav-secret-discover-999"
+	const secretProxyPass = "proxy-secret-discover-888"
+	dav := newTestDAVServer(t, "alice", secretPass)
+	var addRes ipc.AddWebDAVResult
+	h.mustCall(ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+		DisplayName: "Discover DAV",
+		URL:         dav.server.URL,
+		User:        "alice",
+		Password:    secretPass,
+		Proxy: &ipc.ProxyInput{
+			Mode:     "socks5",
+			Address:  "127.0.0.1:1080",
+			Username: "puser",
+			Password: secretProxyPass,
+		},
+	}, &addRes)
+	acct := addRes.Account
+
+	h.expectRPCCode(ipc.MethodRemoteSearchSites, ipc.RemoteSearchSitesParams{
+		AccountID: acct.ID,
+		Query:     "   ",
+	}, ipc.CodeInvalidParams)
+	h.expectRPCCode(ipc.MethodRemoteListDrives, ipc.RemoteListDrivesParams{
+		AccountID: "missing-acct",
+	}, ipc.CodeNotFound)
+	h.expectRPCCode(ipc.MethodRemoteSearchSites, ipc.RemoteSearchSitesParams{
+		AccountID: "missing-acct",
+		Query:     "eng",
+	}, ipc.CodeNotFound)
+
+	// Successful remote.list_drives & remote.search_sites with trimmed arguments and full metadata.
+	h.discoverer.mu.Lock()
+	h.discoverer.drives = []backend.RemoteDrive{
+		{
+			ID:        "",
+			DriveType: "",
+			Name:      "Personal",
+			IsDefault: true,
+		},
+		{
+			ID:        "drv-shared-1",
+			DriveType: "documentLibrary",
+			RootID:    "root-node-7",
+			Name:      "Project Docs",
+			WebURL:    "https://contoso.sharepoint.com/sites/eng/Docs",
+			Owner:     "Alice",
+			ReadOnly:  true,
+			IsShared:  true,
+		},
+	}
+	h.discoverer.sites = []backend.RemoteSite{
+		{
+			ID:     "site-eng",
+			Name:   "Engineering Hub",
+			WebURL: "https://contoso.sharepoint.com/sites/eng",
+		},
+	}
+	h.discoverer.mu.Unlock()
+
+	var drivesRes ipc.RemoteListDrivesResult
+	h.mustCall(ipc.MethodRemoteListDrives, ipc.RemoteListDrivesParams{
+		AccountID: acct.ID,
+		SiteID:    "  site-eng  ",
+	}, &drivesRes)
+	if len(drivesRes.Drives) != 2 {
+		t.Fatalf("drives len = %d, want 2: %+v", len(drivesRes.Drives), drivesRes.Drives)
+	}
+	if drivesRes.Drives[0].Name != "Personal" || !drivesRes.Drives[0].IsDefault {
+		t.Fatalf("unexpected default drive: %+v", drivesRes.Drives[0])
+	}
+	gotShared := drivesRes.Drives[1]
+	if gotShared.ID != "drv-shared-1" ||
+		gotShared.DriveType != "documentLibrary" ||
+		gotShared.RootID != "root-node-7" ||
+		gotShared.Name != "Project Docs" ||
+		gotShared.WebURL != "https://contoso.sharepoint.com/sites/eng/Docs" ||
+		gotShared.Owner != "Alice" ||
+		!gotShared.ReadOnly ||
+		!gotShared.IsShared ||
+		gotShared.IsDefault {
+		t.Fatalf("unexpected shared drive DTO: %+v", gotShared)
+	}
+
+	var sitesRes ipc.RemoteSearchSitesResult
+	h.mustCall(ipc.MethodRemoteSearchSites, ipc.RemoteSearchSitesParams{
+		AccountID: acct.ID,
+		Query:     "  eng  ",
+	}, &sitesRes)
+	if len(sitesRes.Sites) != 1 ||
+		sitesRes.Sites[0].ID != "site-eng" ||
+		sitesRes.Sites[0].Name != "Engineering Hub" ||
+		sitesRes.Sites[0].WebURL != "https://contoso.sharepoint.com/sites/eng" {
+		t.Fatalf("unexpected search sites result: %+v", sitesRes.Sites)
+	}
+
+	h.discoverer.mu.Lock()
+	if len(h.discoverer.listCalls) != 1 || h.discoverer.listCalls[0].siteID != "site-eng" {
+		t.Fatalf("unexpected listDrives calls: %+v", h.discoverer.listCalls)
+	}
+	if len(h.discoverer.searchCalls) != 1 || h.discoverer.searchCalls[0].query != "eng" {
+		t.Fatalf("unexpected searchSites calls: %+v", h.discoverer.searchCalls)
+	}
+
+	// Errors containing account secrets must be redacted.
+	h.discoverer.listErr = fmt.Errorf("%w: rejected pass=%s proxy=%s", backend.ErrAuthRequired, secretPass, secretProxyPass)
+	h.discoverer.searchErr = fmt.Errorf("%w: site error pass=%s proxy=%s", backend.ErrPermissionDenied, secretPass, secretProxyPass)
+	h.discoverer.mu.Unlock()
+
+	listErr := h.expectRPCCode(ipc.MethodRemoteListDrives, ipc.RemoteListDrivesParams{AccountID: acct.ID}, ipc.CodeAuthRequired)
+	for _, sec := range []string{secretPass, secretProxyPass} {
+		if strings.Contains(listErr.Message, sec) {
+			t.Fatalf("remote.list_drives error leaked secret %q: %q", sec, listErr.Message)
+		}
+	}
+
+	searchErr := h.expectRPCCode(ipc.MethodRemoteSearchSites, ipc.RemoteSearchSitesParams{AccountID: acct.ID, Query: "eng"}, ipc.CodePermissionDenied)
+	for _, sec := range []string{secretPass, secretProxyPass} {
+		if strings.Contains(searchErr.Message, sec) {
+			t.Fatalf("remote.search_sites error leaked secret %q: %q", sec, searchErr.Message)
+		}
+	}
+}
+
+type metadataMockRemote struct {
+	entries []backend.RemoteEntry
+}
+
+func (m *metadataMockRemote) Capabilities() backend.Capabilities { return backend.Capabilities{} }
+func (m *metadataMockRemote) List(_ context.Context, _ string) ([]backend.RemoteEntry, error) {
+	return append([]backend.RemoteEntry(nil), m.entries...), nil
+}
+func (m *metadataMockRemote) ListDir(ctx context.Context, relRoot string) ([]backend.RemoteEntry, error) {
+	return m.List(ctx, relRoot)
+}
+func (m *metadataMockRemote) Stat(_ context.Context, _ string) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, backend.ErrNotFound
+}
+func (m *metadataMockRemote) Upload(_ context.Context, _ string, _ io.Reader, _ int64, _ time.Time, _ backend.ProgressFunc) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, errors.New("unused")
+}
+func (m *metadataMockRemote) Download(_ context.Context, _ string, _ io.Writer, _ backend.ProgressFunc) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, errors.New("unused")
+}
+func (m *metadataMockRemote) Move(_ context.Context, _, _ string) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, errors.New("unused")
+}
+func (m *metadataMockRemote) Mkdir(_ context.Context, _ string) (backend.RemoteEntry, error) {
+	return backend.RemoteEntry{}, errors.New("unused")
+}
+func (m *metadataMockRemote) Delete(_ context.Context, _ string) error {
+	return errors.New("unused")
+}
+func (m *metadataMockRemote) WatchChanges(_ context.Context) (<-chan backend.ChangeEvent, error) {
+	return nil, errors.New("unsupported")
+}
+
+func TestRPC_RemoteListTreeMetadataAndDriveFields(t *testing.T) {
+	dataDir := t.TempDir()
+	openRes, err := state.Open(context.Background(), filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	store := openRes.Store
+	t.Cleanup(func() { _ = store.Close() })
+
+	rawKey := bytes.Repeat([]byte{0x66}, 32)
+	keyEnv := "INSYNC_ALT_TREE_META_KEY_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	t.Setenv(keyEnv, base64.StdEncoding.EncodeToString(rawKey))
+	vault, err := credentials.OpenVault(filepath.Join(dataDir, "credentials.enc"), credentials.NewEnvKeyProvider(keyEnv, nil))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+
+	modTS := time.Date(2026, 12, 20, 8, 30, 0, 0, time.UTC)
+	mockRemote := &metadataMockRemote{
+		entries: []backend.RemoteEntry{
+			{
+				RelPath:   "SharedFolder",
+				NormKey:   "sharedfolder",
+				RemoteID:  "rid-folder",
+				IsDir:     true,
+				ModTime:   modTS,
+				ReadOnly:  true,
+				Owner:     "Alice",
+				DriveID:   "drv-sharer-1",
+				DriveType: "shared_folder",
+				RootID:    "root-folder-42",
+			},
+			{
+				RelPath:  "note.pdf",
+				NormKey:  "note.pdf",
+				RemoteID: "rid-file",
+				IsDir:    false,
+				Size:     2048,
+				ModTime:  modTS,
+				Owner:    "Bob",
+			},
+		},
+	}
+
+	var (
+		mu          sync.Mutex
+		seenMapping state.Mapping
+	)
+	factory := func(_ context.Context, _ state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
+		mu.Lock()
+		seenMapping = mapping
+		mu.Unlock()
+		return mockRemote, nil
+	}
+
+	coord, err := engine.NewCoordinator(engine.Options{
+		Store:        store,
+		StoreFactory: factory,
+		ProgressBus:  engine.NewProgressBus(),
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(context.Background()); err != nil {
+		t.Fatalf("coord.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = coord.Stop(context.Background()) })
+
+	endpoint := filepath.Join(dataDir, "tree-meta.sock")
+	if os.PathSeparator == '\\' {
+		endpoint = `\\.\pipe\insync-alt-rpc-tree-meta-` + uuid.NewString()
+	}
+	srv, err := rpc.NewServer(rpc.Options{
+		Store:        store,
+		Vault:        vault,
+		StoreFactory: factory,
+		Coordinator:  coord,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := ipc.Listen(endpoint)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(serveCtx, ln) }()
+	client, err := ipc.DialClient(context.Background(), endpoint)
+	if err != nil {
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+		t.Fatalf("DialClient: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+	})
+
+	acctID := uuid.NewString()
+	if err := vault.Set("acct-"+acctID, credentials.Credentials{TokenJSON: `{}`}); err != nil {
+		t.Fatalf("vault.Set: %v", err)
+	}
+	if _, err := store.CreateAccount(context.Background(), state.Account{
+		ID:            acctID,
+		Provider:      "gdrive",
+		DisplayName:   "Meta Drive",
+		CredentialKey: "acct-" + acctID,
+		Status:        "active",
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	var res ipc.RemoteListTreeResult
+	if err := client.Call(context.Background(), ipc.MethodRemoteListTree, ipc.RemoteListTreeParams{
+		AccountID:       acctID,
+		RemoteDriveID:   "  drv-123  ",
+		RemoteDriveType: "  shared_with_me  ",
+		RemoteRootID:    "  root-999  ",
+		Recursive:       false,
+	}, &res); err != nil {
+		t.Fatalf("remote.list_tree: %v", err)
+	}
+
+	mu.Lock()
+	gotMap := seenMapping
+	mu.Unlock()
+	if gotMap.RemoteDriveID != "drv-123" || gotMap.RemoteDriveType != "shared_with_me" || gotMap.RemoteRootID != "root-999" {
+		t.Fatalf("storeFactory received mapping = %+v, want RemoteDriveID=drv-123 RemoteDriveType=shared_with_me RemoteRootID=root-999", gotMap)
+	}
+
+	if len(res.Entries) != 2 {
+		t.Fatalf("entries len = %d, want 2: %+v", len(res.Entries), res.Entries)
+	}
+	dirEntry := res.Entries[0]
+	if dirEntry.RelPath != "SharedFolder" ||
+		!dirEntry.ReadOnly ||
+		dirEntry.Owner != "Alice" ||
+		dirEntry.DriveID != "drv-sharer-1" ||
+		dirEntry.DriveType != "shared_folder" ||
+		dirEntry.RootID != "root-folder-42" {
+		t.Fatalf("unexpected folder RemoteTreeEntry: %+v", dirEntry)
+	}
+	fileEntry := res.Entries[1]
+	if fileEntry.RelPath != "note.pdf" || fileEntry.ReadOnly || fileEntry.Owner != "Bob" || fileEntry.Size != 2048 {
+		t.Fatalf("unexpected file RemoteTreeEntry: %+v", fileEntry)
+	}
+
+	// Server with nil Discoverer must reject remote.list_drives and remote.search_sites with CodeInvalidState.
+	for _, tc := range []struct {
+		method string
+		params any
+	}{
+		{ipc.MethodRemoteListDrives, ipc.RemoteListDrivesParams{AccountID: acctID}},
+		{ipc.MethodRemoteSearchSites, ipc.RemoteSearchSitesParams{AccountID: acctID, Query: "eng"}},
+	} {
+		err := client.Call(context.Background(), tc.method, tc.params, nil)
+		var rpcErr *ipc.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != ipc.CodeInvalidState {
+			t.Fatalf("%s with nil Discoverer = %v, want CodeInvalidState", tc.method, err)
+		}
+	}
+}
+
+func TestRPC_MappingCreateDownloadAndAtomicRules(t *testing.T) {
+	h := newRPCHarness(t)
+	dav := newTestDAVServer(t, "alice", "dl-create-pass")
+	dav.writeFile(t, "space/sub/report.pdf", []byte("selected-report"))
+	dav.writeFile(t, "space/shared-dir/a.txt", []byte("selected-dir-file"))
+	dav.writeFile(t, "space/unselected/big.bin", []byte("must-not-download"))
+
+	acct := h.addWebDAVAccount("Download Create DAV", dav.server.URL, "alice", "dl-create-pass")
+	localRoot := filepath.Join(t.TempDir(), "dl-root")
+	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	// Invalid InitialSelectiveRules must return CodeInvalidParams and leave zero mapping rows.
+	h.expectRPCCode(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:        acct.ID,
+		LocalRoot:        localRoot,
+		RemoteRoot:       "space",
+		Mode:             state.ModeDownload,
+		SelectiveDefault: state.SelectiveDefaultExclude,
+		InitialSelectiveRules: []ipc.SelectiveRuleDTO{
+			{RelPath: "../escape", Rule: state.SelectiveInclude},
+		},
+	}, ipc.CodeInvalidParams)
+
+	existingMappings, err := h.store.ListMappings(context.Background())
+	if err != nil {
+		t.Fatalf("ListMappings: %v", err)
+	}
+	if len(existingMappings) != 0 {
+		t.Fatalf("expected zero mappings after invalid InitialSelectiveRules, got %+v", existingMappings)
+	}
+
+	// Valid atomic creation with ModeDownload, DownloadDeleteLocal, SelectiveDefaultExclude, RemoteRootID, and InitialSelectiveRules.
+	var created ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:           acct.ID,
+		RemoteDriveID:       "drv-1",
+		RemoteDriveType:     "shared_folder",
+		RemoteRootID:        "root-id-1",
+		LocalRoot:           localRoot,
+		RemoteRoot:          "space",
+		Mode:                state.ModeDownload,
+		DownloadDeleteLocal: true,
+		SelectiveDefault:    state.SelectiveDefaultExclude,
+		InitialSelectiveRules: []ipc.SelectiveRuleDTO{
+			{RelPath: "sub/report.pdf", Rule: state.SelectiveInclude, AutoSyncNewChildren: false},
+			{RelPath: "shared-dir", Rule: state.SelectiveInclude, AutoSyncNewChildren: true},
+		},
+	}, &created)
+
+	if created.Mode != state.ModeDownload ||
+		!created.DownloadDeleteLocal ||
+		created.SelectiveDefault != state.SelectiveDefaultExclude ||
+		created.RemoteRootID != "root-id-1" ||
+		created.RemoteDriveID != "drv-1" ||
+		created.RemoteDriveType != "shared_folder" {
+		t.Fatalf("unexpected MappingInfo after create: %+v", created)
+	}
+
+	var selGet ipc.SelectiveSyncGetResult
+	h.mustCall(ipc.MethodSelectiveSyncGet, ipc.SelectiveSyncGetParams{MappingID: created.ID}, &selGet)
+	if len(selGet.Rules) != 2 {
+		t.Fatalf("expected 2 persisted selective rules, got %+v", selGet.Rules)
+	}
+
+	// Wait for the initial actor scan to settle and verify ONLY opted-in items were downloaded.
+	h.mustCall(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: created.ID}, nil)
+
+	if data, err := os.ReadFile(filepath.Join(localRoot, "sub", "report.pdf")); err != nil || string(data) != "selected-report" {
+		t.Fatalf("expected selected sub/report.pdf downloaded, got (%q, %v)", string(data), err)
+	}
+	if data, err := os.ReadFile(filepath.Join(localRoot, "shared-dir", "a.txt")); err != nil || string(data) != "selected-dir-file" {
+		t.Fatalf("expected selected shared-dir/a.txt downloaded, got (%q, %v)", string(data), err)
+	}
+	if _, err := os.Stat(filepath.Join(localRoot, "unselected", "big.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unselected/big.bin must NOT be downloaded on opt-in mapping, stat err=%v", err)
+	}
+}
+
+func TestRPC_MappingUpdateSelectiveAtomicAndRemoteRootReset(t *testing.T) {
+	dataDir := t.TempDir()
+	openRes, err := state.Open(context.Background(), filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	store := openRes.Store
+	t.Cleanup(func() { _ = store.Close() })
+
+	rawKey := bytes.Repeat([]byte{0x78}, 32)
+	keyEnv := "INSYNC_ALT_MAP_SEL_RB_KEY_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	t.Setenv(keyEnv, base64.StdEncoding.EncodeToString(rawKey))
+	vault, err := credentials.OpenVault(filepath.Join(dataDir, "credentials.enc"), credentials.NewEnvKeyProvider(keyEnv, nil))
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+
+	drv := mockdrive.New(backend.Capabilities{
+		SupportsServerMove: true,
+		SupportsHash:       true,
+		CaseSensitive:      true,
+	})
+	if _, err := drv.SimulateEdit("seed.txt", []byte("seed-content"), time.Now().UTC()); err != nil {
+		t.Fatalf("SimulateEdit seed.txt: %v", err)
+	}
+
+	const secretPass = "secret-update-pass-777"
+	guardedFactory := func(_ context.Context, _ state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
+		if mapping.RemoteRootID == "bad-root-id" {
+			return nil, fmt.Errorf("reload failed for bad-root-id pass=%s", secretPass)
+		}
+		return drv, nil
+	}
+
+	coord, err := engine.NewCoordinator(engine.Options{
+		Store:                 store,
+		StoreFactory:          guardedFactory,
+		ProgressBus:           engine.NewProgressBus(),
+		WorkerCount:           2,
+		DebounceWindow:        100 * time.Millisecond,
+		ReconcileInterval:     10 * time.Minute,
+		TolerateStartupErrors: false,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	if err := coord.Start(context.Background()); err != nil {
+		t.Fatalf("coord.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = coord.Stop(context.Background()) })
+
+	endpoint := filepath.Join(dataDir, "map-sel-rb.sock")
+	if os.PathSeparator == '\\' {
+		endpoint = `\\.\pipe\insync-alt-rpc-map-sel-rb-` + uuid.NewString()
+	}
+	srv, err := rpc.NewServer(rpc.Options{
+		Store:        store,
+		Vault:        vault,
+		StoreFactory: guardedFactory,
+		Coordinator:  coord,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := ipc.Listen(endpoint)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(serveCtx, ln) }()
+	client, err := ipc.DialClient(context.Background(), endpoint)
+	if err != nil {
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+		t.Fatalf("DialClient: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		cancelServe()
+		_ = srv.Close()
+		<-serveDone
+	})
+
+	var acctRes ipc.AddWebDAVResult
+	if err := client.Call(context.Background(), ipc.MethodAccountAddWebDAV, ipc.AddWebDAVParams{
+		URL:      "http://127.0.0.1:9/dav",
+		User:     "alice",
+		Password: secretPass,
+	}, &acctRes); err != nil {
+		t.Fatalf("add webdav: %v", err)
+	}
+
+	// Subtest 0: mapping.create rollback when AddMapping fails leaves zero mapping & selective_rules rows.
+	badCreateDir := filepath.Join(t.TempDir(), "bad-create")
+	if err := os.MkdirAll(badCreateDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll badCreateDir: %v", err)
+	}
+	err = client.Call(context.Background(), ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		ID:               "map-create-rb",
+		AccountID:        acctRes.Account.ID,
+		RemoteRootID:     "bad-root-id",
+		LocalRoot:        badCreateDir,
+		Mode:             state.ModeDownload,
+		SelectiveDefault: state.SelectiveDefaultExclude,
+		InitialSelectiveRules: []ipc.SelectiveRuleDTO{
+			{RelPath: "seed.txt", Rule: state.SelectiveInclude},
+		},
+	}, nil)
+	if err == nil {
+		t.Fatal("expected mapping.create failure for bad-root-id")
+	}
+	if strings.Contains(err.Error(), secretPass) {
+		t.Fatalf("mapping.create error leaked secret: %v", err)
+	}
+	if _, getErr := store.GetMapping(context.Background(), "map-create-rb"); !errors.Is(getErr, state.ErrNotFound) {
+		t.Fatalf("expected rolled-back mapping not found, got %v", getErr)
+	}
+	if rbRules, ruleErr := store.ListSelectiveRules(context.Background(), "map-create-rb"); ruleErr != nil || len(rbRules) != 0 {
+		t.Fatalf("expected 0 selective rules after create rollback, got (%+v, %v)", rbRules, ruleErr)
+	}
+
+	// Subtest 1: Rollback when mapping had zero prior rules and fails reload on new RemoteRootID.
+	dirZero := filepath.Join(t.TempDir(), "zero-rules")
+	if err := os.MkdirAll(dirZero, 0o755); err != nil {
+		t.Fatalf("MkdirAll dirZero: %v", err)
+	}
+	var mpZero ipc.MappingInfo
+	if err := client.Call(context.Background(), ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:        acctRes.Account.ID,
+		RemoteRootID:     "good-root-0",
+		LocalRoot:        dirZero,
+		Mode:             state.ModeTwoWay,
+		SelectiveDefault: state.SelectiveDefaultInclude,
+	}, &mpZero); err != nil {
+		t.Fatalf("create mpZero: %v", err)
+	}
+
+	badRoot := "bad-root-id"
+	modeDownload := state.ModeDownload
+	selExclude := state.SelectiveDefaultExclude
+	zeroNewRules := []ipc.SelectiveRuleDTO{{RelPath: "seed.txt", Rule: state.SelectiveInclude}}
+	err = client.Call(context.Background(), ipc.MethodMappingUpdate, ipc.MappingUpdateParams{
+		MappingID:        mpZero.ID,
+		RemoteRootID:     &badRoot,
+		Mode:             &modeDownload,
+		SelectiveDefault: &selExclude,
+		SelectiveRules:   &zeroNewRules,
+	}, nil)
+	if err == nil {
+		t.Fatal("expected error on bad-root-id reload")
+	}
+	if strings.Contains(err.Error(), secretPass) {
+		t.Fatalf("mapping.update rollback error leaked secret: %v", err)
+	}
+	rulesAfterZeroRB, err := store.ListSelectiveRules(context.Background(), mpZero.ID)
+	if err != nil {
+		t.Fatalf("ListSelectiveRules: %v", err)
+	}
+	if len(rulesAfterZeroRB) != 0 {
+		t.Fatalf("expected 0 selective rules restored on rollback, got %+v", rulesAfterZeroRB)
+	}
+
+	// Subtest 2: Rollback of both mapping fields and non-empty prior selective rules + entries preserved.
+	localDir := filepath.Join(t.TempDir(), "with-rules")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll localDir: %v", err)
+	}
+	var mp ipc.MappingInfo
+	if err := client.Call(context.Background(), ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:        acctRes.Account.ID,
+		RemoteDriveID:    "drv-1",
+		RemoteDriveType:  "shared_folder",
+		RemoteRootID:     "good-root-1",
+		LocalRoot:        localDir,
+		Mode:             state.ModeTwoWay,
+		SelectiveDefault: state.SelectiveDefaultInclude,
+		InitialSelectiveRules: []ipc.SelectiveRuleDTO{
+			{RelPath: "ignored-dir", Rule: state.SelectiveExclude},
+		},
+	}, &mp); err != nil {
+		t.Fatalf("create mp: %v", err)
+	}
+	if err := client.Call(context.Background(), ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil); err != nil {
+		t.Fatalf("initial trigger_scan: %v", err)
+	}
+	entriesBefore, err := store.ListEntries(context.Background(), mp.ID)
+	if err != nil || len(entriesBefore) == 0 {
+		t.Fatalf("expected synced entries before update, got (%+v, %v)", entriesBefore, err)
+	}
+
+	dlDel := true
+	newRules := []ipc.SelectiveRuleDTO{
+		{RelPath: "seed.txt", Rule: state.SelectiveInclude},
+	}
+	err = client.Call(context.Background(), ipc.MethodMappingUpdate, ipc.MappingUpdateParams{
+		MappingID:           mp.ID,
+		RemoteRootID:        &badRoot,
+		Mode:                &modeDownload,
+		DownloadDeleteLocal: &dlDel,
+		SelectiveDefault:    &selExclude,
+		SelectiveRules:      &newRules,
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "reload failed for bad-root-id") {
+		t.Fatalf("expected bad-root-id reload failure, got %v", err)
+	}
+
+	gotMap, err := store.GetMapping(context.Background(), mp.ID)
+	if err != nil {
+		t.Fatalf("GetMapping after rollback: %v", err)
+	}
+	if gotMap.RemoteRootID != "good-root-1" ||
+		gotMap.Mode != state.ModeTwoWay ||
+		gotMap.DownloadDeleteLocal ||
+		gotMap.SelectiveDefault != state.SelectiveDefaultInclude {
+		t.Fatalf("mapping fields were not rolled back: %+v", gotMap)
+	}
+	gotRules, err := store.ListSelectiveRules(context.Background(), mp.ID)
+	if err != nil {
+		t.Fatalf("ListSelectiveRules after rollback: %v", err)
+	}
+	if len(gotRules) != 1 || gotRules[0].RelPath != "ignored-dir" || gotRules[0].Rule != state.SelectiveExclude {
+		t.Fatalf("selective rules were not rolled back: %+v", gotRules)
+	}
+	entriesAfterRB, err := store.ListEntries(context.Background(), mp.ID)
+	if err != nil || len(entriesAfterRB) != len(entriesBefore) {
+		t.Fatalf("expected entries preserved on failed reload rollback, got %d want %d (err=%v)", len(entriesAfterRB), len(entriesBefore), err)
+	}
+	if st := coord.MappingState(mp.ID); st == "" {
+		t.Fatalf("expected actor restored after rollback")
+	}
+
+	// Subtest 3: Updating Mode, DownloadDeleteLocal, SelectiveDefault, and SelectiveRules succeeds atomically AND preserves entries.
+	var updated ipc.MappingInfo
+	if err := client.Call(context.Background(), ipc.MethodMappingUpdate, ipc.MappingUpdateParams{
+		MappingID:           mp.ID,
+		Mode:                &modeDownload,
+		DownloadDeleteLocal: &dlDel,
+		SelectiveDefault:    &selExclude,
+		SelectiveRules:      &newRules,
+	}, &updated); err != nil {
+		t.Fatalf("mapping.update mode+selective: %v", err)
+	}
+	if updated.Mode != state.ModeDownload || !updated.DownloadDeleteLocal || updated.SelectiveDefault != state.SelectiveDefaultExclude {
+		t.Fatalf("unexpected updated MappingInfo: %+v", updated)
+	}
+	gotRules2, err := store.ListSelectiveRules(context.Background(), mp.ID)
+	if err != nil {
+		t.Fatalf("ListSelectiveRules after update: %v", err)
+	}
+	if len(gotRules2) != 1 || gotRules2[0].RelPath != "seed.txt" || gotRules2[0].Rule != state.SelectiveInclude {
+		t.Fatalf("expected updated selective rules [seed.txt include], got %+v", gotRules2)
+	}
+	entriesAfterModeChange, err := store.ListEntries(context.Background(), mp.ID)
+	if err != nil || len(entriesAfterModeChange) != len(entriesBefore) {
+		t.Fatalf("changing Mode/SelectiveDefault must preserve entries, got %d want %d (err=%v)", len(entriesAfterModeChange), len(entriesBefore), err)
+	}
+
+	// Subtest 4: Updating RemoteRootID resets snapshot state (entries, conflicts, sync_state).
+	newRoot := "good-root-2"
+	var resetInfo ipc.MappingInfo
+	if err := client.Call(context.Background(), ipc.MethodMappingUpdate, ipc.MappingUpdateParams{
+		MappingID:    mp.ID,
+		RemoteRootID: &newRoot,
+	}, &resetInfo); err != nil {
+		t.Fatalf("mapping.update RemoteRootID: %v", err)
+	}
+	if resetInfo.RemoteRootID != "good-root-2" {
+		t.Fatalf("RemoteRootID = %q, want good-root-2", resetInfo.RemoteRootID)
+	}
+	entriesAfterReset, err := store.ListEntries(context.Background(), mp.ID)
+	if err != nil {
+		t.Fatalf("ListEntries after RemoteRootID reset: %v", err)
+	}
+	if len(entriesAfterReset) != 0 {
+		t.Fatalf("expected entries cleared after RemoteRootID change, got %d", len(entriesAfterReset))
+	}
+}
+
+func TestRPC_ConflictResolveDownloadForbidsKeepLocal(t *testing.T) {
+	h := newRPCHarness(t)
+	dav := newTestDAVServer(t, "dl", "dl-conflict-pass")
+	dav.writeFile(t, "conflict.txt", []byte("remote-authoritative"))
+
+	acct := h.addWebDAVAccount("Download Conflict DAV", dav.server.URL, "dl", "dl-conflict-pass")
+	localDir := filepath.Join(t.TempDir(), "dl-cf")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "conflict.txt"), []byte("local-version"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var mp ipc.MappingInfo
+	h.mustCall(ipc.MethodMappingCreate, ipc.MappingCreateParams{
+		AccountID:      acct.ID,
+		LocalRoot:      localDir,
+		Mode:           state.ModeDownload,
+		ConflictPolicy: state.PolicyQueue,
+	}, &mp)
+
+	cf, err := h.store.CreateConflict(context.Background(), state.Conflict{
+		ID:        "cf-dl-1",
+		MappingID: mp.ID,
+		RelPath:   "conflict.txt",
+		NormKey:   "conflict.txt",
+		Kind:      "local_edit_remote_edit",
+		Status:    state.ConflictPending,
+	})
+	if err != nil {
+		t.Fatalf("CreateConflict: %v", err)
+	}
+
+	h.expectRPCCode(ipc.MethodConflictResolve, ipc.ConflictResolveParams{
+		ConflictID: cf.ID,
+		Resolution: "keep_local",
+	}, ipc.CodeConflict)
+
+	stillPending, err := h.store.GetConflict(context.Background(), cf.ID)
+	if err != nil {
+		t.Fatalf("GetConflict: %v", err)
+	}
+	if stillPending.Status != state.ConflictPending || stillPending.Resolution != "" {
+		t.Fatalf("expected conflict still pending after rejected keep_local, got %+v", stillPending)
+	}
+
+	var resolved ipc.ConflictInfo
+	h.mustCall(ipc.MethodConflictResolve, ipc.ConflictResolveParams{
+		ConflictID: cf.ID,
+		Resolution: "keep_remote",
+	}, &resolved)
+	if resolved.Status != state.ConflictResolved || resolved.Resolution != "keep_remote" {
+		t.Fatalf("unexpected conflict resolve result: %+v", resolved)
+	}
+	gotData, err := os.ReadFile(filepath.Join(localDir, "conflict.txt"))
+	if err != nil || string(gotData) != "remote-authoritative" {
+		t.Fatalf("expected local conflict.txt overwritten by remote, got (%q, %v)", string(gotData), err)
 	}
 }

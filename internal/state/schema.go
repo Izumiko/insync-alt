@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 )
 
@@ -20,10 +21,13 @@ var schemaStatements = []string{
 		account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
 		remote_drive_id TEXT NOT NULL DEFAULT '',
 		remote_drive_type TEXT NOT NULL DEFAULT '',
+		remote_root_id TEXT NOT NULL DEFAULT '',
 		local_root TEXT NOT NULL,
 		remote_root TEXT NOT NULL DEFAULT '',
 		mode TEXT NOT NULL DEFAULT 'two_way',
 		backup_delete_remote INTEGER NOT NULL DEFAULT 0,
+		download_delete_local INTEGER NOT NULL DEFAULT 0,
+		selective_default TEXT NOT NULL DEFAULT 'include',
 		conflict_policy TEXT NOT NULL DEFAULT 'inherit',
 		poll_interval_sec INTEGER NOT NULL DEFAULT 0,
 		paused INTEGER NOT NULL DEFAULT 0,
@@ -108,6 +112,50 @@ var schemaStatements = []string{
 	);`,
 }
 
+var requiredMappingColumns = []struct {
+	name string
+	ddl  string
+}{
+	{name: "remote_root_id", ddl: `ALTER TABLE mappings ADD COLUMN remote_root_id TEXT NOT NULL DEFAULT '';`},
+	{name: "download_delete_local", ddl: `ALTER TABLE mappings ADD COLUMN download_delete_local INTEGER NOT NULL DEFAULT 0;`},
+	{name: "selective_default", ddl: `ALTER TABLE mappings ADD COLUMN selective_default TEXT NOT NULL DEFAULT 'include';`},
+}
+
+func ensureMappingColumns(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(mappings);`)
+	if err != nil {
+		return fmt.Errorf("inspect mappings schema: %w", err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan mappings table_info: %w", err)
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate mappings table_info: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close mappings table_info: %w", err)
+	}
+
+	for _, col := range requiredMappingColumns {
+		if existing[col.name] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+			return fmt.Errorf("add mappings column %s: %w", col.name, err)
+		}
+	}
+	return nil
+}
+
 func applySchema(ctx context.Context, s *Store) error {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -121,6 +169,9 @@ func applySchema(ctx context.Context, s *Store) error {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("apply schema DDL: %w", err)
 		}
+	}
+	if err := ensureMappingColumns(ctx, tx); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {

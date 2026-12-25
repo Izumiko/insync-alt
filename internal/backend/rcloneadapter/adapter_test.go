@@ -173,7 +173,7 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
-func newTestWebDAVStore(t *testing.T, ws *webdavTestServer) (*Manager, *Store, *credentials.Vault, string) {
+func newTestWebDAVStore(t *testing.T, ws *webdavTestServer) (*Manager, backend.RemoteStore, *credentials.Vault, string) {
 	t.Helper()
 	vault, _, rcloneConfPath := openTestVault(t)
 	acct := state.Account{
@@ -670,6 +670,9 @@ func TestManager_CacheByAccountAndRemoteDriveID(t *testing.T) {
 	m1 := state.Mapping{ID: "m1", AccountID: acct.ID, RemoteDriveID: ""}
 	m2 := state.Mapping{ID: "m2", AccountID: acct.ID, RemoteDriveID: ""}
 	m3 := state.Mapping{ID: "m3", AccountID: acct.ID, RemoteDriveID: "drive-2"}
+	m4 := state.Mapping{ID: "m4", AccountID: acct.ID, RemoteDriveID: "drive-2", RemoteDriveType: "team_drive"}
+	m5 := state.Mapping{ID: "m5", AccountID: acct.ID, RemoteDriveID: "drive-2", RemoteDriveType: "team_drive", RemoteRootID: "root-a"}
+	m6 := state.Mapping{ID: "m6", AccountID: acct.ID, RemoteDriveID: "drive-2", RemoteDriveType: "team_drive", RemoteRootID: "root-b"}
 
 	s1, err := mgr.StoreFor(ctx, acct, m1)
 	if err != nil {
@@ -680,7 +683,7 @@ func TestManager_CacheByAccountAndRemoteDriveID(t *testing.T) {
 		t.Fatalf("StoreFor(m2) failed: %v", err)
 	}
 	if s1 != s2 {
-		t.Fatalf("expected identical cached *Store for same (accountID, \"\")")
+		t.Fatalf("expected identical cached RemoteStore for same cache key")
 	}
 
 	s3, err := mgr.StoreFor(ctx, acct, m3)
@@ -688,7 +691,27 @@ func TestManager_CacheByAccountAndRemoteDriveID(t *testing.T) {
 		t.Fatalf("StoreFor(m3) failed: %v", err)
 	}
 	if s1 == s3 {
-		t.Fatalf("expected distinct *Store for different remoteDriveID")
+		t.Fatalf("expected distinct RemoteStore for different remoteDriveID")
+	}
+
+	s4Type, err := mgr.StoreFor(ctx, acct, m4)
+	if err != nil {
+		t.Fatalf("StoreFor(m4) failed: %v", err)
+	}
+	if s4Type == s3 {
+		t.Fatalf("expected distinct RemoteStore for different remoteDriveType")
+	}
+
+	s5RootA, err := mgr.StoreFor(ctx, acct, m5)
+	if err != nil {
+		t.Fatalf("StoreFor(m5) failed: %v", err)
+	}
+	s6RootB, err := mgr.StoreFor(ctx, acct, m6)
+	if err != nil {
+		t.Fatalf("StoreFor(m6) failed: %v", err)
+	}
+	if s5RootA == s4Type || s5RootA == s6RootB {
+		t.Fatalf("expected distinct RemoteStore instances for different remoteRootID values")
 	}
 
 	// StoreFactory returns the same cached instance via backend.RemoteStore.
@@ -697,8 +720,30 @@ func TestManager_CacheByAccountAndRemoteDriveID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StoreFactory failed: %v", err)
 	}
-	if rs.(*Store) != s1 {
-		t.Fatalf("StoreFactory did not return cached *Store")
+	if rs != s1 {
+		t.Fatalf("StoreFactory did not return cached RemoteStore")
+	}
+
+	// Invalidate(accountID, "drive-2") clears all cache keys matching (accountID, "drive-2")
+	// regardless of RemoteDriveType/RemoteRootID, while keeping (accountID, "") cached.
+	mgr.Invalidate(acct.ID, "drive-2")
+	s1Still, err := mgr.StoreFor(ctx, acct, m1)
+	if err != nil {
+		t.Fatalf("StoreFor(m1 after selective invalidate) failed: %v", err)
+	}
+	if s1Still != s1 {
+		t.Fatalf("expected (accountID, \"\") to remain cached after Invalidate(acct, \"drive-2\")")
+	}
+	s3Fresh, err := mgr.StoreFor(ctx, acct, m3)
+	if err != nil {
+		t.Fatalf("StoreFor(m3 after invalidate) failed: %v", err)
+	}
+	s5Fresh, err := mgr.StoreFor(ctx, acct, m5)
+	if err != nil {
+		t.Fatalf("StoreFor(m5 after invalidate) failed: %v", err)
+	}
+	if s3Fresh == s3 || s5Fresh == s5RootA {
+		t.Fatalf("expected Invalidate(accountID, \"drive-2\") to clear all driveType/rootID variants")
 	}
 
 	mgr.InvalidateAccount(acct.ID)
@@ -712,10 +757,10 @@ func TestManager_CacheByAccountAndRemoteDriveID(t *testing.T) {
 		t.Fatalf("StoreFor(m3 after invalidate) failed: %v", err)
 	}
 	if s4 == s1 {
-		t.Fatalf("expected fresh *Store for (accountID, \"\") after InvalidateAccount")
+		t.Fatalf("expected fresh RemoteStore for (accountID, \"\") after InvalidateAccount")
 	}
-	if s5 == s3 {
-		t.Fatalf("expected fresh *Store for (accountID, \"drive-2\") after InvalidateAccount")
+	if s5 == s3Fresh {
+		t.Fatalf("expected fresh RemoteStore for (accountID, \"drive-2\") after InvalidateAccount")
 	}
 
 	// Verify no rclone.conf created anywhere under the isolated config dir.
@@ -1238,7 +1283,7 @@ func TestManager_OneDrivePrimaryDriveAutoDiscovery(t *testing.T) {
 		t.Fatalf("StoreFor(onedrive) failed: %v", err)
 	}
 
-	entries, err := st.ListDir(ctx, "")
+	entries, err := st.(backend.DirLister).ListDir(ctx, "")
 	if err != nil {
 		t.Fatalf("ListDir failed: %v", err)
 	}

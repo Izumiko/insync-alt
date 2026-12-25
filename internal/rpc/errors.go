@@ -72,6 +72,7 @@ func toRPCError(err error, extraSecrets ...string) *ipc.RPCError {
 		case strings.Contains(lower, "is paused"):
 			code = ipc.CodePaused
 		case strings.Contains(lower, "keep_remote resolution is forbidden"),
+			strings.Contains(lower, "keep_local resolution is forbidden"),
 			strings.Contains(lower, "conflict ") && strings.Contains(lower, "already "):
 			code = ipc.CodeConflict
 		default:

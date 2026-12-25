@@ -61,6 +61,9 @@ func (s *Server) handleConflictResolve(ctx context.Context, _ *connState, rawPar
 	if m.Mode == state.ModeBackup && resolution == "keep_remote" {
 		return nil, nil, rpcError(ipc.CodeConflict, "keep_remote resolution is forbidden on backup mapping")
 	}
+	if m.Mode == state.ModeDownload && resolution == "keep_local" {
+		return nil, nil, rpcError(ipc.CodeConflict, "keep_local resolution is forbidden on download mapping")
+	}
 
 	if err := s.coord.ResolveConflict(ctx, conflictID, resolution); err != nil {
 		return nil, nil, toRPCError(err, s.accountSecrets(ctx, m.AccountID)...)

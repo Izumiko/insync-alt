@@ -1,8 +1,8 @@
 ------------------------------ MODULE SyncCore ------------------------------
 (*
   Formal specification of insync-alt (syncd) 3-way reconciliation, executor
-  action execution, swap-cycle rollback, backup mode guarantees, selective
-  unsync protection, conflict policies, and crash recovery.
+  action execution, swap-cycle rollback, backup and download mode guarantees,
+  selective unsync protection, conflict policies, and crash recovery.
 
   Set GuardLocalMutations = FALSE to reproduce the unguarded concurrent local
   edit/create races in executor.go prior to the formal-verification fixes;
@@ -48,9 +48,10 @@ HasRemoteChanged(b, r, moved) ==
     \/ (~moved /\ b.rid # r.rid)
 
 VARIABLES
-    mode,              \* "two_way" | "backup"
+    mode,              \* "two_way" | "backup" | "download"
     policy,            \* "queue" | "auto_rename"
     backupDelRemote,   \* BOOLEAN (meaningful when mode = "backup")
+    downloadDelLocal,  \* BOOLEAN (meaningful when mode = "download")
 
     base,              \* [Paths -> BaseEntry]
     local,             \* [Paths -> LocalEntry]
@@ -81,7 +82,7 @@ VARIABLES
     strandedSwaps      \* set of versions preserved on disk as .insync-alt.tmp.swap-* across crash
 
 vars == <<
-    mode, policy, backupDelRemote,
+    mode, policy, backupDelRemote, downloadDelLocal,
     base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored,
     phase, planQueue, needsRescan, dirty,
     swapStage, swapJournal, deferredBaseDel, downloadTmp,
@@ -135,7 +136,7 @@ PlanConflictBackup(p, ckind, pol, expL, expR, expB) ==
         \o
         (IF expL.present THEN << Act("upload", p, "none", expL, EmptyRemote, expB, "none") >> ELSE << >>)
 
-PlanSingleTriple(p, m, pol, delRem, b, l, r) ==
+PlanSingleTriple(p, m, pol, delRem, delLoc, b, l, r) ==
     IF m = "two_way" THEN
         CASE ~b.present /\ l.present /\ ~r.present ->
                 << Act("upload", p, "none", l, EmptyRemote, EmptyBase, "none") >>
@@ -168,7 +169,7 @@ PlanSingleTriple(p, m, pol, delRem, b, l, r) ==
           [] b.present /\ ~l.present /\ ~r.present ->
                 << Act("mark_synced", p, "none", EmptyLocal, EmptyRemote, b, "none") >>
           [] OTHER -> << >>
-    ELSE \* m = "backup"
+    ELSE IF m = "backup" THEN
         CASE ~b.present /\ l.present /\ ~r.present ->
                 << Act("upload", p, "none", l, EmptyRemote, EmptyBase, "none") >>
           [] ~b.present /\ ~l.present /\ r.present ->
@@ -199,8 +200,38 @@ PlanSingleTriple(p, m, pol, delRem, b, l, r) ==
           [] b.present /\ ~l.present /\ ~r.present ->
                 << Act("mark_synced", p, "none", EmptyLocal, EmptyRemote, b, "none") >>
           [] OTHER -> << >>
+    ELSE \* m = "download"
+        CASE ~b.present /\ l.present /\ ~r.present ->
+                << >> \* download never uploads local-only files
+          [] ~b.present /\ ~l.present /\ r.present ->
+                << Act("download", p, "none", EmptyLocal, r, EmptyBase, "none") >>
+          [] ~b.present /\ l.present /\ r.present ->
+                IF l.ver = r.ver THEN
+                    << Act("mark_synced", p, "none", l, r, EmptyBase, "none") >>
+                ELSE
+                    PlanConflictTwoWay(p, "local_edit_remote_edit", pol, l, r, EmptyBase)
+          [] b.present /\ l.present /\ r.present ->
+                LET lc == HasLocalChanged(b, l)
+                    rc == HasRemoteChanged(b, r, FALSE)
+                IN
+                IF ~rc THEN << >> \* preserve local edit untouched; retain Base
+                ELSE IF ~lc THEN << Act("download", p, "none", l, r, b, "none") >>
+                ELSE IF l.ver = r.ver THEN << Act("mark_synced", p, "none", l, r, b, "none") >>
+                ELSE PlanConflictTwoWay(p, "local_edit_remote_edit", pol, l, r, b)
+          [] b.present /\ l.present /\ ~r.present ->
+                IF ~delLoc THEN
+                    << Act("mark_synced", p, "none", EmptyLocal, EmptyRemote, b, "none") >>
+                ELSE IF ~HasLocalChanged(b, l) THEN
+                    << Act("delete_local", p, "none", l, EmptyRemote, b, "none") >>
+                ELSE
+                    PlanConflictTwoWay(p, "local_edit_remote_delete", pol, l, EmptyRemote, b)
+          [] b.present /\ ~l.present /\ r.present ->
+                << Act("download", p, "none", EmptyLocal, r, b, "none") >>
+          [] b.present /\ ~l.present /\ ~r.present ->
+                << Act("mark_synced", p, "none", EmptyLocal, EmptyRemote, b, "none") >>
+          [] OTHER -> << >>
 
-ComputePlan(m, pol, delRem, bMap, lMap, rMap, pendSet, exclMap, ignMap) ==
+ComputePlan(m, pol, delRem, delLoc, bMap, lMap, rMap, pendSet, exclMap, ignMap) ==
     LET
         \* Step 1: Unsync protection on excluded paths
         UnsyncActs(p) ==
@@ -218,6 +249,7 @@ ComputePlan(m, pol, delRem, bMap, lMap, rMap, pendSet, exclMap, ignMap) ==
 
         \* Step 2: 2-path move correlation (p1 <-> p2)
         IsLocalMove(src, dst) ==
+            /\ m # "download"
             /\ active(src) /\ active(dst)
             /\ bMap[src].present
             /\ ~lMap[src].present
@@ -227,7 +259,7 @@ ComputePlan(m, pol, delRem, bMap, lMap, rMap, pendSet, exclMap, ignMap) ==
             /\ ~HasPendingAt(src, pendSet) /\ ~HasPendingAt(dst, pendSet)
 
         IsRemoteMove(src, dst) ==
-            /\ m = "two_way"
+            /\ m # "backup"
             /\ active(src) /\ active(dst)
             /\ bMap[src].present
             /\ ~rMap[src].present
@@ -273,6 +305,11 @@ ComputePlan(m, pol, delRem, bMap, lMap, rMap, pendSet, exclMap, ignMap) ==
                     (IF lEntry.ver = rEntry.ver THEN << Act("mark_synced", p, "none", lEntry, rEntry, bEntry, "none") >>
                      ELSE PlanConflictBackup(p, "local_edit_remote_edit", pol, lEntry, rEntry, bEntry))
                 ELSE << Act("upload", p, "none", lEntry, rEntry, bEntry, "none") >>
+            ELSE IF m = "download" THEN
+                IF ~rc THEN << >>
+                ELSE IF ~lc THEN << Act("download", p, "none", lEntry, rEntry, bEntry, "none") >>
+                ELSE IF lEntry.ver = rEntry.ver THEN << Act("mark_synced", p, "none", lEntry, rEntry, bEntry, "none") >>
+                ELSE PlanConflictTwoWay(p, "local_edit_remote_edit", pol, lEntry, rEntry, bEntry)
             ELSE
                 IF lc /\ ~rc THEN << Act("upload", p, "none", lEntry, rEntry, bEntry, "none") >>
                 ELSE IF ~lc /\ rc THEN << Act("download", p, "none", lEntry, rEntry, bEntry, "none") >>
@@ -318,7 +355,7 @@ ComputePlan(m, pol, delRem, bMap, lMap, rMap, pendSet, exclMap, ignMap) ==
 
         TripleActs(p) ==
             IF consumedByMove \/ ~active(p) \/ HasPendingAt(p, pendSet) THEN << >>
-            ELSE PlanSingleTriple(p, m, pol, delRem, bMap[p], lMap[p], rMap[p])
+            ELSE PlanSingleTriple(p, m, pol, delRem, delLoc, bMap[p], lMap[p], rMap[p])
     IN
         UnsyncActs("p1") \o UnsyncActs("p2") \o moveActs \o TripleActs("p1") \o TripleActs("p2")
 
@@ -341,9 +378,10 @@ InitialSyncConfigs ==
     }
 
 Init ==
-    /\ mode \in {"two_way", "backup"}
+    /\ mode \in {"two_way", "backup", "download"}
     /\ policy \in {"queue", "auto_rename"}
     /\ backupDelRemote \in (IF mode = "backup" THEN BOOLEAN ELSE {FALSE})
+    /\ downloadDelLocal \in (IF mode = "download" THEN BOOLEAN ELSE {FALSE})
     /\ \E cfg \in InitialSyncConfigs :
         /\ base = cfg.b
         /\ local = cfg.l
@@ -376,7 +414,7 @@ HasActionableWork(plan) ==
 
 StartPass ==
     /\ phase = "idle"
-    /\ LET plan == ComputePlan(mode, policy, backupDelRemote, base, local, remote, pending, unsyncExcluded, localIgnored)
+    /\ LET plan == ComputePlan(mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, unsyncExcluded, localIgnored)
        IN
        /\ (dirty \/ needsRescan \/ HasActionableWork(plan))
        /\ planQueue' = plan
@@ -386,7 +424,7 @@ StartPass ==
        /\ protectedUnsync' = { a.path : a \in { plan[i] : i \in 1..Len(plan) } } \cap
             { p \in Paths : \E i \in 1..Len(plan) : plan[i].kind = "skip_unsync_protected" /\ plan[i].path = p }
        /\ UNCHANGED <<
-            mode, policy, backupDelRemote,
+            mode, policy, backupDelRemote, downloadDelLocal,
             base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored,
             swapStage, swapJournal, deferredBaseDel, downloadTmp,
             nextVer, nextID, extCount, crashCount, unsyncedLocalVers, strandedSwaps
@@ -470,7 +508,7 @@ StepExecute ==
                      /\ dirty' = TRUE
                      /\ planQueue' = rest
                      /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                     /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>> )
+                     /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>> )
                 \/ ( /\ act.expLocal.present
                      /\ LET ridNew == IF remote[act.path].present THEN remote[act.path].rid
                                       ELSE IF act.expBase.present /\ act.expBase.rid # 0 THEN act.expBase.rid
@@ -485,7 +523,7 @@ StepExecute ==
                         /\ dirty' = TRUE
                         /\ planQueue' = rest
                         /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                        /\ UNCHANGED <<mode, policy, backupDelRemote, local, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, extCount, crashCount, protectedUnsync, strandedSwaps>> )
+                        /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, local, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, extCount, crashCount, protectedUnsync, strandedSwaps>> )
             ELSE
                 LET lNow == local[act.path]
                     ridNew == IF remote[act.path].present THEN remote[act.path].rid
@@ -499,7 +537,7 @@ StepExecute ==
                 /\ unsyncedLocalVers' = unsyncedLocalVers \ {lNow.ver}
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, extCount, crashCount, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, extCount, crashCount, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "download" ->
             IF GuardLocalMutations /\ ~LocalMatchesExpected(local[act.path], act.expLocal) THEN
@@ -509,7 +547,7 @@ StepExecute ==
                 /\ downloadTmp' = [present |-> FALSE, ver |-> 0]
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
             ELSE
                 LET rNow == IF remote[act.path].present THEN remote[act.path] ELSE act.expRemote
                     fidNew == IF local[act.path].present THEN local[act.path].fid ELSE nextID
@@ -521,7 +559,7 @@ StepExecute ==
                 /\ downloadTmp' = [present |-> FALSE, ver |-> 0]
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, nextVer, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, nextVer, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "delete_local" ->
             IF GuardLocalMutations /\ act.expLocal.present /\ ~LocalMatchesExpected(local[act.path], act.expLocal) THEN
@@ -530,27 +568,27 @@ StepExecute ==
                 /\ dirty' = TRUE
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
             ELSE
                 /\ local' = [local EXCEPT ![act.path] = EmptyLocal]
                 /\ base' = [base EXCEPT ![act.path] = EmptyBase]
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "delete_remote" ->
             /\ remote' = [remote EXCEPT ![act.path] = EmptyRemote]
             /\ base' = [base EXCEPT ![act.path] = EmptyBase]
             /\ planQueue' = rest
             /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-            /\ UNCHANGED <<mode, policy, backupDelRemote, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+            /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "move_local" ->
             IF act.target = "swap" THEN
                 IF ~local[act.path].present \/ swapStage.present \/
                    (GuardLocalMutations /\ ~LocalMatchesExpected(local[act.path], act.expLocal)) THEN
                     /\ needsRescan' = TRUE /\ dirty' = TRUE /\ planQueue' = << >> /\ phase' = "idle"
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
                 ELSE
                     /\ swapStage' = [present |-> TRUE, entry |-> local[act.path], origPath |-> act.path, base |-> base[act.path]]
                     /\ local' = [local EXCEPT ![act.path] = EmptyLocal]
@@ -559,11 +597,11 @@ StepExecute ==
                     /\ swapJournal' = Append(swapJournal, [isLocal |-> TRUE, from |-> act.path, to |-> "swap", prev |-> << base[act.path] >>])
                     /\ planQueue' = rest
                     /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
             ELSE IF act.path = "swap" THEN
                 IF ~swapStage.present \/ (GuardLocalMutations /\ local[act.target].present) THEN
                     /\ DoRollbackSwap(local, remote, base)
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, pending, conflictCopies, unsyncExcluded, localIgnored, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, pending, conflictCopies, unsyncExcluded, localIgnored, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync>>
                 ELSE
                     LET ent == swapStage.entry
                         bOld == act.expBase
@@ -576,19 +614,19 @@ StepExecute ==
                     /\ FinishSwapCleanup
                     /\ planQueue' = rest
                     /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
             ELSE \* normal move or middle step of swap (act.path -> act.target)
                 IF ~local[act.path].present \/
                    (GuardLocalMutations /\
                     (~LocalMatchesExpected(local[act.path], act.expLocal) \/ local[act.target].present)) THEN
                     IF swapStage.present THEN
                         /\ DoRollbackSwap(local, remote, base)
-                        /\ UNCHANGED <<mode, policy, backupDelRemote, pending, conflictCopies, unsyncExcluded, localIgnored, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync>>
+                        /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, pending, conflictCopies, unsyncExcluded, localIgnored, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync>>
                     ELSE
                         /\ needsRescan' = TRUE /\ dirty' = TRUE
                         /\ planQueue' = rest
                         /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                        /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                        /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
                 ELSE
                     LET srcEnt == local[act.path]
                         bOld == act.expBase
@@ -603,13 +641,13 @@ StepExecute ==
                                       ELSE swapJournal
                     /\ planQueue' = rest
                     /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "move_remote" ->
             IF act.target = "swap" THEN
                 IF ~remote[act.path].present \/ swapStage.present THEN
                     /\ needsRescan' = TRUE /\ dirty' = TRUE /\ planQueue' = << >> /\ phase' = "idle"
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
                 ELSE
                     /\ swapStage' = [present |-> TRUE, entry |-> LocalItem(remote[act.path].ver, act.expLocal.fid), origPath |-> act.path, base |-> base[act.path]]
                     /\ remote' = [remote EXCEPT ![act.path] = EmptyRemote]
@@ -618,11 +656,11 @@ StepExecute ==
                     /\ swapJournal' = Append(swapJournal, [isLocal |-> FALSE, from |-> act.path, to |-> "swap", prev |-> << base[act.path] >>])
                     /\ planQueue' = rest
                     /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
             ELSE IF act.path = "swap" THEN
                 IF ~swapStage.present \/ remote[act.target].present THEN
                     /\ DoRollbackSwap(local, remote, base)
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, pending, conflictCopies, unsyncExcluded, localIgnored, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, pending, conflictCopies, unsyncExcluded, localIgnored, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync>>
                 ELSE
                     LET ent == RemoteItem(swapStage.entry.ver, swapStage.base.rid)
                         bOld == act.expBase
@@ -635,17 +673,17 @@ StepExecute ==
                     /\ FinishSwapCleanup
                     /\ planQueue' = rest
                     /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
             ELSE
                 IF ~remote[act.path].present \/ remote[act.target].present THEN
                     IF swapStage.present THEN
                         /\ DoRollbackSwap(local, remote, base)
-                        /\ UNCHANGED <<mode, policy, backupDelRemote, pending, conflictCopies, unsyncExcluded, localIgnored, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync>>
+                        /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, pending, conflictCopies, unsyncExcluded, localIgnored, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync>>
                     ELSE
                         /\ needsRescan' = TRUE /\ dirty' = TRUE
                         /\ planQueue' = rest
                         /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                        /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                        /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
                 ELSE
                     LET srcEnt == remote[act.path]
                         bOld == act.expBase
@@ -660,7 +698,7 @@ StepExecute ==
                                       ELSE swapJournal
                     /\ planQueue' = rest
                     /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                    /\ UNCHANGED <<mode, policy, backupDelRemote, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, local, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "record_conflict" ->
             LET lv == IF act.expLocal.present THEN act.expLocal.ver ELSE 0
@@ -669,7 +707,7 @@ StepExecute ==
             /\ pending' = pending \cup {[path |-> act.path, kind |-> act.ckind, localVer |-> lv, remoteVer |-> rv]}
             /\ planQueue' = rest
             /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-            /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+            /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "auto_rename_local" ->
             IF ~local[act.path].present \/
@@ -677,10 +715,11 @@ StepExecute ==
                 /\ needsRescan' = TRUE /\ dirty' = TRUE
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
             ELSE
                 LET lv == local[act.path].ver
                 IN
+                \* In download mode, executor preserves local conflict copy in conflictCopies without uploading.
                 /\ conflictCopies' = conflictCopies \cup {lv}
                 /\ unsyncedLocalVers' = unsyncedLocalVers \ {lv}
                 /\ local' = [local EXCEPT ![act.path] = EmptyLocal]
@@ -690,14 +729,14 @@ StepExecute ==
                        base' = base
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, remote, pending, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, remote, pending, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "auto_rename_remote" ->
             IF ~remote[act.path].present THEN
                 /\ needsRescan' = TRUE /\ dirty' = TRUE
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
             ELSE
                 LET rv == remote[act.path].ver
                 IN
@@ -709,14 +748,14 @@ StepExecute ==
                        base' = base
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, local, pending, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, local, pending, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "mark_synced" ->
             IF ~act.expLocal.present /\ ~act.expRemote.present THEN
                 /\ base' = [base EXCEPT ![act.path] = EmptyBase]
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
             ELSE
                 LET newB == BaseItem(act.expLocal.ver, act.expLocal.fid, act.expRemote.rid)
                 IN
@@ -724,12 +763,12 @@ StepExecute ==
                 /\ unsyncedLocalVers' = unsyncedLocalVers \ {act.expLocal.ver}
                 /\ planQueue' = rest
                 /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-                /\ UNCHANGED <<mode, policy, backupDelRemote, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, protectedUnsync, strandedSwaps>>
+                /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, protectedUnsync, strandedSwaps>>
 
          [] act.kind = "skip_unsync_protected" ->
             /\ planQueue' = rest
             /\ phase' = IF rest = << >> THEN "idle" ELSE "executing"
-            /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+            /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, needsRescan, dirty, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, extCount, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
          [] OTHER -> FALSE
 
@@ -739,7 +778,9 @@ StepExecute ==
 ResolveConflict(c, res) ==
     /\ phase = "idle"
     /\ c \in pending
-    /\ res \in (IF mode = "backup" THEN {"keep_local", "keep_both"} ELSE {"keep_local", "keep_remote", "keep_both"})
+    /\ res \in (IF mode = "backup" THEN {"keep_local", "keep_both"}
+                ELSE IF mode = "download" THEN {"keep_remote", "keep_both"}
+                ELSE {"keep_local", "keep_remote", "keep_both"})
     /\ LET p == c.path
            hasL == local[p].present
            hasR == remote[p].present
@@ -764,7 +805,7 @@ ResolveConflict(c, res) ==
                 /\ unsyncedLocalVers' = unsyncedLocalVers \ {lv, c.localVer}
                 /\ nextID' = nextID + bumpID
 
-         [] res = "keep_remote" -> \* only valid in two_way
+         [] res = "keep_remote" -> \* valid in two_way and download
             /\ unsyncedLocalVers' = unsyncedLocalVers \ ({c.localVer} \cup (IF hasL THEN {local[p].ver} ELSE {}))
             /\ conflictCopies' = conflictCopies
             /\ IF ~hasR THEN
@@ -800,7 +841,7 @@ ResolveConflict(c, res) ==
                        /\ local' = local
                        /\ unsyncedLocalVers' = unsyncedLocalVers \ {lv, c.localVer}
                        /\ nextID' = nextID + 1
-            ELSE \* two_way keep_both
+            ELSE \* two_way / download keep_both (download preserves local in conflictCopies without uploading)
                 /\ IF hasL /\ ~hasR THEN
                        /\ conflictCopies' = conflictCopies \cup {local[p].ver}
                        /\ unsyncedLocalVers' = unsyncedLocalVers \ {local[p].ver, c.localVer}
@@ -837,7 +878,7 @@ ResolveConflict(c, res) ==
                        /\ nextID' = nextID
     /\ pending' = pending \ {c}
     /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, extCount, crashCount, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, extCount, crashCount, protectedUnsync, strandedSwaps>>
 
 -----------------------------------------------------------------------------
 (* External Local & Remote Mutations (interleaved with idle or executing) *)
@@ -851,7 +892,7 @@ ExtLocalCreate(p) ==
     /\ nextID' = nextID + 1
     /\ extCount' = extCount + 1
     /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, crashCount, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, crashCount, protectedUnsync, strandedSwaps>>
 
 ExtLocalModify(p) ==
     /\ extCount < MaxExt /\ nextVer <= MaxVer
@@ -863,7 +904,7 @@ ExtLocalModify(p) ==
        /\ nextVer' = nextVer + 1
        /\ extCount' = extCount + 1
        /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextID, crashCount, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextID, crashCount, protectedUnsync, strandedSwaps>>
 
 ExtLocalDelete(p) ==
     /\ extCount < MaxExt
@@ -874,7 +915,7 @@ ExtLocalDelete(p) ==
        /\ unsyncedLocalVers' = unsyncedLocalVers \ {prevVer}
        /\ extCount' = extCount + 1
        /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, protectedUnsync, strandedSwaps>>
 
 ExtLocalMove(src) ==
     /\ extCount < MaxExt
@@ -885,7 +926,7 @@ ExtLocalMove(src) ==
        /\ local' = [local EXCEPT ![src] = EmptyLocal, ![dst] = local[src]]
        /\ extCount' = extCount + 1
        /\ dirty' = TRUE
-       /\ UNCHANGED <<mode, policy, backupDelRemote, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+       /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
 ExtLocalSwap ==
     /\ extCount < MaxExt
@@ -894,7 +935,7 @@ ExtLocalSwap ==
     /\ local' = [local EXCEPT !["p1"] = local["p2"], !["p2"] = local["p1"]]
     /\ extCount' = extCount + 1
     /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, remote, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
 ExtRemoteCreate(p) ==
     /\ extCount < MaxExt /\ nextVer <= MaxVer
@@ -904,7 +945,7 @@ ExtRemoteCreate(p) ==
     /\ nextID' = nextID + 1
     /\ extCount' = extCount + 1
     /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
 ExtRemoteModify(p) ==
     /\ extCount < MaxExt /\ nextVer <= MaxVer
@@ -913,7 +954,7 @@ ExtRemoteModify(p) ==
     /\ nextVer' = nextVer + 1
     /\ extCount' = extCount + 1
     /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
 ExtRemoteDelete(p) ==
     /\ extCount < MaxExt
@@ -921,7 +962,7 @@ ExtRemoteDelete(p) ==
     /\ remote' = [remote EXCEPT ![p] = EmptyRemote]
     /\ extCount' = extCount + 1
     /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
 ExtRemoteMove(src) ==
     /\ extCount < MaxExt
@@ -931,7 +972,7 @@ ExtRemoteMove(src) ==
        /\ remote' = [remote EXCEPT ![src] = EmptyRemote, ![dst] = remote[src]]
        /\ extCount' = extCount + 1
        /\ dirty' = TRUE
-       /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+       /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
 ExtRemoteSwap ==
     /\ extCount < MaxExt
@@ -939,7 +980,7 @@ ExtRemoteSwap ==
     /\ remote' = [remote EXCEPT !["p1"] = remote["p2"], !["p2"] = remote["p1"]]
     /\ extCount' = extCount + 1
     /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, pending, conflictCopies, unsyncExcluded, localIgnored, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
 ExtMarkIgnoredAndUnsync(p) ==
     /\ phase = "idle"
@@ -950,7 +991,7 @@ ExtMarkIgnoredAndUnsync(p) ==
     /\ unsyncExcluded' = [unsyncExcluded EXCEPT ![p] = TRUE]
     /\ extCount' = extCount + 1
     /\ dirty' = TRUE
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, phase, planQueue, needsRescan, swapStage, swapJournal, deferredBaseDel, downloadTmp, nextVer, nextID, crashCount, unsyncedLocalVers, protectedUnsync, strandedSwaps>>
 
 -----------------------------------------------------------------------------
 (* Daemon Crash and Recovery (models sweepStagingTempFiles on startup) *)
@@ -967,7 +1008,7 @@ CrashAndRecover ==
     \* Leftover .insync-alt.tmp.swap-* staging files are preserved on disk (never wiped!)
     /\ strandedSwaps' = IF swapStage.present THEN strandedSwaps \cup {swapStage.entry.ver} ELSE strandedSwaps
     /\ FinishSwapCleanup
-    /\ UNCHANGED <<mode, policy, backupDelRemote, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, nextVer, nextID, extCount, unsyncedLocalVers, protectedUnsync>>
+    /\ UNCHANGED <<mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, conflictCopies, unsyncExcluded, localIgnored, nextVer, nextID, extCount, unsyncedLocalVers, protectedUnsync>>
 
 -----------------------------------------------------------------------------
 (* Idle Stuttering & Next-State Relation *)
@@ -976,7 +1017,7 @@ IdleStep ==
     /\ phase = "idle"
     /\ ~dirty /\ ~needsRescan
     /\ pending = {}
-    /\ ~HasActionableWork(ComputePlan(mode, policy, backupDelRemote, base, local, remote, pending, unsyncExcluded, localIgnored))
+    /\ ~HasActionableWork(ComputePlan(mode, policy, backupDelRemote, downloadDelLocal, base, local, remote, pending, unsyncExcluded, localIgnored))
     /\ UNCHANGED vars
 
 EngineStep ==
@@ -1014,9 +1055,10 @@ Spec ==
 (* Safety Invariants *)
 
 TypeOK ==
-    /\ mode \in {"two_way", "backup"}
+    /\ mode \in {"two_way", "backup", "download"}
     /\ policy \in {"queue", "auto_rename"}
     /\ backupDelRemote \in BOOLEAN
+    /\ downloadDelLocal \in BOOLEAN
     /\ phase \in {"idle", "executing"}
     /\ extCount \in 0..MaxExt
     /\ crashCount \in 0..MaxCrash
@@ -1054,11 +1096,25 @@ UnsyncProtectionHolds ==
 NoOrphanSwapLoss ==
     \A v \in strandedSwaps : IsPreservedAnywhere(v)
 
-\* S6: Backup mode never accepts keep_remote in ResolveConflict (enforced by action guard,
-\* plus pending conflicts in backup mode never get resolved via keep_remote).
+\* S6: Backup mode never triggers download/keep_remote; download mode never triggers remote mutations/keep_local.
 ConflictResolutionValid ==
-    mode = "backup" =>
-        \A i \in 1..Len(planQueue) : planQueue[i].kind # "download"
+    /\ (mode = "backup" =>
+            \A i \in 1..Len(planQueue) : planQueue[i].kind # "download")
+    /\ (mode = "download" =>
+            \A i \in 1..Len(planQueue) : planQueue[i].kind \notin {"upload", "mkdir_remote", "move_remote", "delete_remote", "auto_rename_remote"})
+
+\* S7: In download mode, syncd NEVER uploads, creates remote dirs, renames, or deletes remote files.
+DownloadNeverMutatesRemote ==
+    mode = "download" =>
+        \A i \in 1..Len(planQueue) :
+            planQueue[i].kind \notin {"upload", "mkdir_remote", "move_remote", "delete_remote", "auto_rename_remote"}
+
+\* S8: In download mode with download_delete_local=FALSE, syncd NEVER deletes local files
+\* (except clean selective-unsync exclusions).
+DownloadNeverDeletesLocalWhenDisabled ==
+    (mode = "download" /\ ~downloadDelLocal) =>
+        \A i \in 1..Len(planQueue) :
+            (planQueue[i].kind = "delete_local" => unsyncExcluded[planQueue[i].path])
 
 -----------------------------------------------------------------------------
 (* Liveness *)
@@ -1070,9 +1126,12 @@ PathConverged(p) ==
         /\ local[p].ver = remote[p].ver
         /\ base[p].present = local[p].present
         /\ base[p].ver = local[p].ver
-    ELSE
+    ELSE IF mode = "backup" THEN
         /\ (local[p].present => (remote[p].present /\ remote[p].ver = local[p].ver /\ base[p].present /\ base[p].ver = local[p].ver))
         /\ ((backupDelRemote /\ ~local[p].present /\ base[p].present) => ~remote[p].present)
+    ELSE \* mode = "download"
+        /\ (remote[p].present => (local[p].present /\ base[p].present /\ base[p].ver = remote[p].ver))
+        /\ (~remote[p].present => ~base[p].present)
 
 Converged ==
     /\ phase = "idle"

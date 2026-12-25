@@ -1126,3 +1126,140 @@ func TestShutdownDaemonCallsRPC(t *testing.T) {
 		t.Fatalf("expected ErrDisconnected after Close, got %v", err)
 	}
 }
+
+func TestListRemoteDrivesAndSearchRemoteSites(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		gotDriveReq *ipc.RemoteListDrivesParams
+		gotSiteReq  *ipc.RemoteSearchSitesParams
+		failNext    bool
+	)
+
+	clientConn, serverConn := net.Pipe()
+	srv := startMockConnServer(serverConn, func(req ipc.Request, _ *ipc.Codec) (any, *ipc.RPCError) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle"}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodRemoteListDrives:
+			var p ipc.RemoteListDrivesParams
+			_ = json.Unmarshal(req.Params, &p)
+			cp := p
+			gotDriveReq = &cp
+			if failNext {
+				return nil, &ipc.RPCError{Code: ipc.CodePermissionDenied, Message: "forbidden"}
+			}
+			return ipc.RemoteListDrivesResult{
+				Drives: []ipc.RemoteDriveInfo{
+					{
+						ID:        "drv-1",
+						DriveType: "documentLibrary",
+						RootID:    "root-1",
+						Name:      "Engineering Docs",
+						WebURL:    "https://contoso.sharepoint.com/sites/eng/Docs",
+						Owner:     "Engineering",
+						ReadOnly:  true,
+						IsShared:  true,
+					},
+					{
+						ID:        "",
+						DriveType: "shared_with_me",
+						Name:      "Shared with me",
+						IsShared:  true,
+					},
+				},
+			}, nil
+		case ipc.MethodRemoteSearchSites:
+			var p ipc.RemoteSearchSitesParams
+			_ = json.Unmarshal(req.Params, &p)
+			cp := p
+			gotSiteReq = &cp
+			if failNext {
+				return nil, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "search failed"}
+			}
+			return ipc.RemoteSearchSitesResult{
+				Sites: []ipc.RemoteSiteInfo{
+					{ID: "site-eng", Name: "Engineering", WebURL: "https://contoso.sharepoint.com/sites/eng"},
+				},
+			}, nil
+		default:
+			return struct{}{}, nil
+		}
+	})
+	defer srv.close()
+
+	c := New(Options{
+		Endpoint:    "remote-discovery-test",
+		NoAutostart: true,
+		Dial: func(context.Context, string) (*ipc.Client, error) {
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	ctx := context.Background()
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	drives, err := c.ListRemoteDrives(ctx, ipc.RemoteListDrivesParams{
+		AccountID: "acc-od",
+		SiteID:    "site-eng",
+	})
+	if err != nil {
+		t.Fatalf("ListRemoteDrives: %v", err)
+	}
+	if len(drives) != 2 || drives[0].ID != "drv-1" || drives[0].DriveType != "documentLibrary" || drives[0].RootID != "root-1" || !drives[0].ReadOnly || drives[1].DriveType != "shared_with_me" {
+		t.Fatalf("unexpected drives: %+v", drives)
+	}
+	mu.Lock()
+	if gotDriveReq == nil || gotDriveReq.AccountID != "acc-od" || gotDriveReq.SiteID != "site-eng" {
+		mu.Unlock()
+		t.Fatalf("unexpected ListRemoteDrives params: %+v", gotDriveReq)
+	}
+	mu.Unlock()
+
+	sites, err := c.SearchRemoteSites(ctx, ipc.RemoteSearchSitesParams{
+		AccountID: "acc-od",
+		Query:     "eng",
+	})
+	if err != nil {
+		t.Fatalf("SearchRemoteSites: %v", err)
+	}
+	if len(sites) != 1 || sites[0].ID != "site-eng" || sites[0].Name != "Engineering" {
+		t.Fatalf("unexpected sites: %+v", sites)
+	}
+	mu.Lock()
+	if gotSiteReq == nil || gotSiteReq.AccountID != "acc-od" || gotSiteReq.Query != "eng" {
+		mu.Unlock()
+		t.Fatalf("unexpected SearchRemoteSites params: %+v", gotSiteReq)
+	}
+	failNext = true
+	mu.Unlock()
+
+	if _, err := c.ListRemoteDrives(ctx, ipc.RemoteListDrivesParams{AccountID: "acc-od"}); err == nil {
+		t.Fatal("expected error from ListRemoteDrives")
+	}
+	if _, err := c.SearchRemoteSites(ctx, ipc.RemoteSearchSitesParams{AccountID: "acc-od", Query: "eng"}); err == nil {
+		t.Fatal("expected error from SearchRemoteSites")
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := c.ListRemoteDrives(ctx, ipc.RemoteListDrivesParams{AccountID: "acc-od"}); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("expected ErrDisconnected from ListRemoteDrives after Close, got %v", err)
+	}
+	if _, err := c.SearchRemoteSites(ctx, ipc.RemoteSearchSitesParams{AccountID: "acc-od", Query: "eng"}); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("expected ErrDisconnected from SearchRemoteSites after Close, got %v", err)
+	}
+}

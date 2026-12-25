@@ -457,8 +457,14 @@ func validateAndNormalizeMapping(m *Mapping, requireID bool) error {
 	if m.Mode == "" {
 		m.Mode = ModeTwoWay
 	}
-	if m.Mode != ModeTwoWay && m.Mode != ModeBackup {
+	if m.Mode != ModeTwoWay && m.Mode != ModeBackup && m.Mode != ModeDownload {
 		return fmt.Errorf("%w: unsupported mode %q", ErrInvalidArgument, m.Mode)
+	}
+	if m.SelectiveDefault == "" {
+		m.SelectiveDefault = SelectiveDefaultInclude
+	}
+	if m.SelectiveDefault != SelectiveDefaultInclude && m.SelectiveDefault != SelectiveDefaultExclude {
+		return fmt.Errorf("%w: unsupported selective_default %q", ErrInvalidArgument, m.SelectiveDefault)
 	}
 	if m.ConflictPolicy == "" {
 		m.ConflictPolicy = PolicyInherit
@@ -497,7 +503,16 @@ func checkMappingOverlapTx(ctx context.Context, tx *sql.Tx, selfID, localRoot st
 
 // CreateMapping creates a mapping after enforcing non-overlapping local_root paths.
 func (s *Store) CreateMapping(ctx context.Context, m Mapping) (Mapping, error) {
+	return s.CreateMappingWithRules(ctx, m, nil)
+}
+
+// CreateMappingWithRules creates a mapping and its initial selective sync rules atomically.
+func (s *Store) CreateMappingWithRules(ctx context.Context, m Mapping, rules []SelectiveRule) (Mapping, error) {
 	if err := validateAndNormalizeMapping(&m, false); err != nil {
+		return Mapping{}, err
+	}
+	normalizedRules, err := normalizeSelectiveRules(m.ID, rules)
+	if err != nil {
 		return Mapping{}, err
 	}
 	now := time.Now().UTC()
@@ -520,18 +535,23 @@ func (s *Store) CreateMapping(ctx context.Context, m Mapping) (Mapping, error) {
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO mappings (
-			id, account_id, remote_drive_id, remote_drive_type,
-			local_root, remote_root, mode, backup_delete_remote,
-			conflict_policy, poll_interval_sec, paused, status,
+			id, account_id, remote_drive_id, remote_drive_type, remote_root_id,
+			local_root, remote_root, mode, backup_delete_remote, download_delete_local,
+			selective_default, conflict_policy, poll_interval_sec, paused, status,
 			created_at_ns, updated_at_ns
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-		m.ID, m.AccountID, m.RemoteDriveID, m.RemoteDriveType,
-		m.LocalRoot, m.RemoteRoot, m.Mode, boolToInt(m.BackupDeleteRemote),
-		m.ConflictPolicy, m.PollIntervalSec, boolToInt(m.Paused), m.Status,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+		m.ID, m.AccountID, m.RemoteDriveID, m.RemoteDriveType, m.RemoteRootID,
+		m.LocalRoot, m.RemoteRoot, m.Mode, boolToInt(m.BackupDeleteRemote), boolToInt(m.DownloadDeleteLocal),
+		m.SelectiveDefault, m.ConflictPolicy, m.PollIntervalSec, boolToInt(m.Paused), m.Status,
 		toUnixNano(m.CreatedAt), toUnixNano(m.UpdatedAt),
 	)
 	if err != nil {
 		return Mapping{}, err
+	}
+	if len(normalizedRules) > 0 {
+		if err := replaceSelectiveRulesTx(ctx, tx, m.ID, normalizedRules); err != nil {
+			return Mapping{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Mapping{}, err
@@ -541,8 +561,22 @@ func (s *Store) CreateMapping(ctx context.Context, m Mapping) (Mapping, error) {
 
 // UpdateMapping updates an existing mapping while preserving created_at and enforcing non-overlap.
 func (s *Store) UpdateMapping(ctx context.Context, m Mapping) (Mapping, error) {
+	return s.UpdateMappingWithRules(ctx, m, nil)
+}
+
+// UpdateMappingWithRules updates an existing mapping while preserving created_at, enforcing
+// non-overlap, and replacing selective sync rules atomically when rules is non-nil.
+func (s *Store) UpdateMappingWithRules(ctx context.Context, m Mapping, rules *[]SelectiveRule) (Mapping, error) {
 	if err := validateAndNormalizeMapping(&m, true); err != nil {
 		return Mapping{}, err
+	}
+	var normalizedRules []SelectiveRule
+	if rules != nil {
+		var err error
+		normalizedRules, err = normalizeSelectiveRules(m.ID, *rules)
+		if err != nil {
+			return Mapping{}, err
+		}
 	}
 
 	tx, err := s.writer.BeginTx(ctx, nil)
@@ -570,23 +604,31 @@ func (s *Store) UpdateMapping(ctx context.Context, m Mapping) (Mapping, error) {
 			account_id = ?,
 			remote_drive_id = ?,
 			remote_drive_type = ?,
+			remote_root_id = ?,
 			local_root = ?,
 			remote_root = ?,
 			mode = ?,
 			backup_delete_remote = ?,
+			download_delete_local = ?,
+			selective_default = ?,
 			conflict_policy = ?,
 			poll_interval_sec = ?,
 			paused = ?,
 			status = ?,
 			updated_at_ns = ?
 		WHERE id = ?;`,
-		m.AccountID, m.RemoteDriveID, m.RemoteDriveType,
-		m.LocalRoot, m.RemoteRoot, m.Mode, boolToInt(m.BackupDeleteRemote),
-		m.ConflictPolicy, m.PollIntervalSec, boolToInt(m.Paused), m.Status,
+		m.AccountID, m.RemoteDriveID, m.RemoteDriveType, m.RemoteRootID,
+		m.LocalRoot, m.RemoteRoot, m.Mode, boolToInt(m.BackupDeleteRemote), boolToInt(m.DownloadDeleteLocal),
+		m.SelectiveDefault, m.ConflictPolicy, m.PollIntervalSec, boolToInt(m.Paused), m.Status,
 		toUnixNano(m.UpdatedAt), m.ID,
 	)
 	if err != nil {
 		return Mapping{}, err
+	}
+	if rules != nil {
+		if err := replaceSelectiveRulesTx(ctx, tx, m.ID, normalizedRules); err != nil {
+			return Mapping{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Mapping{}, err
@@ -671,18 +713,19 @@ func (s *Store) ResetMappingState(ctx context.Context, mappingID string) error {
 
 func scanMapping(sc rowScanner) (Mapping, error) {
 	var m Mapping
-	var backupDel, paused int
+	var backupDel, downloadDel, paused int
 	var createdNS, updatedNS int64
 	err := sc.Scan(
-		&m.ID, &m.AccountID, &m.RemoteDriveID, &m.RemoteDriveType,
-		&m.LocalRoot, &m.RemoteRoot, &m.Mode, &backupDel,
-		&m.ConflictPolicy, &m.PollIntervalSec, &paused, &m.Status,
+		&m.ID, &m.AccountID, &m.RemoteDriveID, &m.RemoteDriveType, &m.RemoteRootID,
+		&m.LocalRoot, &m.RemoteRoot, &m.Mode, &backupDel, &downloadDel,
+		&m.SelectiveDefault, &m.ConflictPolicy, &m.PollIntervalSec, &paused, &m.Status,
 		&createdNS, &updatedNS,
 	)
 	if err != nil {
 		return Mapping{}, err
 	}
 	m.BackupDeleteRemote = backupDel != 0
+	m.DownloadDeleteLocal = downloadDel != 0
 	m.Paused = paused != 0
 	m.CreatedAt = fromUnixNano(createdNS)
 	m.UpdatedAt = fromUnixNano(updatedNS)
@@ -690,9 +733,9 @@ func scanMapping(sc rowScanner) (Mapping, error) {
 }
 
 const mappingSelectColumns = `
-	id, account_id, remote_drive_id, remote_drive_type,
-	local_root, remote_root, mode, backup_delete_remote,
-	conflict_policy, poll_interval_sec, paused, status,
+	id, account_id, remote_drive_id, remote_drive_type, remote_root_id,
+	local_root, remote_root, mode, backup_delete_remote, download_delete_local,
+	selective_default, conflict_policy, poll_interval_sec, paused, status,
 	created_at_ns, updated_at_ns`
 
 // GetMapping returns a mapping by ID or ErrNotFound.
@@ -747,24 +790,55 @@ func (s *Store) DeleteMapping(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 
-// SetSelectiveRules replaces all selective sync rules for mappingID atomically.
-func (s *Store) SetSelectiveRules(ctx context.Context, mappingID string, rules []SelectiveRule) error {
-	if mappingID == "" {
-		return fmt.Errorf("%w: mapping_id cannot be empty", ErrInvalidArgument)
+func normalizeSelectiveRules(mappingID string, rules []SelectiveRule) ([]SelectiveRule, error) {
+	if strings.TrimSpace(mappingID) == "" {
+		return nil, fmt.Errorf("%w: mapping_id cannot be empty", ErrInvalidArgument)
 	}
 	normalized := make([]SelectiveRule, len(rules))
 	for i, r := range rules {
 		rel, err := pathutil.NormalizeRelPath(r.RelPath)
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+			return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 		}
 		if r.Rule != SelectiveInclude && r.Rule != SelectiveExclude {
-			return fmt.Errorf("%w: unsupported selective rule %q", ErrInvalidArgument, r.Rule)
+			return nil, fmt.Errorf("%w: unsupported selective rule %q", ErrInvalidArgument, r.Rule)
 		}
 		r.MappingID = mappingID
 		r.RelPath = rel
 		r.NormKey = pathutil.NormKey(rel)
 		normalized[i] = r
+	}
+	return normalized, nil
+}
+
+func replaceSelectiveRulesTx(ctx context.Context, tx *sql.Tx, mappingID string, rules []SelectiveRule) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM selective_rules WHERE mapping_id = ?;`, mappingID); err != nil {
+		return err
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO selective_rules (mapping_id, rel_path, norm_key, rule, auto_sync_new_children)
+		VALUES (?, ?, ?, ?, ?);`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, r := range rules {
+		if _, err := stmt.ExecContext(ctx, r.MappingID, r.RelPath, r.NormKey, r.Rule, boolToInt(r.AutoSyncNewChildren)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetSelectiveRules replaces all selective sync rules for mappingID atomically.
+func (s *Store) SetSelectiveRules(ctx context.Context, mappingID string, rules []SelectiveRule) error {
+	normalized, err := normalizeSelectiveRules(mappingID, rules)
+	if err != nil {
+		return err
 	}
 
 	tx, err := s.writer.BeginTx(ctx, nil)
@@ -773,23 +847,8 @@ func (s *Store) SetSelectiveRules(ctx context.Context, mappingID string, rules [
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM selective_rules WHERE mapping_id = ?;`, mappingID); err != nil {
+	if err := replaceSelectiveRulesTx(ctx, tx, mappingID, normalized); err != nil {
 		return err
-	}
-	if len(normalized) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO selective_rules (mapping_id, rel_path, norm_key, rule, auto_sync_new_children)
-			VALUES (?, ?, ?, ?, ?);`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-
-		for _, r := range normalized {
-			if _, err := stmt.ExecContext(ctx, r.MappingID, r.RelPath, r.NormKey, r.Rule, boolToInt(r.AutoSyncNewChildren)); err != nil {
-				return err
-			}
-		}
 	}
 	return tx.Commit()
 }

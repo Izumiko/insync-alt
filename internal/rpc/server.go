@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"insync-alt/internal/backend"
 	"insync-alt/internal/backend/credentials"
 	"insync-alt/internal/backend/rcloneadapter"
 	"insync-alt/internal/engine"
@@ -35,6 +36,7 @@ type Options struct {
 	Store             *state.Store
 	Vault             credentials.CredentialStore
 	StoreFactory      engine.StoreFactory
+	Discoverer        backend.DriveDiscoverer
 	InvalidateAccount func(accountID string)
 	OAuth             *rcloneadapter.OAuthService
 	Coordinator       *engine.Coordinator
@@ -101,6 +103,7 @@ type Server struct {
 	store          *state.Store
 	vault          credentials.CredentialStore
 	storeFactory   engine.StoreFactory
+	discoverer     backend.DriveDiscoverer
 	invalidateAcct func(accountID string)
 	oauth          *rcloneadapter.OAuthService
 	coord          *engine.Coordinator
@@ -128,7 +131,7 @@ type Server struct {
 	wg             sync.WaitGroup
 }
 
-// NewServer validates opts and constructs a Server with all 30 IPC RPC handlers registered.
+// NewServer validates opts and constructs a Server with all 32 IPC RPC handlers registered.
 func NewServer(opts Options) (*Server, error) {
 	if opts.Store == nil {
 		return nil, errors.New("rpc: Options.Store cannot be nil")
@@ -154,6 +157,7 @@ func NewServer(opts Options) (*Server, error) {
 		store:          opts.Store,
 		vault:          opts.Vault,
 		storeFactory:   opts.StoreFactory,
+		discoverer:     opts.Discoverer,
 		invalidateAcct: opts.InvalidateAccount,
 		oauth:          opts.OAuth,
 		coord:          opts.Coordinator,
@@ -193,8 +197,10 @@ func NewServer(opts Options) (*Server, error) {
 		ipc.MethodMappingPause:  s.handleMappingPause,
 		ipc.MethodMappingResume: s.handleMappingResume,
 
-		ipc.MethodRemoteListTree:   s.handleRemoteListTree,
-		ipc.MethodSelectiveSyncGet: s.handleSelectiveSyncGet,
+		ipc.MethodRemoteListDrives:  s.handleRemoteListDrives,
+		ipc.MethodRemoteSearchSites: s.handleRemoteSearchSites,
+		ipc.MethodRemoteListTree:    s.handleRemoteListTree,
+		ipc.MethodSelectiveSyncGet:  s.handleSelectiveSyncGet,
 		ipc.MethodSelectiveSyncSet: s.handleSelectiveSyncSet,
 		ipc.MethodIgnoreGet:        s.handleIgnoreGet,
 		ipc.MethodIgnoreSet:        s.handleIgnoreSet,

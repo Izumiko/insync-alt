@@ -51,6 +51,8 @@ var allRPCMethods = []string{
 	ipc.MethodMappingDelete,
 	ipc.MethodMappingPause,
 	ipc.MethodMappingResume,
+	ipc.MethodRemoteListDrives,
+	ipc.MethodRemoteSearchSites,
 	ipc.MethodRemoteListTree,
 	ipc.MethodSelectiveSyncGet,
 	ipc.MethodSelectiveSyncSet,
@@ -66,6 +68,50 @@ var allRPCMethods = []string{
 	ipc.MethodSyncRetryAll,
 }
 
+type contractStubDiscoverer struct{}
+
+func (d *contractStubDiscoverer) ListDrives(_ context.Context, _ state.Account, siteID string) ([]backend.RemoteDrive, error) {
+	if siteID == "site-eng" {
+		return []backend.RemoteDrive{
+			{
+				ID:        "drv-site-eng-1",
+				DriveType: "documentLibrary",
+				RootID:    "root-lib-1",
+				Name:      "Engineering Docs",
+				WebURL:    "https://contoso.sharepoint.com/sites/eng/Docs",
+				Owner:     "Engineering",
+				ReadOnly:  false,
+				IsShared:  true,
+			},
+		}, nil
+	}
+	return []backend.RemoteDrive{
+		{
+			ID:        "",
+			DriveType: "",
+			Name:      "My Drive",
+			IsDefault: true,
+		},
+		{
+			ID:        "",
+			DriveType: "shared_with_me",
+			Name:      "Shared with me",
+			ReadOnly:  true,
+			IsShared:  true,
+		},
+	}, nil
+}
+
+func (d *contractStubDiscoverer) SearchSites(_ context.Context, _ state.Account, query string) ([]backend.RemoteSite, error) {
+	return []backend.RemoteSite{
+		{
+			ID:     "site-eng",
+			Name:   "Engineering (" + query + ")",
+			WebURL: "https://contoso.sharepoint.com/sites/eng",
+		},
+	}, nil
+}
+
 type contractHarness struct {
 	t           *testing.T
 	rootDir     string
@@ -77,6 +123,7 @@ type contractHarness struct {
 	vault       *credentials.Vault
 	bus         *engine.ProgressBus
 	coord       *engine.Coordinator
+	discoverer  *contractStubDiscoverer
 	srv         *rpc.Server
 	client      *ipc.Client
 	shutdownCh  chan struct{}
@@ -134,6 +181,7 @@ func newContractHarness(t *testing.T, makeStore func(acct state.Account, m state
 		store:      store,
 		vault:      vault,
 		bus:        engine.NewProgressBus(),
+		discoverer: &contractStubDiscoverer{},
 		shutdownCh: make(chan struct{}),
 		serveDone:  make(chan error, 1),
 		drives:     make(map[string]backend.RemoteStore),
@@ -191,6 +239,7 @@ func newContractHarness(t *testing.T, makeStore func(acct state.Account, m state
 		Store:             store,
 		Vault:             vault,
 		StoreFactory:      factory,
+		Discoverer:        h.discoverer,
 		InvalidateAccount: func(string) {},
 		OAuth:             rcloneadapter.NewOAuthService(vault),
 		Coordinator:       coord,
@@ -607,6 +656,24 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 		t.Fatalf("remote.list_tree missing docs/note.txt: %+v", tree.Entries)
 	}
 
+	var sitesRes ipc.RemoteSearchSitesResult
+	h.mustCall(ipc.MethodRemoteSearchSites, ipc.RemoteSearchSitesParams{
+		AccountID: oauthDone.Account.ID,
+		Query:     "eng",
+	}, &sitesRes)
+	if len(sitesRes.Sites) != 1 || sitesRes.Sites[0].ID != "site-eng" {
+		t.Fatalf("remote.search_sites = %+v, want 1 site-eng", sitesRes.Sites)
+	}
+
+	var drivesRes ipc.RemoteListDrivesResult
+	h.mustCall(ipc.MethodRemoteListDrives, ipc.RemoteListDrivesParams{
+		AccountID: oauthDone.Account.ID,
+		SiteID:    sitesRes.Sites[0].ID,
+	}, &drivesRes)
+	if len(drivesRes.Drives) != 1 || drivesRes.Drives[0].DriveType != "documentLibrary" || drivesRes.Drives[0].RootID != "root-lib-1" {
+		t.Fatalf("remote.list_drives = %+v, want documentLibrary root-lib-1", drivesRes.Drives)
+	}
+
 	// 5. Conflicts: policy, list, resolve, and -32003 conflict error.
 	var policyRes ipc.ConflictSetPolicyParams
 	h.mustCall(ipc.MethodConflictSetPolicy, ipc.ConflictSetPolicyParams{
@@ -723,11 +790,11 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 		t.Fatalf("timed out waiting for OnShutdown")
 	}
 
-	// Confirm every single one of the 30 IPC methods was invoked and succeeded.
+	// Confirm every single one of the 32 IPC methods was invoked and succeeded.
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(allRPCMethods) != 30 {
-		t.Fatalf("expected 30 canonical IPC methods, got %d", len(allRPCMethods))
+	if len(allRPCMethods) != 32 {
+		t.Fatalf("expected 32 canonical IPC methods, got %d", len(allRPCMethods))
 	}
 	var missing []string
 	for _, m := range allRPCMethods {

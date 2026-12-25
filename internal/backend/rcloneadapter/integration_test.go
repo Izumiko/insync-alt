@@ -860,7 +860,7 @@ func TestIntegration_OAuthRefreshPersistedToEncryptedVault(t *testing.T) {
 		t.Fatalf("vault.Set(oauth): %v", err)
 	}
 
-	cfgValues, err := BuildConfigValues("drive", initialCreds, "", "")
+	cfgValues, err := BuildConfigValues("drive", initialCreds, "", "", "")
 	if err != nil {
 		t.Fatalf("BuildConfigValues: %v", err)
 	}

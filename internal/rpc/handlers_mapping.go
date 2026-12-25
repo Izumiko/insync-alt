@@ -26,20 +26,23 @@ func (s *Server) buildMappingInfo(ctx context.Context, m state.Mapping, extraSec
 		status = m.Status
 	}
 	info := ipc.MappingInfo{
-		ID:                 m.ID,
-		AccountID:          m.AccountID,
-		RemoteDriveID:      m.RemoteDriveID,
-		RemoteDriveType:    m.RemoteDriveType,
-		LocalRoot:          m.LocalRoot,
-		RemoteRoot:         m.RemoteRoot,
-		Mode:               m.Mode,
-		BackupDeleteRemote: m.BackupDeleteRemote,
-		ConflictPolicy:     m.ConflictPolicy,
-		PollIntervalSec:    m.PollIntervalSec,
-		Paused:             m.Paused,
-		Status:             status,
-		CreatedAt:          m.CreatedAt,
-		UpdatedAt:          m.UpdatedAt,
+		ID:                  m.ID,
+		AccountID:           m.AccountID,
+		RemoteDriveID:       m.RemoteDriveID,
+		RemoteDriveType:     m.RemoteDriveType,
+		RemoteRootID:        m.RemoteRootID,
+		LocalRoot:           m.LocalRoot,
+		RemoteRoot:          m.RemoteRoot,
+		Mode:                m.Mode,
+		BackupDeleteRemote:  m.BackupDeleteRemote,
+		DownloadDeleteLocal: m.DownloadDeleteLocal,
+		SelectiveDefault:    m.SelectiveDefault,
+		ConflictPolicy:      m.ConflictPolicy,
+		PollIntervalSec:     m.PollIntervalSec,
+		Paused:              m.Paused,
+		Status:              status,
+		CreatedAt:           m.CreatedAt,
+		UpdatedAt:           m.UpdatedAt,
 	}
 	if mss, err := s.store.GetMappingSyncState(ctx, m.ID); err == nil {
 		info.LastError = redactMessage(mss.LastError, extraSecrets...)
@@ -102,27 +105,32 @@ func (s *Server) handleMappingCreate(ctx context.Context, _ *connState, rawParam
 	if params.Paused {
 		status = "paused"
 	}
-	created, err := s.store.CreateMapping(ctx, state.Mapping{
-		ID:                 strings.TrimSpace(params.ID),
-		AccountID:          accountID,
-		RemoteDriveID:      strings.TrimSpace(params.RemoteDriveID),
-		RemoteDriveType:    strings.TrimSpace(params.RemoteDriveType),
-		LocalRoot:          localRoot,
-		RemoteRoot:         remoteRoot,
-		Mode:               strings.TrimSpace(params.Mode),
-		BackupDeleteRemote: params.BackupDeleteRemote,
-		ConflictPolicy:     strings.TrimSpace(params.ConflictPolicy),
-		PollIntervalSec:    params.PollIntervalSec,
-		Paused:             params.Paused,
-		Status:             status,
-	})
+	mappingID := strings.TrimSpace(params.ID)
+	initialRules := toStateSelectiveRules(mappingID, params.InitialSelectiveRules)
+	created, err := s.store.CreateMappingWithRules(ctx, state.Mapping{
+		ID:                  mappingID,
+		AccountID:           accountID,
+		RemoteDriveID:       strings.TrimSpace(params.RemoteDriveID),
+		RemoteDriveType:     strings.TrimSpace(params.RemoteDriveType),
+		RemoteRootID:        strings.TrimSpace(params.RemoteRootID),
+		LocalRoot:           localRoot,
+		RemoteRoot:          remoteRoot,
+		Mode:                strings.TrimSpace(params.Mode),
+		BackupDeleteRemote:  params.BackupDeleteRemote,
+		DownloadDeleteLocal: params.DownloadDeleteLocal,
+		SelectiveDefault:    strings.TrimSpace(params.SelectiveDefault),
+		ConflictPolicy:      strings.TrimSpace(params.ConflictPolicy),
+		PollIntervalSec:     params.PollIntervalSec,
+		Paused:              params.Paused,
+		Status:              status,
+	}, initialRules)
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
 
 	secrets := s.accountSecrets(ctx, accountID)
 	if err := s.coord.AddMapping(ctx, created.ID); err != nil {
-		_ = s.store.DeleteMapping(ctx, created.ID)
+		_ = s.store.DeleteMapping(s.ctx, created.ID)
 		return nil, nil, toRPCError(err, secrets...)
 	}
 	if !created.Paused {
@@ -169,11 +177,20 @@ func (s *Server) handleMappingUpdate(ctx context.Context, _ *connState, rawParam
 	if params.RemoteDriveType != nil {
 		m.RemoteDriveType = strings.TrimSpace(*params.RemoteDriveType)
 	}
+	if params.RemoteRootID != nil {
+		m.RemoteRootID = strings.TrimSpace(*params.RemoteRootID)
+	}
 	if params.Mode != nil {
 		m.Mode = strings.TrimSpace(*params.Mode)
 	}
 	if params.BackupDeleteRemote != nil {
 		m.BackupDeleteRemote = *params.BackupDeleteRemote
+	}
+	if params.DownloadDeleteLocal != nil {
+		m.DownloadDeleteLocal = *params.DownloadDeleteLocal
+	}
+	if params.SelectiveDefault != nil {
+		m.SelectiveDefault = strings.TrimSpace(*params.SelectiveDefault)
 	}
 	if params.ConflictPolicy != nil {
 		m.ConflictPolicy = strings.TrimSpace(*params.ConflictPolicy)
@@ -193,18 +210,31 @@ func (s *Server) handleMappingUpdate(ctx context.Context, _ *connState, rawParam
 		}
 	}
 
-	updated, err := s.store.UpdateMapping(ctx, m)
+	var prevRulesPtr *[]state.SelectiveRule
+	var nextRulesPtr *[]state.SelectiveRule
+	if params.SelectiveRules != nil {
+		prevRules, err := s.store.ListSelectiveRules(ctx, mappingID)
+		if err != nil {
+			return nil, nil, toRPCError(err)
+		}
+		prevRulesPtr = &prevRules
+		nextRules := toStateSelectiveRules(mappingID, *params.SelectiveRules)
+		nextRulesPtr = &nextRules
+	}
+
+	updated, err := s.store.UpdateMappingWithRules(ctx, m, nextRulesPtr)
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
 	rootsChanged := prev.LocalRoot != updated.LocalRoot ||
 		prev.RemoteRoot != updated.RemoteRoot ||
 		prev.RemoteDriveID != updated.RemoteDriveID ||
-		prev.RemoteDriveType != updated.RemoteDriveType
+		prev.RemoteDriveType != updated.RemoteDriveType ||
+		prev.RemoteRootID != updated.RemoteRootID
 	secrets := s.accountSecrets(ctx, updated.AccountID)
 	if err := s.coord.ReloadMappingWithReset(ctx, updated.ID, rootsChanged); err != nil {
 		var rollbackErrs []error
-		if _, rbErr := s.store.UpdateMapping(s.ctx, prev); rbErr != nil {
+		if _, rbErr := s.store.UpdateMappingWithRules(s.ctx, prev, prevRulesPtr); rbErr != nil {
 			rollbackErrs = append(rollbackErrs, rbErr)
 		} else if rbReloadErr := s.coord.ReloadMapping(s.ctx, prev.ID); rbReloadErr != nil {
 			rollbackErrs = append(rollbackErrs, rbReloadErr)
@@ -294,6 +324,86 @@ func (s *Server) handleMappingResume(ctx context.Context, _ *connState, rawParam
 	return s.buildMappingInfo(ctx, m, secrets...), nil, nil
 }
 
+func (s *Server) handleRemoteListDrives(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.RemoteListDrivesParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	accountID := strings.TrimSpace(params.AccountID)
+	if accountID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "account_id is required")
+	}
+	if s.discoverer == nil {
+		return nil, nil, rpcError(ipc.CodeInvalidState, "drive discoverer is not configured")
+	}
+
+	acct, err := s.store.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	secrets := s.accountSecrets(ctx, acct.ID)
+
+	drives, err := s.discoverer.ListDrives(ctx, acct, strings.TrimSpace(params.SiteID))
+	if err != nil {
+		return nil, nil, toRPCError(err, secrets...)
+	}
+
+	out := make([]ipc.RemoteDriveInfo, 0, len(drives))
+	for _, d := range drives {
+		out = append(out, ipc.RemoteDriveInfo{
+			ID:        d.ID,
+			DriveType: d.DriveType,
+			RootID:    d.RootID,
+			Name:      d.Name,
+			WebURL:    d.WebURL,
+			Owner:     d.Owner,
+			ReadOnly:  d.ReadOnly,
+			IsShared:  d.IsShared,
+			IsDefault: d.IsDefault,
+		})
+	}
+	return ipc.RemoteListDrivesResult{Drives: out}, nil, nil
+}
+
+func (s *Server) handleRemoteSearchSites(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
+	var params ipc.RemoteSearchSitesParams
+	if err := decodeParams(rawParams, &params, false); err != nil {
+		return nil, nil, err
+	}
+	accountID := strings.TrimSpace(params.AccountID)
+	if accountID == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "account_id is required")
+	}
+	query := strings.TrimSpace(params.Query)
+	if query == "" {
+		return nil, nil, rpcError(ipc.CodeInvalidParams, "query is required")
+	}
+	if s.discoverer == nil {
+		return nil, nil, rpcError(ipc.CodeInvalidState, "drive discoverer is not configured")
+	}
+
+	acct, err := s.store.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	secrets := s.accountSecrets(ctx, acct.ID)
+
+	sites, err := s.discoverer.SearchSites(ctx, acct, query)
+	if err != nil {
+		return nil, nil, toRPCError(err, secrets...)
+	}
+
+	out := make([]ipc.RemoteSiteInfo, 0, len(sites))
+	for _, site := range sites {
+		out = append(out, ipc.RemoteSiteInfo{
+			ID:     site.ID,
+			Name:   site.Name,
+			WebURL: site.WebURL,
+		})
+	}
+	return ipc.RemoteSearchSitesResult{Sites: out}, nil, nil
+}
+
 func (s *Server) handleRemoteListTree(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
 	var params ipc.RemoteListTreeParams
 	if err := decodeParams(rawParams, &params, false); err != nil {
@@ -319,8 +429,10 @@ func (s *Server) handleRemoteListTree(ctx context.Context, _ *connState, rawPara
 	}
 
 	remote, err := s.storeFactory(ctx, acct, state.Mapping{
-		AccountID:     acct.ID,
-		RemoteDriveID: strings.TrimSpace(params.RemoteDriveID),
+		AccountID:       acct.ID,
+		RemoteDriveID:   strings.TrimSpace(params.RemoteDriveID),
+		RemoteDriveType: strings.TrimSpace(params.RemoteDriveType),
+		RemoteRootID:    strings.TrimSpace(params.RemoteRootID),
 	})
 	if err != nil {
 		return nil, nil, toRPCError(err, secrets...)
@@ -369,11 +481,16 @@ func (s *Server) handleRemoteListTree(ctx context.Context, _ *connState, rawPara
 			modPtr = &t
 		}
 		entries = append(entries, ipc.RemoteTreeEntry{
-			RelPath:  rel,
-			RemoteID: e.RemoteID,
-			IsDir:    e.IsDir,
-			Size:     e.Size,
-			ModTime:  modPtr,
+			RelPath:   rel,
+			RemoteID:  e.RemoteID,
+			IsDir:     e.IsDir,
+			Size:      e.Size,
+			ModTime:   modPtr,
+			ReadOnly:  e.ReadOnly,
+			Owner:     e.Owner,
+			DriveID:   e.DriveID,
+			DriveType: e.DriveType,
+			RootID:    e.RootID,
 		})
 	}
 	return ipc.RemoteListTreeResult{Entries: entries}, nil, nil
@@ -414,15 +531,7 @@ func (s *Server) handleSelectiveSyncSet(ctx context.Context, _ *connState, rawPa
 		return nil, nil, toRPCError(err)
 	}
 
-	rules := make([]state.SelectiveRule, len(params.Rules))
-	for i, r := range params.Rules {
-		rules[i] = state.SelectiveRule{
-			MappingID:           mappingID,
-			RelPath:             r.RelPath,
-			Rule:                strings.TrimSpace(r.Rule),
-			AutoSyncNewChildren: r.AutoSyncNewChildren,
-		}
-	}
+	rules := toStateSelectiveRules(mappingID, params.Rules)
 	if err := s.store.SetSelectiveRules(ctx, mappingID, rules); err != nil {
 		return nil, nil, toRPCError(err)
 	}
@@ -591,6 +700,19 @@ func normalizeRemotePath(raw string) (string, error) {
 		return "", nil
 	}
 	return pathutil.NormalizeRelPath(s)
+}
+
+func toStateSelectiveRules(mappingID string, dtos []ipc.SelectiveRuleDTO) []state.SelectiveRule {
+	out := make([]state.SelectiveRule, len(dtos))
+	for i, r := range dtos {
+		out[i] = state.SelectiveRule{
+			MappingID:           mappingID,
+			RelPath:             r.RelPath,
+			Rule:                strings.TrimSpace(r.Rule),
+			AutoSyncNewChildren: r.AutoSyncNewChildren,
+		}
+	}
+	return out
 }
 
 func toSelectiveDTOs(rules []state.SelectiveRule) []ipc.SelectiveRuleDTO {

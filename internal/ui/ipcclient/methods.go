@@ -138,6 +138,22 @@ func (c *Client) ResumeMapping(ctx context.Context, mappingID string) (ipc.Mappi
 	return res, nil
 }
 
+func (c *Client) ListRemoteDrives(ctx context.Context, params ipc.RemoteListDrivesParams) ([]ipc.RemoteDriveInfo, error) {
+	var res ipc.RemoteListDrivesResult
+	if err := c.Call(ctx, ipc.MethodRemoteListDrives, params, &res); err != nil {
+		return nil, err
+	}
+	return res.Drives, nil
+}
+
+func (c *Client) SearchRemoteSites(ctx context.Context, params ipc.RemoteSearchSitesParams) ([]ipc.RemoteSiteInfo, error) {
+	var res ipc.RemoteSearchSitesResult
+	if err := c.Call(ctx, ipc.MethodRemoteSearchSites, params, &res); err != nil {
+		return nil, err
+	}
+	return res.Sites, nil
+}
+
 func (c *Client) ListRemoteTree(ctx context.Context, params ipc.RemoteListTreeParams) ([]ipc.RemoteTreeEntry, error) {
 	var res ipc.RemoteListTreeResult
 	if err := c.Call(ctx, ipc.MethodRemoteListTree, params, &res); err != nil {

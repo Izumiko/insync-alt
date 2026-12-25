@@ -202,6 +202,9 @@ func (s *executionSession) runTransferBatch(ctx context.Context, actions []plann
 func (s *executionSession) runTransfer(ctx context.Context, act planner.Action) error {
 	switch act.Kind {
 	case planner.Upload:
+		if s.mapping.Mode == state.ModeDownload {
+			return fmt.Errorf("engine: upload action %q forbidden in download mode", act.RelPath)
+		}
 		err := s.executeUpload(ctx, act.RelPath)
 		if errors.Is(err, errLocalVanished) {
 			s.markNeedsRescan()
@@ -209,6 +212,14 @@ func (s *executionSession) runTransfer(ctx context.Context, act planner.Action) 
 		}
 		return err
 	case planner.Download:
+		if act.TargetRelPath != "" && act.ConflictKind == planner.ConflictPathCaseCollision {
+			err := s.executeDownloadCaseCollision(ctx, act)
+			if errors.Is(err, errLocalVanished) {
+				s.markNeedsRescan()
+				return nil
+			}
+			return err
+		}
 		err := s.executeDownloadWithGuard(ctx, act.RelPath, act.RelPath, act.Remote, true, act.Local)
 		if errors.Is(err, errLocalVanished) {
 			s.markNeedsRescan()
@@ -221,6 +232,12 @@ func (s *executionSession) runTransfer(ctx context.Context, act planner.Action) 
 }
 
 func (s *executionSession) runSequentialAction(ctx context.Context, act planner.Action) error {
+	if s.mapping.Mode == state.ModeDownload {
+		switch act.Kind {
+		case planner.MkdirRemote, planner.MoveRemote, planner.AutoRenameRemoteConflict, planner.DeleteRemote:
+			return fmt.Errorf("engine: remote mutation action %q (%q) forbidden in download mode", act.Kind, act.RelPath)
+		}
+	}
 	switch act.Kind {
 	case planner.MkdirLocal:
 		return s.executeMkdirLocal(ctx, act)
@@ -649,6 +666,76 @@ func (s *executionSession) commitDownloadedTemp(tmpPath, dstPath, localRelPath s
 	return nil
 }
 
+func (s *executionSession) upsertCollisionBase(ctx context.Context, relPath, syncState string, rem backend.RemoteEntry) error {
+	kind := state.EntryKindFile
+	size := rem.Size
+	if rem.IsDir {
+		kind = state.EntryKindDir
+		size = 0
+	}
+	return s.upsertBase(ctx, state.Entry{
+		MappingID:     s.mapping.ID,
+		RelPath:       relPath,
+		Kind:          kind,
+		RemoteID:      rem.RemoteID,
+		RemoteETag:    rem.ETag,
+		RemoteMtimeNS: toUnixNano(rem.ModTime),
+		Size:          size,
+		ContentHash:   rem.ContentHash,
+		SyncState:     syncState,
+		UpdatedAt:     s.deps.now().UTC(),
+	})
+}
+
+func fillCollisionRemoteMeta(meta backend.RemoteEntry, hint *backend.RemoteEntry, dlHash string, bytesWritten int64) backend.RemoteEntry {
+	if hint != nil {
+		if meta.RemoteID == "" {
+			meta.RemoteID = hint.RemoteID
+		}
+		if meta.ETag == "" {
+			meta.ETag = hint.ETag
+		}
+		if meta.ModTime.IsZero() {
+			meta.ModTime = hint.ModTime
+		}
+		if meta.Size <= 0 && hint.Size > 0 {
+			meta.Size = hint.Size
+		}
+	}
+	if meta.Size <= 0 && bytesWritten > 0 {
+		meta.Size = bytesWritten
+	}
+	if meta.ContentHash == "" && dlHash != "" {
+		meta.ContentHash = dlHash
+	}
+	return meta
+}
+
+func (s *executionSession) executeDownloadCaseCollision(ctx context.Context, act planner.Action) error {
+	tmpPath, remEntry, dlHash, bytesWritten, err := s.downloadToVerifiedTemp(ctx, act.RelPath, act.TargetRelPath, act.Remote)
+	if err != nil {
+		return fmt.Errorf("download case collision %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	dstPath := localAbsPath(s.mapping.LocalRoot, act.TargetRelPath)
+	if err := s.commitDownloadedTemp(tmpPath, dstPath, act.TargetRelPath); err != nil {
+		return fmt.Errorf("download case collision %q -> %q: %w", act.RelPath, act.TargetRelPath, err)
+	}
+	cleanupTmp = false
+
+	remEntry = fillCollisionRemoteMeta(remEntry, act.Remote, dlHash, bytesWritten)
+	if err := s.upsertCollisionBase(ctx, act.RelPath, "case_collision_auto_renamed", remEntry); err != nil {
+		return err
+	}
+	return s.appendActivity(ctx, act.TargetRelPath, "conflict_auto_renamed", fmt.Sprintf("auto-renamed case collision %q -> %q", act.RelPath, act.TargetRelPath))
+}
+
 func (s *executionSession) upsertDownloadedBase(
 	ctx context.Context,
 	localRelPath string,
@@ -1062,6 +1149,9 @@ func (s *executionSession) moveRemoteWithFallback(ctx context.Context, remFrom, 
 func (s *executionSession) executeAutoRenameLocalConflict(ctx context.Context, act planner.Action) error {
 	// Case 1: path_case_collision (Remote entry collides with another Remote casing on case-insensitive FS).
 	if act.ConflictKind == planner.ConflictPathCaseCollision && act.Local == nil && act.Remote != nil {
+		if s.mapping.Mode == state.ModeDownload {
+			return fmt.Errorf("engine: cannot auto-rename remote case collision %q in download mode", act.RelPath)
+		}
 		if act.IsDir {
 			targetAbs := localAbsPath(s.mapping.LocalRoot, act.TargetRelPath)
 			if err := os.MkdirAll(targetAbs, 0o755); err != nil {
@@ -1196,16 +1286,18 @@ func (s *executionSession) executeAutoRenameLocalConflict(ctx context.Context, a
 		s.markTouchedLocalDir(parentRel(act.TargetRelPath))
 	}
 
-	if act.IsDir {
-		if err := s.uploadDirTree(ctx, act.TargetRelPath); err != nil {
-			return err
-		}
-	} else {
-		if err := s.executeUpload(ctx, act.TargetRelPath); err != nil {
-			if errors.Is(err, errLocalVanished) {
-				s.markNeedsRescan()
-			} else {
+	if s.mapping.Mode != state.ModeDownload {
+		if act.IsDir {
+			if err := s.uploadDirTree(ctx, act.TargetRelPath); err != nil {
 				return err
+			}
+		} else {
+			if err := s.executeUpload(ctx, act.TargetRelPath); err != nil {
+				if errors.Is(err, errLocalVanished) {
+					s.markNeedsRescan()
+				} else {
+					return err
+				}
 			}
 		}
 	}
@@ -1270,6 +1362,16 @@ func (s *executionSession) executeRecordConflict(ctx context.Context, act planne
 }
 
 func (s *executionSession) executeMarkSynced(ctx context.Context, act planner.Action) error {
+	if s.mapping.Mode == state.ModeDownload && act.ConflictKind == planner.ConflictPathCaseCollision && act.IsDir && act.Remote != nil {
+		msg := act.Reason
+		if msg == "" || msg == "case_collision_auto_renamed" {
+			msg = fmt.Sprintf("skipped colliding remote directory %q in download mode", act.RelPath)
+		}
+		if err := s.appendActivity(ctx, act.RelPath, "warning", msg); err != nil {
+			return err
+		}
+		return s.upsertCollisionBase(ctx, act.RelPath, "case_collision_auto_renamed", *act.Remote)
+	}
 	if act.Local == nil && act.Remote == nil && act.Base != nil {
 		return s.deleteBase(ctx, act.RelPath)
 	}

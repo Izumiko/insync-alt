@@ -44,22 +44,29 @@ type ManagerOptions struct {
 }
 
 type storeCacheKey struct {
-	accountID     string
-	remoteDriveID string
+	accountID       string
+	remoteDriveID   string
+	remoteDriveType string
+	remoteRootID    string
 }
 
-// Manager builds and caches *Store instances keyed by (account_id, remote_drive_id).
+// Manager builds and caches backend.RemoteStore instances keyed by
+// (account_id, remote_drive_id, remote_drive_type, remote_root_id).
 type Manager struct {
-	credentials        credentials.CredentialStore
-	lowLevelRetries    int
-	pollInterval       time.Duration
-	oneDriveGraphBase  func(region string) string
-	oneDriveHTTPClient *http.Client
+	credentials         credentials.CredentialStore
+	lowLevelRetries     int
+	pollInterval        time.Duration
+	oneDriveGraphBase   func(region string) string
+	oneDriveHTTPClient  *http.Client
+	gdriveBaseURL       func() string
+	gdriveHTTPClient    *http.Client
+	dropboxURLGenerator func(hostType, namespace, route string) string
+	dropboxHTTPClient   *http.Client
 
 	mu     sync.Mutex
 	credMu sync.Mutex
 	epoch  uint64
-	stores map[storeCacheKey]*Store
+	stores map[storeCacheKey]backend.RemoteStore
 }
 
 // NewManager validates opts and returns a Manager ready to produce RemoteStores.
@@ -79,19 +86,21 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		credentials:     opts.Credentials,
 		lowLevelRetries: retries,
 		pollInterval:    pollInterval,
-		stores:          make(map[storeCacheKey]*Store),
+		stores:          make(map[storeCacheKey]backend.RemoteStore),
 	}, nil
 }
 
-// StoreFor returns a cached *Store for (account.ID, mapping.RemoteDriveID), creating one
-// from in-memory credentials when not yet cached.
-func (m *Manager) StoreFor(ctx context.Context, account state.Account, mapping state.Mapping) (*Store, error) {
+// StoreFor returns a cached backend.RemoteStore for (account.ID, mapping.RemoteDriveID,
+// mapping.RemoteDriveType, mapping.RemoteRootID), creating one from in-memory credentials when not yet cached.
+func (m *Manager) StoreFor(ctx context.Context, account state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	key := storeCacheKey{
-		accountID:     account.ID,
-		remoteDriveID: mapping.RemoteDriveID,
+		accountID:       account.ID,
+		remoteDriveID:   mapping.RemoteDriveID,
+		remoteDriveType: mapping.RemoteDriveType,
+		remoteRootID:    mapping.RemoteRootID,
 	}
 
 	m.mu.Lock()
@@ -127,10 +136,14 @@ func (m *Manager) StoreFactory() func(ctx context.Context, account state.Account
 	}
 }
 
-// Invalidate removes the cached store for (accountID, remoteDriveID), if present.
+// Invalidate removes all cached stores matching (accountID, remoteDriveID), if present.
 func (m *Manager) Invalidate(accountID, remoteDriveID string) {
 	m.mu.Lock()
-	delete(m.stores, storeCacheKey{accountID: accountID, remoteDriveID: remoteDriveID})
+	for k := range m.stores {
+		if k.accountID == accountID && k.remoteDriveID == remoteDriveID {
+			delete(m.stores, k)
+		}
+	}
 	m.epoch++
 	m.mu.Unlock()
 }
@@ -147,35 +160,67 @@ func (m *Manager) InvalidateAccount(accountID string) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping state.Mapping) (*Store, error) {
+func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping state.Mapping) (backend.RemoteStore, error) {
 	rcloneName, err := NormalizeProvider(account.Provider)
 	if err != nil {
 		return nil, err
 	}
 
-	credKey := account.CredentialKey
-	creds, err := m.credentials.Get(credKey)
+	creds, err := m.credentials.Get(account.CredentialKey)
 	if err != nil {
 		return nil, fmt.Errorf("rcloneadapter: load credentials for account %q: %w", account.ID, err)
 	}
-
-	cfgValues, err := BuildConfigValues(rcloneName, creds, mapping.RemoteDriveID, mapping.RemoteDriveType)
-	if err != nil {
-		return nil, err
-	}
-
-	cfgMap := NewMemoryConfigMap(cfgValues, func(tokenJSON string) error {
-		return m.persistTokenUpdate(credKey, tokenJSON)
-	})
-
-	fsCtx, ci := fs.AddConfig(ctx)
-	ci.LowLevelRetries = m.lowLevelRetries
 
 	proxyCfg := ProxyConfigFromCredentials(creds)
 	proxyURL, err := BuildProxyURL(proxyCfg)
 	if err != nil {
 		return nil, err
 	}
+
+	if mapping.RemoteDriveType == "shared_with_me" && mapping.RemoteRootID == "" {
+		switch rcloneName {
+		case "onedrive":
+			return newOneDriveSharedStore(ctx, m, account, mapping, creds, proxyCfg)
+		case "dropbox":
+			return newDropboxSharedStore(ctx, m, account, mapping, creds, proxyCfg)
+		default:
+			return m.buildSharedWithMeStore(ctx, rcloneName, account, mapping, creds, proxyCfg)
+		}
+	}
+
+	return m.buildRcloneStore(ctx, rcloneName, account, mapping.RemoteDriveID, mapping.RemoteDriveType, mapping.RemoteRootID, creds, proxyCfg, proxyURL, nil)
+}
+
+func (m *Manager) buildRcloneStore(
+	ctx context.Context,
+	rcloneName string,
+	account state.Account,
+	remoteDriveID string,
+	remoteDriveType string,
+	remoteRootID string,
+	creds credentials.Credentials,
+	proxyCfg ProxyConfig,
+	proxyURL string,
+	extraCfg map[string]string,
+) (*Store, error) {
+	cfgValues, err := BuildConfigValues(rcloneName, creds, remoteDriveID, remoteDriveType, remoteRootID)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range extraCfg {
+		cfgValues[k] = v
+	}
+	if rcloneName == "onedrive" && cfgValues["drive_id"] != "" && cfgValues["root_folder_id"] != "" && !strings.Contains(cfgValues["root_folder_id"], "#") {
+		cfgValues["root_folder_id"] = cfgValues["drive_id"] + "#" + cfgValues["root_folder_id"]
+	}
+
+	credKey := account.CredentialKey
+	cfgMap := NewMemoryConfigMap(cfgValues, func(tokenJSON string) error {
+		return m.persistTokenUpdate(credKey, tokenJSON)
+	})
+
+	fsCtx, ci := fs.AddConfig(ctx)
+	ci.LowLevelRetries = m.lowLevelRetries
 	ci.HTTPProxy = proxyURL
 
 	ri, err := fs.Find(rcloneName)
@@ -183,15 +228,21 @@ func (m *Manager) buildStore(ctx context.Context, account state.Account, mapping
 		return nil, fmt.Errorf("rcloneadapter: find driver %q: %w", rcloneName, err)
 	}
 
-	fsName := sanitizeFsName(account.ID, mapping.RemoteDriveID)
+	fsName := sanitizeFsName(account.ID, remoteDriveID, remoteDriveType, remoteRootID)
 	rcloneCfg := buildRcloneConfigMap(ri, cfgMap)
 	if rcloneName == "onedrive" && (cfgValues["drive_id"] == "" || cfgValues["drive_type"] == "") {
-		if err := m.discoverOneDriveDrive(fsCtx, fsName, credKey, creds, proxyCfg, mapping.RemoteDriveID, cfgValues, cfgMap, rcloneCfg); err != nil {
+		if err := m.discoverOneDriveDrive(fsCtx, fsName, credKey, creds, proxyCfg, remoteDriveID, cfgValues, cfgMap, rcloneCfg); err != nil {
 			return nil, err
 		}
 	}
 
-	rfs, err := ri.NewFs(fsCtx, fsName, "", rcloneCfg)
+	// Detach the cached rclone Fs and its OAuth TokenSource from short-lived caller contexts.
+	cacheCtx := context.WithoutCancel(ctx)
+	cacheFsCtx, cacheCI := fs.AddConfig(cacheCtx)
+	cacheCI.LowLevelRetries = m.lowLevelRetries
+	cacheCI.HTTPProxy = proxyURL
+
+	rfs, err := ri.NewFs(cacheFsCtx, fsName, "", rcloneCfg)
 	if err != nil {
 		return nil, mapError(err)
 	}
@@ -227,6 +278,72 @@ func oneDriveGraphEndpoint(region string) string {
 	}
 }
 
+func (m *Manager) oauthHTTPClient(
+	ctx context.Context,
+	fsName string,
+	credKey string,
+	rcloneName string,
+	creds credentials.Credentials,
+	proxyCfg ProxyConfig,
+	rcloneCfg *configmap.Map,
+	baseClientOverride *http.Client,
+) (*http.Client, error) {
+	if rcloneCfg == nil {
+		cfgValues, err := BuildConfigValues(rcloneName, creds, "", "", "")
+		if err != nil {
+			return nil, err
+		}
+		memMap := NewMemoryConfigMap(cfgValues, func(tokenJSON string) error {
+			return m.persistTokenUpdate(credKey, tokenJSON)
+		})
+		ri, err := fs.Find(rcloneName)
+		if err != nil {
+			return nil, fmt.Errorf("rcloneadapter: find driver %q: %w", rcloneName, err)
+		}
+		rcloneCfg = buildRcloneConfigMap(ri, memMap)
+	}
+
+	oauthOpts, err := resolveOAuthConfig(ctx, StartOAuthRequest{
+		Provider:     rcloneName,
+		ClientID:     creds.ClientID,
+		ClientSecret: creds.ClientSecret,
+		AuthURL:      creds.AuthURL,
+		TokenURL:     creds.TokenURL,
+		Region:       creds.Region,
+		Tenant:       creds.Tenant,
+		Proxy:        proxyCfg,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	baseClient := baseClientOverride
+	if baseClient == nil {
+		if proxyCfg.Mode == ProxyModeDirect {
+			var clientErr error
+			baseClient, clientErr = NewProxyHTTPClient(proxyCfg)
+			if clientErr != nil {
+				return nil, clientErr
+			}
+		} else {
+			proxyURL, err := BuildProxyURL(proxyCfg)
+			if err != nil {
+				return nil, err
+			}
+			fsCtx, ci := fs.AddConfig(ctx)
+			ci.LowLevelRetries = m.lowLevelRetries
+			ci.HTTPProxy = proxyURL
+			baseClient = fshttp.NewClient(fsCtx)
+		}
+	}
+
+	httpClient, _, err := oauthutil.NewClientWithBaseClient(ctx, fsName, rcloneCfg, oauthOpts.OAuth2Config, baseClient)
+	if err != nil {
+		return nil, mapError(fmt.Errorf("rcloneadapter: configure %s oauth client: %w", rcloneName, err))
+	}
+	return httpClient, nil
+}
+
 func (m *Manager) discoverOneDriveDrive(
 	ctx context.Context,
 	fsName string,
@@ -238,35 +355,9 @@ func (m *Manager) discoverOneDriveDrive(
 	memMap *MemoryConfigMap,
 	rcloneCfg *configmap.Map,
 ) error {
-	oauthOpts, err := resolveOAuthConfig(ctx, StartOAuthRequest{
-		Provider:     "onedrive",
-		ClientID:     creds.ClientID,
-		ClientSecret: creds.ClientSecret,
-		AuthURL:      creds.AuthURL,
-		TokenURL:     creds.TokenURL,
-		Region:       creds.Region,
-		Tenant:       creds.Tenant,
-		Proxy:        proxyCfg,
-	})
+	httpClient, err := m.oauthHTTPClient(ctx, fsName, credKey, "onedrive", creds, proxyCfg, rcloneCfg, m.oneDriveHTTPClient)
 	if err != nil {
 		return err
-	}
-
-	baseClient := m.oneDriveHTTPClient
-	if baseClient == nil {
-		if proxyCfg.Mode == ProxyModeDirect {
-			var clientErr error
-			baseClient, clientErr = NewProxyHTTPClient(proxyCfg)
-			if clientErr != nil {
-				return clientErr
-			}
-		} else {
-			baseClient = fshttp.NewClient(ctx)
-		}
-	}
-	httpClient, _, err := oauthutil.NewClientWithBaseClient(ctx, fsName, rcloneCfg, oauthOpts.OAuth2Config, baseClient)
-	if err != nil {
-		return mapError(fmt.Errorf("rcloneadapter: configure onedrive oauth client: %w", err))
 	}
 
 	graphBase := oneDriveGraphEndpoint(creds.Region)
@@ -391,11 +482,14 @@ func (m *Manager) persistTokenUpdate(credKey, tokenJSON string) error {
 	return m.credentials.Set(credKey, latest)
 }
 
-func sanitizeFsName(accountID, remoteDriveID string) string {
-	raw := accountID
-	if remoteDriveID != "" {
-		raw += "_" + remoteDriveID
+func sanitizeFsName(parts ...string) string {
+	var nonEmpty []string
+	for _, p := range parts {
+		if p != "" {
+			nonEmpty = append(nonEmpty, p)
+		}
 	}
+	raw := strings.Join(nonEmpty, "_")
 	cleaned := strings.Map(func(r rune) rune {
 		switch r {
 		case ':', '/', '\\', ' ', '\t', '\r', '\n':

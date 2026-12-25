@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/net/webdav"
 
+	"insync-alt/internal/backend"
 	"insync-alt/internal/backend/credentials"
 	"insync-alt/internal/backend/rcloneadapter"
 	"insync-alt/internal/engine"
@@ -103,10 +105,29 @@ type cliHarness struct {
 	dataDir    string
 	endpoint   string
 	store      *state.Store
+	discoverer *cliStubDiscoverer
 	bus        *engine.ProgressBus
 	coord      *engine.Coordinator
 	srv        *rpc.Server
 	shutdownCh chan struct{}
+}
+
+type cliStubDiscoverer struct {
+	mu     sync.Mutex
+	drives []backend.RemoteDrive
+	sites  []backend.RemoteSite
+}
+
+func (s *cliStubDiscoverer) ListDrives(_ context.Context, _ state.Account, _ string) ([]backend.RemoteDrive, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]backend.RemoteDrive(nil), s.drives...), nil
+}
+
+func (s *cliStubDiscoverer) SearchSites(_ context.Context, _ state.Account, _ string) ([]backend.RemoteSite, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]backend.RemoteSite(nil), s.sites...), nil
 }
 
 func newCLIHarness(t *testing.T) *cliHarness {
@@ -180,10 +201,12 @@ func newCLIHarness(t *testing.T) *cliHarness {
 
 	shutdownCh := make(chan struct{})
 	var shutdownOnce sync.Once
+	discoverer := &cliStubDiscoverer{}
 	srv, err := rpc.NewServer(rpc.Options{
 		Store:             store,
 		Vault:             vault,
 		StoreFactory:      mgr.StoreFactory(),
+		Discoverer:        discoverer,
 		InvalidateAccount: mgr.InvalidateAccount,
 		OAuth:             oauthSvc,
 		Coordinator:       coord,
@@ -224,6 +247,7 @@ func newCLIHarness(t *testing.T) *cliHarness {
 		dataDir:    dataDir,
 		endpoint:   endpoint,
 		store:      store,
+		discoverer: discoverer,
 		bus:        bus,
 		coord:      coord,
 		srv:        srv,
@@ -920,4 +944,635 @@ func TestSyncctlUsageAndSecretSafetyErrors(t *testing.T) {
 			t.Fatalf("watch disconnect stderr missing message: %q", errBuf.String())
 		}
 	})
+}
+
+type recordedRPCRequest struct {
+	Method string
+	Params json.RawMessage
+}
+
+func startSpyRPCServer(t *testing.T, handler func(req ipc.Request) (any, *ipc.RPCError)) (string, *[]recordedRPCRequest, *sync.Mutex) {
+	t.Helper()
+	ep := filepath.Join(t.TempDir(), "spy.sock")
+	if os.PathSeparator == '\\' {
+		ep = `\\.\pipe\insync-alt-cli-spy-` + uuid.NewString()
+	}
+	ln, err := ipc.Listen(ep)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var mu sync.Mutex
+	var calls []recordedRPCRequest
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				codec := ipc.NewCodec(conn)
+				for {
+					raw, err := codec.ReadRawFrame()
+					if err != nil {
+						return
+					}
+					var req ipc.Request
+					if err := json.Unmarshal(raw, &req); err != nil {
+						return
+					}
+					mu.Lock()
+					calls = append(calls, recordedRPCRequest{
+						Method: req.Method,
+						Params: append(json.RawMessage(nil), req.Params...),
+					})
+					mu.Unlock()
+
+					res, rpcErr := handler(req)
+					if rpcErr != nil {
+						_ = codec.WriteJSON(ipc.Response{
+							JSONRPC: ipc.JSONRPCVersion,
+							ID:      req.ID,
+							Error:   rpcErr,
+						})
+						continue
+					}
+					rawRes, err := json.Marshal(res)
+					if err != nil {
+						_ = codec.WriteJSON(ipc.Response{
+							JSONRPC: ipc.JSONRPCVersion,
+							ID:      req.ID,
+							Error:   &ipc.RPCError{Code: ipc.CodeInternalError, Message: err.Error()},
+						})
+						continue
+					}
+					_ = codec.WriteJSON(ipc.Response{
+						JSONRPC: ipc.JSONRPCVersion,
+						ID:      req.ID,
+						Result:  rawRes,
+					})
+				}
+			}()
+		}
+	}()
+
+	return ep, &calls, &mu
+}
+
+func runCLI(args ...string) (int, string, string) {
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	code := Run(ctx, args, &stdout, &stderr)
+	return code, stdout.String(), stderr.String()
+}
+
+func TestSyncctlRemoteDrivesAndSites(t *testing.T) {
+	ep, calls, mu := startSpyRPCServer(t, func(req ipc.Request) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodRemoteListDrives:
+			return ipc.RemoteListDrivesResult{
+				Drives: []ipc.RemoteDriveInfo{
+					{
+						ID:        "",
+						DriveType: "",
+						Name:      "Personal",
+						IsDefault: true,
+					},
+					{
+						ID:        "drv-shared-1",
+						DriveType: "documentLibrary",
+						RootID:    "root-node-7",
+						Name:      "Project Docs",
+						WebURL:    "https://contoso.sharepoint.com/sites/eng/Docs",
+						Owner:     "Alice",
+						ReadOnly:  true,
+						IsShared:  true,
+					},
+				},
+			}, nil
+		case ipc.MethodRemoteSearchSites:
+			return ipc.RemoteSearchSitesResult{
+				Sites: []ipc.RemoteSiteInfo{
+					{
+						ID:     "site-eng",
+						Name:   "Engineering Hub",
+						WebURL: "https://contoso.sharepoint.com/sites/eng",
+					},
+				},
+			}, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: "unexpected method " + req.Method}
+		}
+	})
+
+	// Missing required flags must return exit code 2 without issuing RPCs.
+	for _, args := range [][]string{
+		{"remote"},
+		{"remote", "unknown"},
+		{"remote", "drives"},
+		{"remote", "drives", "--account", "   "},
+		{"remote", "drives", "--account", "a1", "extra"},
+		{"remote", "sites"},
+		{"remote", "sites", "--account", "a1"},
+		{"remote", "sites", "--query", "eng"},
+		{"remote", "sites", "--account", "a1", "--query", "   "},
+		{"remote", "sites", "--account", "a1", "--query", "eng", "extra"},
+	} {
+		code, out, errOut := runCLI(args...)
+		if code != 2 {
+			t.Fatalf("Run(%v) exit = %d, want 2 (stdout=%q stderr=%q)", args, code, out, errOut)
+		}
+	}
+	mu.Lock()
+	if len(*calls) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 RPC calls on usage errors, got %+v", *calls)
+	}
+	mu.Unlock()
+
+	// remote drives table mode + --site-id
+	code, out, errOut := runCLI("remote", "drives", "--account", "acct-1", "--site-id", "site-eng", "--endpoint", ep)
+	if code != 0 {
+		t.Fatalf("remote drives table failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+	for _, want := range []string{"ID", "TYPE", "ROOT_ID", "NAME", "OWNER", "READ_ONLY", "Personal", "drv-shared-1", "documentLibrary", "root-node-7", "Project Docs", "Alice", "true"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("remote drives table missing %q:\n%s", want, out)
+		}
+	}
+
+	// remote drives --json
+	code, out, errOut = runCLI("remote", "drives", "--account", "acct-1", "--endpoint", ep, "--json")
+	if code != 0 {
+		t.Fatalf("remote drives json failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+	var drivesRes ipc.RemoteListDrivesResult
+	if err := json.Unmarshal([]byte(out), &drivesRes); err != nil || len(drivesRes.Drives) != 2 || drivesRes.Drives[1].RootID != "root-node-7" {
+		t.Fatalf("remote drives json unexpected: %q (err=%v)", out, err)
+	}
+
+	// remote sites table mode
+	code, out, errOut = runCLI("remote", "sites", "--account", "acct-1", "--query", "eng", "--endpoint", ep)
+	if code != 0 {
+		t.Fatalf("remote sites table failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+	for _, want := range []string{"ID", "NAME", "WEB_URL", "site-eng", "Engineering Hub", "https://contoso.sharepoint.com/sites/eng"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("remote sites table missing %q:\n%s", want, out)
+		}
+	}
+
+	// remote sites --json
+	code, out, errOut = runCLI("remote", "sites", "--account", "acct-1", "--query", "eng", "--endpoint", ep, "--json")
+	if code != 0 {
+		t.Fatalf("remote sites json failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+	var sitesRes ipc.RemoteSearchSitesResult
+	if err := json.Unmarshal([]byte(out), &sitesRes); err != nil || len(sitesRes.Sites) != 1 || sitesRes.Sites[0].ID != "site-eng" {
+		t.Fatalf("remote sites json unexpected: %q (err=%v)", out, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*calls) != 4 {
+		t.Fatalf("expected 4 RPC calls, got %d: %+v", len(*calls), *calls)
+	}
+	var p0 ipc.RemoteListDrivesParams
+	if err := json.Unmarshal((*calls)[0].Params, &p0); err != nil || p0.AccountID != "acct-1" || p0.SiteID != "site-eng" {
+		t.Fatalf("call 0 params = %s (err=%v)", string((*calls)[0].Params), err)
+	}
+	var p1 ipc.RemoteListDrivesParams
+	if err := json.Unmarshal((*calls)[1].Params, &p1); err != nil || p1.AccountID != "acct-1" || p1.SiteID != "" {
+		t.Fatalf("call 1 params = %s (err=%v)", string((*calls)[1].Params), err)
+	}
+	var p2 ipc.RemoteSearchSitesParams
+	if err := json.Unmarshal((*calls)[2].Params, &p2); err != nil || p2.AccountID != "acct-1" || p2.Query != "eng" {
+		t.Fatalf("call 2 params = %s (err=%v)", string((*calls)[2].Params), err)
+	}
+
+	// End-to-end verification against real rpc.Server + DriveDiscoverer via cliHarness.
+	h := newCLIHarness(t)
+	dav := newTestDAVServer(t, "alice", "disc-pass")
+	t.Setenv("TEST_DISC_PASS", "disc-pass")
+	h.mustRun("account", "add-webdav", "--id", "acct-disc", "--url", dav.server.URL, "--user", "alice", "--pass-env", "TEST_DISC_PASS", "--endpoint", h.endpoint)
+
+	h.discoverer.mu.Lock()
+	h.discoverer.drives = []backend.RemoteDrive{
+		{ID: "", DriveType: "", Name: "My DAV", IsDefault: true},
+		{ID: "", DriveType: "shared_with_me", Name: "Shared with me", IsShared: true},
+	}
+	h.discoverer.sites = []backend.RemoteSite{
+		{ID: "site-e2e", Name: "E2E Site", WebURL: "https://example.com/sites/e2e"},
+	}
+	h.discoverer.mu.Unlock()
+
+	e2eDrives, _ := h.mustRun("remote", "drives", "--account", "acct-disc", "--endpoint", h.endpoint, "--json")
+	var e2eDrivesRes ipc.RemoteListDrivesResult
+	if err := json.Unmarshal([]byte(e2eDrives), &e2eDrivesRes); err != nil || len(e2eDrivesRes.Drives) != 2 || e2eDrivesRes.Drives[1].DriveType != "shared_with_me" {
+		t.Fatalf("e2e remote drives = %q (err=%v)", e2eDrives, err)
+	}
+
+	e2eSites, _ := h.mustRun("remote", "sites", "--account", "acct-disc", "--query", "e2e", "--endpoint", h.endpoint, "--json")
+	var e2eSitesRes ipc.RemoteSearchSitesResult
+	if err := json.Unmarshal([]byte(e2eSites), &e2eSitesRes); err != nil || len(e2eSitesRes.Sites) != 1 || e2eSitesRes.Sites[0].ID != "site-e2e" {
+		t.Fatalf("e2e remote sites = %q (err=%v)", e2eSites, err)
+	}
+}
+
+func TestSyncctlRemoteListTreeExtended(t *testing.T) {
+	modTS := time.Date(2026, 12, 20, 8, 30, 0, 0, time.UTC)
+	ep, calls, mu := startSpyRPCServer(t, func(req ipc.Request) (any, *ipc.RPCError) {
+		if req.Method != ipc.MethodRemoteListTree {
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: "unexpected method " + req.Method}
+		}
+		return ipc.RemoteListTreeResult{
+			Entries: []ipc.RemoteTreeEntry{
+				{
+					RelPath:   "SharedFolder",
+					RemoteID:  "rid-folder",
+					IsDir:     true,
+					Size:      0,
+					ModTime:   &modTS,
+					ReadOnly:  true,
+					Owner:     "Alice",
+					DriveID:   "drv-sharer-1",
+					DriveType: "shared_folder",
+					RootID:    "root-folder-42",
+				},
+				{
+					RelPath:  "note.pdf",
+					RemoteID: "rid-file",
+					IsDir:    false,
+					Size:     2048,
+					ModTime:  &modTS,
+					ReadOnly: false,
+					Owner:    "Bob",
+				},
+			},
+		}, nil
+	})
+
+	// Text mode renders ReadOnly and Owner cleanly alongside Type, Size, Path.
+	code, out, errOut := runCLI(
+		"remote", "ls",
+		"--account", "acct-1",
+		"--remote-drive-id", "drv-1",
+		"--remote-drive-type", "shared_with_me",
+		"--remote-root-id", "root-99",
+		"--path", "sub",
+		"--recursive",
+		"--endpoint", ep,
+	)
+	if code != 0 {
+		t.Fatalf("remote ls text failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+	for _, want := range []string{"TYPE", "SIZE", "READ_ONLY", "OWNER", "PATH", "dir", "true", "Alice", "SharedFolder", "file", "2048", "false", "Bob", "note.pdf"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("remote ls text missing %q:\n%s", want, out)
+		}
+	}
+
+	// JSON mode preserves full RemoteTreeEntry metadata.
+	code, out, errOut = runCLI(
+		"remote", "ls",
+		"--account", "acct-1",
+		"--remote-drive-type", "shared_with_me",
+		"--remote-root-id", "root-99",
+		"--endpoint", ep,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("remote ls json failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+	var treeRes ipc.RemoteListTreeResult
+	if err := json.Unmarshal([]byte(out), &treeRes); err != nil || len(treeRes.Entries) != 2 {
+		t.Fatalf("remote ls json unexpected: %q (err=%v)", out, err)
+	}
+	if !treeRes.Entries[0].ReadOnly ||
+		treeRes.Entries[0].Owner != "Alice" ||
+		treeRes.Entries[0].DriveID != "drv-sharer-1" ||
+		treeRes.Entries[0].DriveType != "shared_folder" ||
+		treeRes.Entries[0].RootID != "root-folder-42" {
+		t.Fatalf("remote ls json lost extended entry fields: %+v", treeRes.Entries[0])
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*calls) != 2 {
+		t.Fatalf("expected 2 RPC calls, got %d", len(*calls))
+	}
+	var params ipc.RemoteListTreeParams
+	if err := json.Unmarshal((*calls)[0].Params, &params); err != nil {
+		t.Fatalf("unmarshal RemoteListTreeParams: %v", err)
+	}
+	if params.AccountID != "acct-1" ||
+		params.RemoteDriveID != "drv-1" ||
+		params.RemoteDriveType != "shared_with_me" ||
+		params.RemoteRootID != "root-99" ||
+		params.Path != "sub" ||
+		!params.Recursive {
+		t.Fatalf("unexpected RemoteListTreeParams sent: %+v", params)
+	}
+}
+
+func TestSyncctlMappingCreateDownloadAndSelectiveRules(t *testing.T) {
+	// Part 1: Verify exact wire payload for mapping create with download + selective rules.
+	ep, calls, mu := startSpyRPCServer(t, func(req ipc.Request) (any, *ipc.RPCError) {
+		if req.Method != ipc.MethodMappingCreate {
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: "unexpected method " + req.Method}
+		}
+		var p ipc.MappingCreateParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
+		}
+		return ipc.MappingInfo{
+			ID:                  "map-dl-1",
+			AccountID:           p.AccountID,
+			RemoteDriveID:       p.RemoteDriveID,
+			RemoteDriveType:     p.RemoteDriveType,
+			RemoteRootID:        p.RemoteRootID,
+			LocalRoot:           p.LocalRoot,
+			RemoteRoot:          p.RemoteRoot,
+			Mode:                p.Mode,
+			DownloadDeleteLocal: p.DownloadDeleteLocal,
+			SelectiveDefault:    p.SelectiveDefault,
+			Status:              state.StatusIdle,
+		}, nil
+	})
+
+	localDir := filepath.Join(t.TempDir(), "dl-sync")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	code, out, errOut := runCLI(
+		"mapping", "create",
+		"--account", "acct-1",
+		"--local", localDir,
+		"--remote", "SharedSpace",
+		"--remote-drive-type", "shared_folder",
+		"--remote-root-id", "r1",
+		"--mode", "download",
+		"--download-delete-local",
+		"--selective-default", "exclude",
+		"--include", "a.pdf",
+		"--include-auto", "TeamA",
+		"--exclude", "TeamA/tmp",
+		"--endpoint", ep,
+	)
+	if code != 0 {
+		t.Fatalf("mapping create failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+	for _, want := range []string{"DL_DEL_LOCAL", "map-dl-1", "download", "exclude", "true", "shared_folder", "root=r1", "SharedSpace"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("mapping create text output missing %q:\n%s", want, out)
+		}
+	}
+
+	mu.Lock()
+	if len(*calls) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 RPC call, got %d", len(*calls))
+	}
+	var gotParams ipc.MappingCreateParams
+	if err := json.Unmarshal((*calls)[0].Params, &gotParams); err != nil {
+		mu.Unlock()
+		t.Fatalf("unmarshal MappingCreateParams: %v", err)
+	}
+	mu.Unlock()
+
+	if gotParams.Mode != state.ModeDownload ||
+		!gotParams.DownloadDeleteLocal ||
+		gotParams.SelectiveDefault != state.SelectiveDefaultExclude ||
+		gotParams.RemoteDriveType != "shared_folder" ||
+		gotParams.RemoteRootID != "r1" {
+		t.Fatalf("unexpected MappingCreateParams: %+v", gotParams)
+	}
+	wantRules := []ipc.SelectiveRuleDTO{
+		{RelPath: "a.pdf", Rule: "include", AutoSyncNewChildren: false},
+		{RelPath: "TeamA", Rule: "include", AutoSyncNewChildren: true},
+		{RelPath: "TeamA/tmp", Rule: "exclude", AutoSyncNewChildren: false},
+	}
+	if !reflect.DeepEqual(gotParams.InitialSelectiveRules, wantRules) {
+		t.Fatalf("InitialSelectiveRules = %+v, want %+v", gotParams.InitialSelectiveRules, wantRules)
+	}
+
+	// Part 2: End-to-end via cliHarness + WebDAV verifying rules persisted & selective get works.
+	h := newCLIHarness(t)
+	dav := newTestDAVServer(t, "alice", "dl-pass")
+	dav.writeFile(t, "space/a.pdf", []byte("doc-a"))
+	dav.writeFile(t, "space/TeamA/keep.txt", []byte("team-a"))
+	dav.writeFile(t, "space/TeamA/tmp/skip.txt", []byte("tmp-skip"))
+	dav.writeFile(t, "space/ignored.bin", []byte("must-not-sync"))
+
+	t.Setenv("TEST_DL_PASS", "dl-pass")
+	h.mustRun("account", "add-webdav", "--id", "acct-dl", "--url", dav.server.URL, "--user", "alice", "--pass-env", "TEST_DL_PASS", "--endpoint", h.endpoint)
+
+	e2eDir := filepath.Join(t.TempDir(), "e2e-dl")
+	if err := os.MkdirAll(e2eDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll e2eDir: %v", err)
+	}
+	createJSON, _ := h.mustRun(
+		"mapping", "create",
+		"--id", "map-e2e-dl",
+		"--account", "acct-dl",
+		"--local", e2eDir,
+		"--remote", "space",
+		"--mode", "download",
+		"--download-delete-local",
+		"--selective-default", "exclude",
+		"--remote-root-id", "r1",
+		"--include", "a.pdf",
+		"--include-auto", "TeamA",
+		"--exclude", "TeamA/tmp",
+		"--endpoint", h.endpoint,
+		"--json",
+	)
+	var createdInfo ipc.MappingInfo
+	if err := json.Unmarshal([]byte(createJSON), &createdInfo); err != nil {
+		t.Fatalf("unmarshal e2e created mapping: %v (%q)", err, createJSON)
+	}
+	if createdInfo.Mode != state.ModeDownload || !createdInfo.DownloadDeleteLocal || createdInfo.SelectiveDefault != state.SelectiveDefaultExclude || createdInfo.RemoteRootID != "r1" {
+		t.Fatalf("unexpected createdInfo: %+v", createdInfo)
+	}
+
+	selJSON, _ := h.mustRun("selective", "get", "--mapping", "map-e2e-dl", "--endpoint", h.endpoint, "--json")
+	var selRes ipc.SelectiveSyncGetResult
+	if err := json.Unmarshal([]byte(selJSON), &selRes); err != nil || len(selRes.Rules) != 3 {
+		t.Fatalf("selective get = %q (err=%v)", selJSON, err)
+	}
+
+	h.mustRun("sync", "scan", "--mapping", "map-e2e-dl", "--endpoint", h.endpoint)
+	if data, err := os.ReadFile(filepath.Join(e2eDir, "a.pdf")); err != nil || string(data) != "doc-a" {
+		t.Fatalf("expected a.pdf downloaded, got (%q, %v)", string(data), err)
+	}
+	if data, err := os.ReadFile(filepath.Join(e2eDir, "TeamA", "keep.txt")); err != nil || string(data) != "team-a" {
+		t.Fatalf("expected TeamA/keep.txt downloaded, got (%q, %v)", string(data), err)
+	}
+	for _, skipped := range []string{filepath.Join(e2eDir, "TeamA", "tmp", "skip.txt"), filepath.Join(e2eDir, "ignored.bin")} {
+		if _, err := os.Stat(skipped); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s must not be downloaded, stat err=%v", skipped, err)
+		}
+	}
+
+	// End-to-end atomic mapping update: replace rules and clear rules.
+	updJSON, _ := h.mustRun(
+		"mapping", "update",
+		"--id", "map-e2e-dl",
+		"--selective-default", "exclude",
+		"--include", "a.pdf",
+		"--endpoint", h.endpoint,
+		"--json",
+	)
+	var updInfo ipc.MappingInfo
+	if err := json.Unmarshal([]byte(updJSON), &updInfo); err != nil || updInfo.SelectiveDefault != state.SelectiveDefaultExclude {
+		t.Fatalf("e2e mapping update = %q (err=%v)", updJSON, err)
+	}
+	selAfterUpd, _ := h.mustRun("selective", "get", "--mapping", "map-e2e-dl", "--endpoint", h.endpoint, "--json")
+	var selUpdRes ipc.SelectiveSyncGetResult
+	if err := json.Unmarshal([]byte(selAfterUpd), &selUpdRes); err != nil || len(selUpdRes.Rules) != 1 || selUpdRes.Rules[0].RelPath != "a.pdf" {
+		t.Fatalf("selective get after update = %q (err=%v)", selAfterUpd, err)
+	}
+	h.mustRun("mapping", "update", "--id", "map-e2e-dl", "--clear-rules", "--endpoint", h.endpoint)
+	selAfterClear, _ := h.mustRun("selective", "get", "--mapping", "map-e2e-dl", "--endpoint", h.endpoint, "--json")
+	var selClearRes ipc.SelectiveSyncGetResult
+	if err := json.Unmarshal([]byte(selAfterClear), &selClearRes); err != nil || len(selClearRes.Rules) != 0 {
+		t.Fatalf("selective get after --clear-rules = %q (err=%v)", selAfterClear, err)
+	}
+}
+
+func TestSyncctlMappingUpdateSelectiveAndDownloadFlags(t *testing.T) {
+	ep, calls, mu := startSpyRPCServer(t, func(req ipc.Request) (any, *ipc.RPCError) {
+		if req.Method != ipc.MethodMappingUpdate {
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: "unexpected method " + req.Method}
+		}
+		var p ipc.MappingUpdateParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
+		}
+		return ipc.MappingInfo{
+			ID:               p.MappingID,
+			AccountID:        "acct-1",
+			LocalRoot:        "/tmp/sync",
+			Mode:             state.ModeDownload,
+			SelectiveDefault: state.SelectiveDefaultExclude,
+			Status:           state.StatusIdle,
+		}, nil
+	})
+
+	// 1. Combining --clear-rules with any rule flag must return exit code 2 without RPC calls.
+	for _, args := range [][]string{
+		{"mapping", "update", "--id", "m1", "--clear-rules", "--include", "a.pdf", "--endpoint", ep},
+		{"mapping", "update", "--id", "m1", "--clear-rules", "--include-auto", "TeamA", "--endpoint", ep},
+		{"mapping", "update", "--id", "m1", "--clear-rules", "--exclude", "tmp", "--endpoint", ep},
+		{"mapping", "update", "--id", "m1", "--selective-default", "", "--endpoint", ep},
+	} {
+		code, out, errOut := runCLI(args...)
+		if code != 2 {
+			t.Fatalf("Run(%v) exit = %d, want 2 (stdout=%q stderr=%q)", args, code, out, errOut)
+		}
+	}
+	mu.Lock()
+	if len(*calls) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 RPC calls on invalid mapping update flags, got %+v", *calls)
+	}
+	mu.Unlock()
+
+	// 2. Updating without rule flags keeps SelectiveRules == nil (key omitted on wire).
+	code, out, errOut := runCLI("mapping", "update", "--id", "m1", "--poll-interval", "90", "--download-delete-local=false", "--endpoint", ep)
+	if code != 0 {
+		t.Fatalf("mapping update no-rules failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	// 3. Updating with --selective-default exclude --include a.pdf --include-auto b sets SelectiveRules accurately.
+	code, out, errOut = runCLI(
+		"mapping", "update",
+		"--id", "m1",
+		"--remote-root-id", "r2",
+		"--download-delete-local",
+		"--selective-default", "exclude",
+		"--include", "a.pdf",
+		"--include-auto", "b",
+		"--endpoint", ep,
+	)
+	if code != 0 {
+		t.Fatalf("mapping update with rules failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	// 4. Updating with --clear-rules sets SelectiveRules to non-nil empty slice (&[]ipc.SelectiveRuleDTO{}).
+	code, out, errOut = runCLI("mapping", "update", "--id", "m1", "--clear-rules", "--endpoint", ep)
+	if code != 0 {
+		t.Fatalf("mapping update --clear-rules failed (%d): stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(*calls) != 3 {
+		t.Fatalf("expected 3 RPC calls, got %d", len(*calls))
+	}
+
+	// Check call 0 (no rule flags).
+	var raw0 map[string]json.RawMessage
+	if err := json.Unmarshal((*calls)[0].Params, &raw0); err != nil {
+		t.Fatalf("unmarshal raw0: %v", err)
+	}
+	if _, exists := raw0["selective_rules"]; exists {
+		t.Fatalf("call 0 unexpectedly sent selective_rules: %s", string((*calls)[0].Params))
+	}
+	var p0 ipc.MappingUpdateParams
+	if err := json.Unmarshal((*calls)[0].Params, &p0); err != nil {
+		t.Fatalf("unmarshal p0: %v", err)
+	}
+	if p0.SelectiveRules != nil || p0.PollIntervalSec == nil || *p0.PollIntervalSec != 90 || p0.DownloadDeleteLocal == nil || *p0.DownloadDeleteLocal {
+		t.Fatalf("unexpected call 0 params: %+v", p0)
+	}
+
+	// Check call 1 (rules + selective-default + remote-root-id + download-delete-local).
+	var p1 ipc.MappingUpdateParams
+	if err := json.Unmarshal((*calls)[1].Params, &p1); err != nil {
+		t.Fatalf("unmarshal p1: %v", err)
+	}
+	wantRules1 := []ipc.SelectiveRuleDTO{
+		{RelPath: "a.pdf", Rule: "include", AutoSyncNewChildren: false},
+		{RelPath: "b", Rule: "include", AutoSyncNewChildren: true},
+	}
+	if p1.RemoteRootID == nil || *p1.RemoteRootID != "r2" ||
+		p1.DownloadDeleteLocal == nil || !*p1.DownloadDeleteLocal ||
+		p1.SelectiveDefault == nil || *p1.SelectiveDefault != "exclude" ||
+		p1.SelectiveRules == nil || !reflect.DeepEqual(*p1.SelectiveRules, wantRules1) {
+		t.Fatalf("unexpected call 1 params: %+v", p1)
+	}
+
+	// Check call 2 (--clear-rules).
+	var raw2 map[string]json.RawMessage
+	if err := json.Unmarshal((*calls)[2].Params, &raw2); err != nil {
+		t.Fatalf("unmarshal raw2: %v", err)
+	}
+	val, exists := raw2["selective_rules"]
+	if !exists || string(val) != "[]" {
+		t.Fatalf("call 2 expected selective_rules=[], got exists=%v val=%s (full=%s)", exists, string(val), string((*calls)[2].Params))
+	}
+	var p2 ipc.MappingUpdateParams
+	if err := json.Unmarshal((*calls)[2].Params, &p2); err != nil {
+		t.Fatalf("unmarshal p2: %v", err)
+	}
+	if p2.SelectiveRules == nil || len(*p2.SelectiveRules) != 0 {
+		t.Fatalf("call 2 expected non-nil empty SelectiveRules, got %+v", p2.SelectiveRules)
+	}
+
+	// Verify --help includes new commands and flags.
+	code, helpOut, helpErr := runCLI("--help")
+	if code != 0 || helpErr != "" {
+		t.Fatalf("--help failed (%d): %q", code, helpErr)
+	}
+	for _, want := range []string{"remote drives", "remote sites", "--remote-drive-type", "--remote-root-id", "download", "--download-delete-local", "--selective-default", "--clear-rules"} {
+		if !strings.Contains(helpOut, want) {
+			t.Fatalf("--help missing %q:\n%s", want, helpOut)
+		}
+	}
 }

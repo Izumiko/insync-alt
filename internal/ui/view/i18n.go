@@ -114,6 +114,8 @@ func friendlyMode(raw string) string {
 		return tr("mode.two_way")
 	case "backup":
 		return tr("mode.backup")
+	case "download":
+		return tr("mode.download")
 	default:
 		return raw
 	}
