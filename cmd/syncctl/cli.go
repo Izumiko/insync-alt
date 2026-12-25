@@ -1220,6 +1220,13 @@ func runIgnore(ctx context.Context, opts globalOptions, args []string, stdout, s
 			return printJSON(stdout, res)
 		}
 		fmt.Fprintf(stdout, "Scope: %s\n", res.Scope)
+		if res.Scope == "global" {
+			fmt.Fprintf(stdout, "Respect .gitignore: %s\n", res.RespectGitignore)
+			fmt.Fprintf(stdout, "Respect .syncignore: %s\n", res.RespectSyncignore)
+		} else {
+			fmt.Fprintf(stdout, "Respect .gitignore: %s (effective: %v)\n", res.RespectGitignore, res.EffectiveRespectGitignore)
+			fmt.Fprintf(stdout, "Respect .syncignore: %s (effective: %v)\n", res.RespectSyncignore, res.EffectiveRespectSyncignore)
+		}
 		for _, pat := range res.Patterns {
 			fmt.Fprintln(stdout, pat)
 		}
@@ -1230,40 +1237,70 @@ func runIgnore(ctx context.Context, opts globalOptions, args []string, stdout, s
 		var scopeFlag string
 		var patterns stringListFlag
 		var clearRules bool
+		var gitignoreFlag string
+		var syncignoreFlag string
 		fs.StringVar(&scopeFlag, "scope", "global", `ignore rule scope ("global" or mapping ID)`)
 		fs.Var(&patterns, "pattern", "ignore glob pattern (repeatable)")
 		fs.BoolVar(&clearRules, "clear", false, "replace ignore patterns with an empty list")
+		fs.StringVar(&gitignoreFlag, "gitignore", "", "respect .gitignore files (enabled|disabled for global; inherit|enabled|disabled for mapping)")
+		fs.StringVar(&syncignoreFlag, "syncignore", "", "ignore folders containing .syncignore (enabled|disabled for global; inherit|enabled|disabled for mapping)")
 		if code, ok := parseFlags(fs, args[1:]); !ok {
 			return code
 		}
 		if !rejectExtraArgs(fs, stderr) {
 			return exitUsage
 		}
-		if len(patterns) == 0 && !clearRules {
-			fmt.Fprintln(stderr, "syncctl ignore set: provide --pattern or --clear")
+		visited := visitedFlags(fs)
+		hasPattern := len(patterns) > 0
+		hasGitignore := visited["gitignore"]
+		hasSyncignore := visited["syncignore"]
+		if !hasPattern && !clearRules && !hasGitignore && !hasSyncignore {
+			fmt.Fprintln(stderr, "syncctl ignore set: provide --pattern, --clear, --gitignore, or --syncignore")
 			return exitUsage
 		}
-		if len(patterns) > 0 && clearRules {
+		if hasPattern && clearRules {
 			fmt.Fprintln(stderr, "syncctl ignore set: --clear cannot be combined with --pattern")
 			return exitUsage
 		}
 		scope := strings.TrimSpace(scopeFlag)
-		if visitedFlags(fs)["scope"] && scope == "" {
+		if visited["scope"] && scope == "" {
 			fmt.Fprintln(stderr, "syncctl ignore set: --scope cannot be empty")
 			return exitUsage
 		}
 		if scope == "" {
 			scope = "global"
 		}
+		params := ipc.IgnoreSetParams{Scope: scope}
+		if clearRules {
+			params.Patterns = []string{}
+		} else if hasPattern {
+			params.Patterns = append([]string{}, patterns...)
+		}
+		if hasGitignore {
+			val := strings.TrimSpace(gitignoreFlag)
+			if val == "" {
+				fmt.Fprintln(stderr, "syncctl ignore set: --gitignore cannot be empty")
+				return exitUsage
+			}
+			params.RespectGitignore = &val
+		}
+		if hasSyncignore {
+			val := strings.TrimSpace(syncignoreFlag)
+			if val == "" {
+				fmt.Fprintln(stderr, "syncctl ignore set: --syncignore cannot be empty")
+				return exitUsage
+			}
+			params.RespectSyncignore = &val
+		}
 		var res ipc.IgnoreGetResult
-		params := ipc.IgnoreSetParams{Scope: scope, Patterns: append([]string{}, patterns...)}
 		if code := callRPC(ctx, opts, ipc.MethodIgnoreSet, params, &res, stderr); code != exitOK {
 			return code
 		}
 		if opts.jsonOutput {
 			return printJSON(stdout, res)
 		}
-		fmt.Fprintf(stdout, "Scope: %s (%d patterns)\n", res.Scope, len(res.Patterns))
+		fmt.Fprintf(stdout, "Scope: %s (%d patterns, gitignore=%s, syncignore=%s)\n",
+			res.Scope, len(res.Patterns), res.RespectGitignore, res.RespectSyncignore)
 		for _, pat := range res.Patterns {
 			fmt.Fprintln(stdout, pat)
 		}
@@ -1610,7 +1647,7 @@ Commands:
   selective get --mapping <id>
   selective set --mapping <id> (--include <p> | --include-auto <p> | --exclude <p> | --clear)
   ignore get [--scope <global|mapping_id>]
-  ignore set [--scope <global|mapping_id>] (--pattern <glob> | --clear)
+  ignore set [--scope <global|mapping_id>] [--pattern <glob> | --clear] [--gitignore <inherit|enabled|disabled>] [--syncignore <inherit|enabled|disabled>]
 
   conflict list [--mapping <id>] [--status <pending|resolved>]
   conflict resolve --id <id> --resolution <keep_local|keep_remote|keep_both>

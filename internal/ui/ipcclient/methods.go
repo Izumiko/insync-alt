@@ -165,23 +165,16 @@ func (c *Client) SetSelectiveSync(ctx context.Context, mappingID string, rules [
 	return res.Rules, nil
 }
 
-func (c *Client) GetIgnoreRules(ctx context.Context, scope string) ([]string, error) {
+func (c *Client) GetIgnoreRules(ctx context.Context, scope string) (ipc.IgnoreGetResult, error) {
 	var res ipc.IgnoreGetResult
-	if err := c.Call(ctx, ipc.MethodIgnoreGet, ipc.IgnoreGetParams{Scope: scope}, &res); err != nil {
-		return nil, err
-	}
-	return res.Patterns, nil
+	err := c.Call(ctx, ipc.MethodIgnoreGet, ipc.IgnoreGetParams{Scope: scope}, &res)
+	return res, err
 }
 
-func (c *Client) SetIgnoreRules(ctx context.Context, scope string, patterns []string) ([]string, error) {
+func (c *Client) SetIgnoreRules(ctx context.Context, params ipc.IgnoreSetParams) (ipc.IgnoreGetResult, error) {
 	var res ipc.IgnoreGetResult
-	if err := c.Call(ctx, ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
-		Scope:    scope,
-		Patterns: patterns,
-	}, &res); err != nil {
-		return nil, err
-	}
-	return res.Patterns, nil
+	err := c.Call(ctx, ipc.MethodIgnoreSet, params, &res)
+	return res, err
 }
 
 func (c *Client) ListConflicts(ctx context.Context, mappingID, status string) ([]ipc.ConflictInfo, error) {

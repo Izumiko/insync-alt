@@ -18,6 +18,8 @@ type remoteDirNode struct {
 	Children []*remoteDirNode
 }
 
+var mappingIgnoreOptionChoices = []string{"inherit", "enabled", "disabled"}
+
 func renderRulesTab(vs *viewState) {
 	initSnap := vs.snapshot.Peek()
 	initMapID := ""
@@ -39,6 +41,12 @@ func renderRulesTab(vs *viewState) {
 	// Ignore rules state.
 	ignoreScopeIdx := ui.NewSignal(0) // 0 = global, 1 = selected mapping
 	ignoreText := ui.NewSignal("")
+	ignoreGitignoreEnabled := ui.NewSignal(false)
+	ignoreSyncignoreEnabled := ui.NewSignal(false)
+	ignoreGitignorePolicy := ui.NewSignal("inherit")
+	ignoreSyncignorePolicy := ui.NewSignal("inherit")
+	ignoreGlobalGitignore := ui.NewSignal(false)
+	ignoreGlobalSyncignore := ui.NewSignal(false)
 	ignoreDirty := ui.NewSignal(false)
 	ignoreLoading := ui.NewSignal(false)
 	ignoreLoadOK := ui.NewSignal(false)
@@ -154,6 +162,29 @@ func renderRulesTab(vs *viewState) {
 		}()
 	}
 
+	applyIgnoreResult := func(scope string, res ipc.IgnoreGetResult) {
+		ignoreText.Set(strings.Join(res.Patterns, "\n"))
+		ignoreGlobalGitignore.Set(res.GlobalRespectGitignore)
+		ignoreGlobalSyncignore.Set(res.GlobalRespectSyncignore)
+		if scope == "global" {
+			ignoreGitignoreEnabled.Set(res.RespectGitignore == "enabled")
+			ignoreSyncignoreEnabled.Set(res.RespectSyncignore == "enabled")
+		} else {
+			gi := strings.TrimSpace(res.RespectGitignore)
+			if gi == "" {
+				gi = "inherit"
+			}
+			si := strings.TrimSpace(res.RespectSyncignore)
+			if si == "" {
+				si = "inherit"
+			}
+			ignoreGitignorePolicy.Set(gi)
+			ignoreSyncignorePolicy.Set(si)
+		}
+		ignoreDirty.Set(false)
+		ignoreLoadOK.Set(true)
+	}
+
 	loadIgnore := func(c *ui.Context, scope string) {
 		if vs.client == nil || !vs.snapshot.Peek().Connected {
 			ignLoadSeq++
@@ -170,7 +201,7 @@ func renderRulesTab(vs *viewState) {
 		ignoreErr.Set("")
 		ignoreLoadOK.Set(false)
 		go func() {
-			patterns, err := vs.client.GetIgnoreRules(context.Background(), scope)
+			res, err := vs.client.GetIgnoreRules(context.Background(), scope)
 			c.Post(func() {
 				if seq != ignLoadSeq || currentIgnoreScope() != scope {
 					return
@@ -181,9 +212,7 @@ func renderRulesTab(vs *viewState) {
 					vs.setError(err.Error())
 					return
 				}
-				ignoreText.Set(strings.Join(patterns, "\n"))
-				ignoreDirty.Set(false)
-				ignoreLoadOK.Set(true)
+				applyIgnoreResult(scope, res)
 			})
 		}()
 	}
@@ -428,7 +457,7 @@ func renderRulesTab(vs *viewState) {
 							RowLabel(func(n *remoteDirNode) string { return n.Name }).
 							RowHeight(34).
 							Label(func() string { return tr("rules.selective.tree_label") }).
-							Style(s.Height(220), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(6))
+							Style(s.Height(180), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(6))
 					}, func() {
 						ui.Text(func() string {
 							if selectedMappingID.Get() == "" {
@@ -465,10 +494,101 @@ func renderRulesTab(vs *viewState) {
 					})
 				})
 
+				ignoreControlsDisabled := func() bool {
+					return vs.client == nil || !vs.snapshot.Get().Connected || ignoreLoading.Get() || !ignoreLoadOK.Get() || vs.busy.Get()
+				}
+				friendlyIgnoreOption := func(globalOn *ui.Signal[bool]) func(string) string {
+					return func(val string) string {
+						switch val {
+						case "enabled":
+							return tr("rules.ignore.option_enabled")
+						case "disabled":
+							return tr("rules.ignore.option_disabled")
+						default:
+							st := tr("rules.ignore.option_disabled")
+							if globalOn.Get() {
+								st = tr("rules.ignore.option_enabled")
+							}
+							return trf("rules.ignore.option_inherit", map[string]any{"state": st})
+						}
+					}
+				}
+				renderGlobalOption := func(sig *ui.Signal[bool], titleKey, labelKey, descKey string) {
+					ui.Column().Style(listItemStyle, s.Padding(6, 10), s.Gap(2)).Children(func() {
+						ui.Row().Style(rowCenterStyle).Children(func() {
+							ui.Checkbox(sig, "").
+								Label(func() string { return tr(labelKey) }).
+								Disabled(ignoreControlsDisabled).
+								OnChange(func() {
+									ignoreDirty.Set(true)
+								})
+							ui.Text(func() string { return tr(titleKey) }).Style(bodyStrongStyle, s.Grow(1), s.MinWidth(0))
+						})
+						ui.Text(func() string { return tr(descKey) }).Style(smallMutedStyle)
+					})
+				}
+				renderMappingOption := func(policySig *ui.Signal[string], globalSig *ui.Signal[bool], titleKey, labelKey, descKey string) {
+					ui.Column().Style(listItemStyle, s.Padding(6, 10), s.Gap(2)).Children(func() {
+						ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
+							ui.Text(func() string { return tr(titleKey) }).Style(bodyStrongStyle, s.Grow(1), s.MinWidth(0))
+							ui.SelectNamed(policySig, mappingIgnoreOptionChoices, friendlyIgnoreOption(globalSig)).
+								Label(func() string { return tr(labelKey) }).
+								Disabled(ignoreControlsDisabled).
+								OnChange(func() {
+									ignoreDirty.Set(true)
+								})
+						})
+						ui.Text(func() string { return tr(descKey) }).Style(smallMutedStyle)
+					})
+				}
+
+				ui.Show(func() bool {
+					return ignoreScopeIdx.Get() == 0
+				}, func() {
+					ui.Column().Style(sectionStyle).Children(func() {
+						renderGlobalOption(
+							ignoreGitignoreEnabled,
+							"rules.ignore.option_gitignore_title",
+							"rules.ignore.option_gitignore_label",
+							"rules.ignore.option_gitignore_desc",
+						)
+						renderGlobalOption(
+							ignoreSyncignoreEnabled,
+							"rules.ignore.option_syncignore_title",
+							"rules.ignore.option_syncignore_label",
+							"rules.ignore.option_syncignore_desc",
+						)
+					})
+				}, func() {
+					ui.Column().Style(sectionStyle).Children(func() {
+						renderMappingOption(
+							ignoreGitignorePolicy,
+							ignoreGlobalGitignore,
+							"rules.ignore.option_gitignore_title",
+							"rules.ignore.option_gitignore_label",
+							"rules.ignore.option_gitignore_desc",
+						)
+						renderMappingOption(
+							ignoreSyncignorePolicy,
+							ignoreGlobalSyncignore,
+							"rules.ignore.option_syncignore_title",
+							"rules.ignore.option_syncignore_label",
+							"rules.ignore.option_syncignore_desc",
+						)
+					})
+				})
+
+				ui.Text(func() string {
+					if ignoreScopeIdx.Get() == 1 && selectedMappingID.Get() != "" {
+						return tr("rules.ignore.patterns_hint_mapping")
+					}
+					return tr("rules.ignore.patterns_hint_global")
+				}).Style(smallMutedStyle)
+
 				ui.TextArea(ignoreText).
 					Label(func() string { return tr("rules.ignore.patterns_label") }).
 					Placeholder("*.tmp\nnode_modules/\n!important.tmp").
-					Style(s.Width(s.Fill), s.MinHeight(120), s.MaxHeight(240)).
+					Style(s.Width(s.Fill), s.MinHeight(96), s.MaxHeight(220)).
 					OnChange(func() {
 						ignoreDirty.Set(true)
 					})
@@ -492,20 +612,45 @@ func renderRulesTab(vs *viewState) {
 					}).OnClick(func() {
 						loadIgnore(ui.Current(), currentIgnoreScope())
 					})
-					ui.PrimaryButton(func() string { return tr("rules.ignore.save") }).Disabled(func() bool {
-						return vs.client == nil || !vs.snapshot.Get().Connected || ignoreLoading.Get() || !ignoreLoadOK.Get() || vs.busy.Get()
-					}).OnClick(func() {
+					ui.PrimaryButton(func() string { return tr("rules.ignore.save") }).Disabled(ignoreControlsDisabled).OnClick(func() {
 						if vs.client == nil {
 							return
 						}
 						scope := currentIgnoreScope()
 						patterns := parseIgnoreLines(ignoreText.Peek())
+						var giVal, siVal string
+						if scope == "global" {
+							if ignoreGitignoreEnabled.Peek() {
+								giVal = "enabled"
+							} else {
+								giVal = "disabled"
+							}
+							if ignoreSyncignoreEnabled.Peek() {
+								siVal = "enabled"
+							} else {
+								siVal = "disabled"
+							}
+						} else {
+							giVal = ignoreGitignorePolicy.Peek()
+							if giVal == "" {
+								giVal = "inherit"
+							}
+							siVal = ignoreSyncignorePolicy.Peek()
+							if siVal == "" {
+								siVal = "inherit"
+							}
+						}
 						c := ui.Current()
 						ignLoadSeq++
 						saveSeq := ignLoadSeq
 						ignoreErr.Set("")
 						vs.runAsync(c, func(ctx context.Context) error {
-							saved, err := vs.client.SetIgnoreRules(ctx, scope, patterns)
+							saved, err := vs.client.SetIgnoreRules(ctx, ipc.IgnoreSetParams{
+								Scope:             scope,
+								Patterns:          patterns,
+								RespectGitignore:  &giVal,
+								RespectSyncignore: &siVal,
+							})
 							if err != nil {
 								c.Post(func() {
 									if saveSeq != ignLoadSeq || currentIgnoreScope() != scope {
@@ -519,9 +664,7 @@ func renderRulesTab(vs *viewState) {
 								if saveSeq != ignLoadSeq || currentIgnoreScope() != scope {
 									return
 								}
-								ignoreText.Set(strings.Join(saved, "\n"))
-								ignoreDirty.Set(false)
-								ignoreLoadOK.Set(true)
+								applyIgnoreResult(scope, saved)
 							})
 							return nil
 						}, func() {

@@ -79,6 +79,7 @@ type mappingActor struct {
 	remoteMu       sync.Mutex
 	remote         backend.RemoteStore
 	watch          *watcher.Watcher
+	lastMatcher    *ignore.Matcher
 	unsyncWarnings map[string]string
 	initialState   string
 	initialErr     string
@@ -345,7 +346,7 @@ func (c *Coordinator) buildActor(
 		}
 	}
 
-	matcher, err := c.buildIgnoreMatcher(dbCtx, m.ID)
+	matcher, err := c.buildIgnoreMatcher(dbCtx, m.ID, m.LocalRoot)
 	if err != nil {
 		actorCancel()
 		return nil, nil, fmt.Errorf("engine: build ignore matcher for mapping %q: %w", m.ID, err)
@@ -369,6 +370,7 @@ func (c *Coordinator) buildActor(
 		remoteRoot:     normalizeRemoteRoot(m.RemoteRoot),
 		remote:         remote,
 		watch:          w,
+		lastMatcher:    matcher,
 		unsyncWarnings: make(map[string]string),
 		initialState:   initialState,
 		initialErr:     initialErr,
@@ -917,7 +919,7 @@ func (c *Coordinator) persistRestingMappingStatus(ctx context.Context, mapping s
 	_ = c.store.UpdateMappingStatus(ctx, mapping.ID, st)
 }
 
-func (c *Coordinator) buildIgnoreMatcher(ctx context.Context, mappingID string) (*ignore.Matcher, error) {
+func (c *Coordinator) buildIgnoreMatcher(ctx context.Context, mappingID, localRoot string) (*ignore.Matcher, error) {
 	globalRules, err := c.store.ListIgnoreRules(ctx, state.ScopeGlobal)
 	if err != nil {
 		return nil, err
@@ -926,14 +928,25 @@ func (c *Coordinator) buildIgnoreMatcher(ctx context.Context, mappingID string) 
 	if err != nil {
 		return nil, err
 	}
-	lines := make([]string, 0, len(globalRules)+len(mappingRules))
+	respectGitignore, respectSyncignore, err := c.store.ResolveIgnoreOptions(ctx, mappingID)
+	if err != nil {
+		return nil, err
+	}
+	globalLines := make([]string, 0, len(globalRules))
 	for _, r := range globalRules {
-		lines = append(lines, r.Pattern)
+		globalLines = append(globalLines, r.Pattern)
 	}
+	mappingLines := make([]string, 0, len(mappingRules))
 	for _, r := range mappingRules {
-		lines = append(lines, r.Pattern)
+		mappingLines = append(mappingLines, r.Pattern)
 	}
-	return ignore.NewMatcher(lines)
+	return ignore.LoadMatcher(ctx, localRoot, ignore.Options{
+		GlobalRules:       globalLines,
+		MappingRules:      mappingLines,
+		RespectGitignore:  respectGitignore,
+		RespectSyncignore: respectSyncignore,
+		CaseInsensitive:   c.caseInsensitiveFS,
+	})
 }
 
 func (c *Coordinator) resolveConflictPolicy(ctx context.Context, m state.Mapping) (string, error) {
@@ -963,7 +976,7 @@ func (a *mappingActor) enqueueTrigger() {
 func (a *mappingActor) enqueueWatchTrigger(ev watcher.Event) {
 	a.triggerMu.Lock()
 	if !a.pendingForceTrigger {
-		if ev.RelPath == "" {
+		if ev.RelPath == "" || ignore.IsControlFileName(path.Base(ev.RelPath), a.coord.caseInsensitiveFS) {
 			a.pendingForceTrigger = true
 			a.pendingWatchEvents = nil
 		} else {
@@ -1367,9 +1380,15 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 	if err != nil {
 		return a.failPass(runCtx, m, triggerMode, err)
 	}
-	matcher, err := a.coord.buildIgnoreMatcher(passCtx, m.ID)
+	matcher, err := a.coord.buildIgnoreMatcher(passCtx, m.ID, m.LocalRoot)
 	if err != nil {
 		return a.failPass(runCtx, m, triggerMode, err)
+	}
+	if a.watch != nil && !a.lastMatcher.Equal(matcher) {
+		if err := a.watch.UpdateMatcher(passCtx, matcher); err != nil {
+			return a.failPass(runCtx, m, triggerMode, err)
+		}
+		a.lastMatcher = matcher
 	}
 	selectiveRules, err := a.coord.store.ListSelectiveRules(passCtx, m.ID)
 	if err != nil {
@@ -1387,6 +1406,9 @@ func (a *mappingActor) runSinglePass(runCtx context.Context, triggerMode string)
 	localEntries, warnings, err := watcher.ScanLocalTree(passCtx, m.LocalRoot, matcher)
 	if err != nil {
 		return a.failPass(runCtx, m, triggerMode, err)
+	}
+	if hasStaleControlFiles(matcher, localEntries, a.coord.caseInsensitiveFS) {
+		return true, nil
 	}
 	for _, w := range warnings {
 		msg := w.Reason
@@ -1570,7 +1592,7 @@ func (a *mappingActor) resolveConflict(ctx context.Context, conflictID, resoluti
 	if err := a.coord.batchWriter.Flush(ctx); err != nil {
 		return err
 	}
-	matcher, err := a.coord.buildIgnoreMatcher(ctx, m.ID)
+	matcher, err := a.coord.buildIgnoreMatcher(ctx, m.ID, m.LocalRoot)
 	if err != nil {
 		return err
 	}
@@ -2236,6 +2258,33 @@ func hasMutationActions(actions []planner.Action) bool {
 			planner.Upload, planner.Download,
 			planner.DeleteLocal, planner.DeleteRemote:
 			return true
+		}
+	}
+	return false
+}
+
+func hasStaleControlFiles(matcher *ignore.Matcher, entries []watcher.LocalEntry, caseInsensitive bool) bool {
+	if matcher == nil || (!matcher.RespectGitignore() && !matcher.RespectSyncignore()) {
+		return false
+	}
+	matchName := func(a, b string) bool {
+		if caseInsensitive {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+	for _, e := range entries {
+		if e.IsDir {
+			continue
+		}
+		base := path.Base(e.RelPath)
+		if matcher.RespectSyncignore() && matchName(base, ignore.SyncignoreFileName) {
+			return true
+		}
+		if matcher.RespectGitignore() && matchName(base, ignore.GitignoreFileName) {
+			if !matcher.IsFreshGitignore(e.RelPath, e.Size, toUnixNano(e.ModTime)) {
+				return true
+			}
 		}
 	}
 	return false

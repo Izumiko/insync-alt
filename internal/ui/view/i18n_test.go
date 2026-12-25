@@ -132,7 +132,12 @@ func TestLocaleSwitchInDashboardFlyoutAndTray(t *testing.T) {
 		case ipc.MethodSelectiveSyncGet:
 			return ipc.SelectiveSyncGetResult{MappingID: "map-1"}, nil
 		case ipc.MethodIgnoreGet:
-			return ipc.IgnoreGetResult{Scope: "global", Patterns: []string{"*.tmp"}}, nil
+			return ipc.IgnoreGetResult{
+				Scope:             "global",
+				Patterns:          []string{"*.tmp"},
+				RespectGitignore:  "disabled",
+				RespectSyncignore: "disabled",
+			}, nil
 		default:
 			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
 		}
@@ -226,8 +231,17 @@ func TestLocaleSwitchInDashboardFlyoutAndTray(t *testing.T) {
 	}
 	waitUntil(t, 2*time.Second, "rules tab Chinese loaded", func() bool {
 		tt.Frame()
-		return tt.HasText("选择性同步") && tt.HasText("忽略规则") && tt.HasText("全局")
+		return tt.HasText("选择性同步") && tt.HasText("忽略规则") && tt.HasText("全局") &&
+			tt.HasText("解析 .gitignore 文件") && tt.HasText("存在 .syncignore 时忽略该文件夹")
 	})
+	for _, want := range []string{
+		"读取同步目录及各级子目录中的 .gitignore，按其中的规则忽略匹配的文件和目录（.gitignore 本身仍会同步，不会删除已有文件）。",
+		"如果任意文件夹中包含 .syncignore 文件，同步时将跳过整个该文件夹及其所有内容（不会删除已有文件）。",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected Chinese ignore description %q; texts=%v", want, tt.Texts())
+		}
+	}
 
 	if err := tt.Click("冲突与日志"); err != nil {
 		t.Fatalf("click Conflicts tab in Chinese: %v", err)
@@ -296,7 +310,7 @@ func TestLocaleSwitchInDashboardFlyoutAndTray(t *testing.T) {
 	if ow := tt.OwnedWrites(); len(ow) > 0 {
 		t.Fatalf("owned writes detected: %v", ow)
 	}
-	if slices.Contains(tt.Texts(), "冲突中心") {
+	if slices.Contains(tt.Texts(), "冲突中心") || slices.Contains(tt.Texts(), "解析 .gitignore 文件") {
 		t.Fatalf("Chinese text leaked after switching back to English: %v", tt.Texts())
 	}
 }

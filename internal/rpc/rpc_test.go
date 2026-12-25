@@ -894,29 +894,75 @@ func TestRPC_MappingsSelectiveIgnoreAndRemoteTree(t *testing.T) {
 		t.Fatalf("selective_sync.get = %+v", selGet)
 	}
 
-	// ignore.set / get (global & mapping scope hot-reload)
+	// ignore.set / get (global & mapping scope hot-reload + ignore options)
+	inheritVal := state.IgnoreOptionInherit
+	h.expectRPCCode(ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
+		Scope:            state.ScopeGlobal,
+		RespectGitignore: &inheritVal,
+	}, ipc.CodeInvalidParams)
+
+	enabledVal := state.IgnoreOptionEnabled
+	disabledVal := state.IgnoreOptionDisabled
 	var igGlobal ipc.IgnoreGetResult
 	h.mustCall(ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
-		Scope:    state.ScopeGlobal,
-		Patterns: []string{"*.globignore"},
+		Scope:            state.ScopeGlobal,
+		Patterns:         []string{"*.globignore"},
+		RespectGitignore: &enabledVal,
 	}, &igGlobal)
 	var igGlobalGet ipc.IgnoreGetResult
 	h.mustCall(ipc.MethodIgnoreGet, ipc.IgnoreGetParams{Scope: state.ScopeGlobal}, &igGlobalGet)
-	if len(igGlobalGet.Patterns) != 1 || igGlobalGet.Patterns[0] != "*.globignore" {
+	if len(igGlobalGet.Patterns) != 1 || igGlobalGet.Patterns[0] != "*.globignore" ||
+		igGlobalGet.RespectGitignore != state.IgnoreOptionEnabled ||
+		igGlobalGet.RespectSyncignore != state.IgnoreOptionDisabled ||
+		!igGlobalGet.GlobalRespectGitignore || igGlobalGet.GlobalRespectSyncignore ||
+		!igGlobalGet.EffectiveRespectGitignore || igGlobalGet.EffectiveRespectSyncignore {
 		t.Fatalf("ignore.get global = %+v", igGlobalGet)
 	}
 
 	h.mustCall(ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
-		Scope:    mp.ID,
-		Patterns: []string{"*.mapignore"},
+		Scope:             mp.ID,
+		Patterns:          []string{"*.mapignore"},
+		RespectSyncignore: &enabledVal,
+	}, nil)
+	// Updating only options (Patterns: nil) must preserve existing patterns.
+	h.mustCall(ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
+		Scope:            mp.ID,
+		RespectGitignore: &disabledVal,
 	}, nil)
 	var igMapGet ipc.IgnoreGetResult
 	h.mustCall(ipc.MethodIgnoreGet, ipc.IgnoreGetParams{Scope: mp.ID}, &igMapGet)
-	if len(igMapGet.Patterns) != 1 || igMapGet.Patterns[0] != "*.mapignore" {
+	if len(igMapGet.Patterns) != 1 || igMapGet.Patterns[0] != "*.mapignore" ||
+		igMapGet.RespectGitignore != state.IgnoreOptionDisabled ||
+		igMapGet.RespectSyncignore != state.IgnoreOptionEnabled ||
+		!igMapGet.GlobalRespectGitignore || igMapGet.GlobalRespectSyncignore ||
+		igMapGet.EffectiveRespectGitignore || !igMapGet.EffectiveRespectSyncignore {
 		t.Fatalf("ignore.get mapping = %+v", igMapGet)
 	}
 
-	// Verify ignored files are not uploaded after hot-reload while normal files sync.
+	// Re-enable mapping gitignore inheritance so hot-reload uses .gitignore and .syncignore.
+	h.mustCall(ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
+		Scope:            mp.ID,
+		RespectGitignore: &inheritVal,
+	}, nil)
+	// Drain the ReloadMapping startup pass before writing local control/test files.
+	h.mustCall(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil)
+
+	// Verify ignored files (.globignore, .mapignore, .gitignore rules, and .syncignore folders) are not uploaded.
+	if err := os.WriteFile(filepath.Join(rootDir, ".gitignore"), []byte("*.giignore\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile .gitignore: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "skip.giignore"), []byte("gi"), 0o644); err != nil {
+		t.Fatalf("WriteFile skip.giignore: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(rootDir, "si_folder"), 0o755); err != nil {
+		t.Fatalf("MkdirAll si_folder: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "si_folder", ".syncignore"), nil, 0o644); err != nil {
+		t.Fatalf("WriteFile .syncignore: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "si_folder", "hidden.txt"), []byte("si"), 0o644); err != nil {
+		t.Fatalf("WriteFile hidden.txt: %v", err)
+	}
 	if err := os.WriteFile(filepath.Join(rootDir, "skip.globignore"), []byte("g"), 0o644); err != nil {
 		t.Fatalf("WriteFile globignore: %v", err)
 	}
@@ -930,11 +976,10 @@ func TestRPC_MappingsSelectiveIgnoreAndRemoteTree(t *testing.T) {
 	if data, ok := dav.readFile("docs/keep.txt"); !ok || string(data) != "kept" {
 		t.Fatalf("docs/keep.txt = (%q, %v), want kept", string(data), ok)
 	}
-	if _, ok := dav.readFile("docs/skip.globignore"); ok {
-		t.Fatalf("skip.globignore should have been ignored")
-	}
-	if _, ok := dav.readFile("docs/skip.mapignore"); ok {
-		t.Fatalf("skip.mapignore should have been ignored")
+	for _, abs := range []string{"docs/skip.globignore", "docs/skip.mapignore", "docs/skip.giignore", "docs/si_folder/hidden.txt", "docs/si_folder/.syncignore"} {
+		if _, ok := dav.readFile(abs); ok {
+			t.Fatalf("%s should have been ignored", abs)
+		}
 	}
 	// Selective exclude prevented docs/sub/b.txt from downloading.
 	if _, err := os.Stat(filepath.Join(rootDir, "sub", "b.txt")); !errors.Is(err, os.ErrNotExist) {

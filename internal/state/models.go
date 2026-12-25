@@ -31,6 +31,11 @@ const (
 	// Ignore rule scope for global rules.
 	ScopeGlobal = "global"
 
+	// Ignore option states.
+	IgnoreOptionInherit  = "inherit"
+	IgnoreOptionEnabled  = "enabled"
+	IgnoreOptionDisabled = "disabled"
+
 	// Default mapping status.
 	StatusIdle = "idle"
 )
@@ -97,6 +102,13 @@ type IgnoreRule struct {
 	Scope     string
 	Pattern   string
 	SortOrder int
+}
+
+// IgnoreOptions stores per-scope feature toggles for .gitignore parsing and .syncignore folder exclusion.
+type IgnoreOptions struct {
+	Scope             string
+	RespectGitignore  string
+	RespectSyncignore string
 }
 
 // Entry represents a persisted 3-way snapshot item for a mapping.

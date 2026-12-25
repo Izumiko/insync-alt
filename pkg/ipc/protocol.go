@@ -415,16 +415,24 @@ type IgnoreGetParams struct {
 	Scope string `json:"scope"`
 }
 
-// IgnoreGetResult returns ignore patterns for the requested scope.
+// IgnoreGetResult returns ignore patterns and options for the requested scope.
 type IgnoreGetResult struct {
-	Scope    string   `json:"scope"`
-	Patterns []string `json:"patterns"`
+	Scope                      string   `json:"scope"`
+	Patterns                   []string `json:"patterns"`
+	RespectGitignore           string   `json:"respect_gitignore"`
+	RespectSyncignore          string   `json:"respect_syncignore"`
+	GlobalRespectGitignore     bool     `json:"global_respect_gitignore"`
+	GlobalRespectSyncignore    bool     `json:"global_respect_syncignore"`
+	EffectiveRespectGitignore  bool     `json:"effective_respect_gitignore"`
+	EffectiveRespectSyncignore bool     `json:"effective_respect_syncignore"`
 }
 
-// IgnoreSetParams replaces ignore patterns for scope "global" or a mapping ID.
+// IgnoreSetParams replaces ignore patterns and/or options for scope "global" or a mapping ID.
 type IgnoreSetParams struct {
-	Scope    string   `json:"scope"`
-	Patterns []string `json:"patterns"`
+	Scope             string   `json:"scope"`
+	Patterns          []string `json:"patterns"`
+	RespectGitignore  *string  `json:"respect_gitignore,omitempty"`
+	RespectSyncignore *string  `json:"respect_syncignore,omitempty"`
 }
 
 // ConflictInfo describes a queued or resolved sync conflict.

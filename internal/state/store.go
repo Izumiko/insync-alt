@@ -430,6 +430,11 @@ func (s *Store) DeleteAccount(ctx context.Context, id string) error {
 		WHERE scope IN (SELECT id FROM mappings WHERE account_id = ?);`, id); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM ignore_options
+		WHERE scope IN (SELECT id FROM mappings WHERE account_id = ?);`, id); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?;`, id); err != nil {
 		return err
 	}
@@ -733,6 +738,9 @@ func (s *Store) DeleteMapping(ctx context.Context, id string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ignore_rules WHERE scope = ?;`, id); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ignore_options WHERE scope = ?;`, id); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM mappings WHERE id = ?;`, id); err != nil {
 		return err
 	}
@@ -823,36 +831,212 @@ func (s *Store) SetIgnoreRules(ctx context.Context, scope string, rules []Ignore
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := replaceIgnoreRulesTx(ctx, tx, scope, rules); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceIgnoreRulesTx(ctx context.Context, tx *sql.Tx, scope string, rules []IgnoreRule) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ignore_rules WHERE scope = ?;`, scope); err != nil {
 		return err
 	}
-	if len(rules) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO ignore_rules (scope, pattern, sort_order)
-			VALUES (?, ?, ?);`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
+	if len(rules) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO ignore_rules (scope, pattern, sort_order)
+		VALUES (?, ?, ?);`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
 
-		allZeroOrder := true
-		for _, r := range rules {
-			if r.SortOrder != 0 {
-				allZeroOrder = false
-				break
-			}
-		}
-		for i, r := range rules {
-			order := r.SortOrder
-			if allZeroOrder {
-				order = i
-			}
-			if _, err := stmt.ExecContext(ctx, scope, r.Pattern, order); err != nil {
-				return err
-			}
+	allZeroOrder := true
+	for _, r := range rules {
+		if r.SortOrder != 0 {
+			allZeroOrder = false
+			break
 		}
 	}
+	for i, r := range rules {
+		order := r.SortOrder
+		if allZeroOrder {
+			order = i
+		}
+		if _, err := stmt.ExecContext(ctx, scope, r.Pattern, order); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func defaultIgnoreOptionValue(scope string) string {
+	if scope == ScopeGlobal {
+		return IgnoreOptionDisabled
+	}
+	return IgnoreOptionInherit
+}
+
+func normalizeAndValidateIgnoreOptionField(scope, field, raw string) (string, error) {
+	val := strings.ToLower(strings.TrimSpace(raw))
+	if val == "" {
+		return defaultIgnoreOptionValue(scope), nil
+	}
+	switch val {
+	case IgnoreOptionEnabled, IgnoreOptionDisabled:
+		return val, nil
+	case IgnoreOptionInherit:
+		if scope == ScopeGlobal {
+			return "", fmt.Errorf("%w: global ignore option %s cannot be %q", ErrInvalidArgument, field, IgnoreOptionInherit)
+		}
+		return val, nil
+	default:
+		return "", fmt.Errorf("%w: invalid ignore option %s value %q", ErrInvalidArgument, field, raw)
+	}
+}
+
+func normalizeAndValidateIgnoreOptions(opts *IgnoreOptions) error {
+	scope := strings.TrimSpace(opts.Scope)
+	if scope == "" {
+		scope = ScopeGlobal
+	}
+	opts.Scope = scope
+
+	gi, err := normalizeAndValidateIgnoreOptionField(scope, "respect_gitignore", opts.RespectGitignore)
+	if err != nil {
+		return err
+	}
+	si, err := normalizeAndValidateIgnoreOptionField(scope, "respect_syncignore", opts.RespectSyncignore)
+	if err != nil {
+		return err
+	}
+	opts.RespectGitignore = gi
+	opts.RespectSyncignore = si
+	return nil
+}
+
+func upsertIgnoreOptionsTx(ctx context.Context, tx *sql.Tx, opts IgnoreOptions) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO ignore_options (scope, respect_gitignore, respect_syncignore)
+		VALUES (?, ?, ?)
+		ON CONFLICT(scope) DO UPDATE SET
+			respect_gitignore = excluded.respect_gitignore,
+			respect_syncignore = excluded.respect_syncignore;`,
+		opts.Scope, opts.RespectGitignore, opts.RespectSyncignore,
+	)
+	return err
+}
+
+// GetIgnoreOptions returns the stored ignore options for scope ("global" or mappingID),
+// falling back to defaults when no row exists.
+func (s *Store) GetIgnoreOptions(ctx context.Context, scope string) (IgnoreOptions, error) {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		scope = ScopeGlobal
+	}
+	def := defaultIgnoreOptionValue(scope)
+	opts := IgnoreOptions{
+		Scope:             scope,
+		RespectGitignore:  def,
+		RespectSyncignore: def,
+	}
+	var gi, si string
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT respect_gitignore, respect_syncignore
+		FROM ignore_options
+		WHERE scope = ?;`, scope).Scan(&gi, &si)
+	if errors.Is(err, sql.ErrNoRows) {
+		return opts, nil
+	}
+	if err != nil {
+		return IgnoreOptions{}, err
+	}
+	opts.RespectGitignore = gi
+	opts.RespectSyncignore = si
+	if err := normalizeAndValidateIgnoreOptions(&opts); err != nil {
+		return IgnoreOptions{}, err
+	}
+	return opts, nil
+}
+
+// SetIgnoreOptions validates and persists ignore options for scope.
+func (s *Store) SetIgnoreOptions(ctx context.Context, opts IgnoreOptions) error {
+	if err := normalizeAndValidateIgnoreOptions(&opts); err != nil {
+		return err
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := upsertIgnoreOptionsTx(ctx, tx, opts); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// SetIgnoreConfig atomically updates ignore options and optionally replaces ignore rules for scope.
+func (s *Store) SetIgnoreConfig(ctx context.Context, scope string, rules []IgnoreRule, updateRules bool, opts IgnoreOptions) error {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		scope = ScopeGlobal
+	}
+	opts.Scope = scope
+	if err := normalizeAndValidateIgnoreOptions(&opts); err != nil {
+		return err
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if updateRules {
+		if err := replaceIgnoreRulesTx(ctx, tx, scope, rules); err != nil {
+			return err
+		}
+	}
+	if err := upsertIgnoreOptionsTx(ctx, tx, opts); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ResolveIgnoreOptions resolves effective boolean ignore options for mappingID by combining
+// global defaults with mapping-level overrides.
+func (s *Store) ResolveIgnoreOptions(ctx context.Context, mappingID string) (respectGitignore, respectSyncignore bool, err error) {
+	globalOpts, err := s.GetIgnoreOptions(ctx, ScopeGlobal)
+	if err != nil {
+		return false, false, err
+	}
+	respectGitignore = globalOpts.RespectGitignore == IgnoreOptionEnabled
+	respectSyncignore = globalOpts.RespectSyncignore == IgnoreOptionEnabled
+
+	mappingID = strings.TrimSpace(mappingID)
+	if mappingID == "" || mappingID == ScopeGlobal {
+		return respectGitignore, respectSyncignore, nil
+	}
+
+	mapOpts, err := s.GetIgnoreOptions(ctx, mappingID)
+	if err != nil {
+		return false, false, err
+	}
+	switch mapOpts.RespectGitignore {
+	case IgnoreOptionEnabled:
+		respectGitignore = true
+	case IgnoreOptionDisabled:
+		respectGitignore = false
+	}
+	switch mapOpts.RespectSyncignore {
+	case IgnoreOptionEnabled:
+		respectSyncignore = true
+	case IgnoreOptionDisabled:
+		respectSyncignore = false
+	}
+	return respectGitignore, respectSyncignore, nil
 }
 
 // ListIgnoreRules returns ignore rules for scope in order.

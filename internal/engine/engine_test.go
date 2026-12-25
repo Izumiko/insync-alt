@@ -2471,3 +2471,196 @@ func TestEngine_ChangeNotifyScopedToRemoteRoot_And_BulkDownloadNoRescan(t *testi
 		assertModTimeEqualSec(t, filepath.Join(mp.LocalRoot, "dir-00", "file-000.txt"), oldTime)
 	})
 }
+
+func TestEngine_GitignoreAndSyncignoreOptions(t *testing.T) {
+	t.Run("respect_gitignore ignores matching files/dirs dynamically and respects mapping override", func(t *testing.T) {
+		h := newTestHarness(t)
+		acct, mp1, drv1 := h.createAccountAndMapping("acc-gi", "map-gi-inherit", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+		localRoot2 := filepath.Join(t.TempDir(), "map-gi-disabled")
+		if err := os.MkdirAll(localRoot2, 0o755); err != nil {
+			t.Fatalf("MkdirAll(localRoot2): %v", err)
+		}
+		mp2, err := h.store.CreateMapping(h.ctx, state.Mapping{
+			ID:             "map-gi-disabled",
+			AccountID:      acct.ID,
+			LocalRoot:      localRoot2,
+			RemoteRoot:     "",
+			Mode:           state.ModeTwoWay,
+			ConflictPolicy: state.PolicyQueue,
+		})
+		if err != nil {
+			t.Fatalf("CreateMapping(mp2): %v", err)
+		}
+		drv2 := mockdrive.New(defaultCaps())
+		h.setRemoteStore(mp2.ID, drv2)
+
+		if err := h.store.SetIgnoreOptions(h.ctx, state.IgnoreOptions{
+			Scope:             state.ScopeGlobal,
+			RespectGitignore:  state.IgnoreOptionEnabled,
+			RespectSyncignore: state.IgnoreOptionDisabled,
+		}); err != nil {
+			t.Fatalf("SetIgnoreOptions(global): %v", err)
+		}
+		if err := h.store.SetIgnoreOptions(h.ctx, state.IgnoreOptions{
+			Scope:             mp2.ID,
+			RespectGitignore:  state.IgnoreOptionDisabled,
+			RespectSyncignore: state.IgnoreOptionInherit,
+		}); err != nil {
+			t.Fatalf("SetIgnoreOptions(mp2): %v", err)
+		}
+
+		// Mapping 1 (inherits global enabled): root + nested .gitignore.
+		writeLocalFile(t, mp1.LocalRoot, ".gitignore", "*.log\nbuild/\n")
+		writeLocalFile(t, mp1.LocalRoot, "app.log", "ignored log")
+		writeLocalFile(t, mp1.LocalRoot, "keep.txt", "keep")
+		writeLocalFile(t, mp1.LocalRoot, "build/out.bin", "ignored bin")
+		writeLocalFile(t, mp1.LocalRoot, "sub/.gitignore", "!keep.log\n*.tmp2\n")
+		writeLocalFile(t, mp1.LocalRoot, "sub/keep.log", "re-included")
+		writeLocalFile(t, mp1.LocalRoot, "sub/a.tmp2", "ignored in sub")
+
+		// Mapping 2 (explicitly disabled): .gitignore rules are not applied.
+		writeLocalFile(t, mp2.LocalRoot, ".gitignore", "*.log\n")
+		writeLocalFile(t, mp2.LocalRoot, "app.log", "uploaded when disabled")
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+
+		waitForState(t, coord, mp1.ID, engine.StateIdle, 10*time.Second)
+		waitForState(t, coord, mp2.ID, engine.StateIdle, 10*time.Second)
+
+		// mp1 synced .gitignore files, keep.txt, sub/keep.log; skipped app.log, build/*, sub/a.tmp2.
+		for _, wantPresent := range []string{".gitignore", "keep.txt", "sub/.gitignore", "sub/keep.log"} {
+			if _, ok := readRemoteBytes(t, drv1, wantPresent); !ok {
+				t.Fatalf("expected %q uploaded on mp1", wantPresent)
+			}
+		}
+		for _, wantAbsent := range []string{"app.log", "build/out.bin", "sub/a.tmp2"} {
+			if _, ok := readRemoteBytes(t, drv1, wantAbsent); ok {
+				t.Fatalf("expected ignored %q NOT uploaded on mp1", wantAbsent)
+			}
+		}
+		// mp2 uploaded app.log because respect_gitignore=disabled.
+		if _, ok := readRemoteBytes(t, drv2, "app.log"); !ok {
+			t.Fatalf("expected app.log uploaded on mp2 when respect_gitignore=disabled")
+		}
+
+		// Edit root .gitignore on mp1 to remove build/ -> build/out.bin dynamically syncs.
+		writeLocalFile(t, mp1.LocalRoot, ".gitignore", "*.log\n")
+		waitUntil(t, 5*time.Second, "build/out.bin uploaded after .gitignore edit", func() bool {
+			b, ok := readRemoteBytes(t, drv1, "build/out.bin")
+			return ok && string(b) == "ignored bin"
+		})
+	})
+
+	t.Run("respect_syncignore skips marked folder without deleting existing files and unlocks on removal", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-si", "map-si", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+		if err := h.store.SetIgnoreOptions(h.ctx, state.IgnoreOptions{
+			Scope:             mp.ID,
+			RespectGitignore:  state.IgnoreOptionInherit,
+			RespectSyncignore: state.IgnoreOptionEnabled,
+		}); err != nil {
+			t.Fatalf("SetIgnoreOptions: %v", err)
+		}
+
+		// Initially synced folder + pre-marked .syncignore folder.
+		writeLocalFile(t, mp.LocalRoot, "shared/synced.txt", "v1")
+		writeLocalFile(t, mp.LocalRoot, "private/.syncignore", "")
+		writeLocalFile(t, mp.LocalRoot, "private/local_only.txt", "secret")
+
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if _, ok := readRemoteBytes(t, drv, "shared/synced.txt"); !ok {
+			t.Fatal("expected shared/synced.txt uploaded")
+		}
+		if _, ok := readRemoteBytes(t, drv, "private/local_only.txt"); ok {
+			t.Fatal("expected private/local_only.txt NOT uploaded")
+		}
+		if _, ok := readRemoteBytes(t, drv, "private/.syncignore"); ok {
+			t.Fatal("expected private/.syncignore NOT uploaded")
+		}
+
+		// Add .syncignore to already-synced "shared/" and add a remote file there:
+		// neither local nor remote files should be deleted or downloaded.
+		writeLocalFile(t, mp.LocalRoot, "shared/.syncignore", "")
+		waitUntil(t, 5*time.Second, "shared/ synced pass settles after adding .syncignore", func() bool {
+			return coord.MappingState(mp.ID) == engine.StateIdle
+		})
+		if _, err := drv.SimulateEdit("shared/remote_new.txt", []byte("remote"), time.Now().UTC()); err != nil {
+			t.Fatalf("SimulateEdit(shared/remote_new.txt): %v", err)
+		}
+		time.Sleep(250 * time.Millisecond)
+		if _, ok := readRemoteBytes(t, drv, "shared/synced.txt"); !ok {
+			t.Fatal("expected existing remote shared/synced.txt preserved")
+		}
+		if content, ok := readLocalFile(t, mp.LocalRoot, "shared/synced.txt"); !ok || content != "v1" {
+			t.Fatalf("expected existing local shared/synced.txt preserved, got (%q, %v)", content, ok)
+		}
+		if _, ok := readLocalFile(t, mp.LocalRoot, "shared/remote_new.txt"); ok {
+			t.Fatal("expected shared/remote_new.txt NOT downloaded while shared/.syncignore exists")
+		}
+
+		// Removing private/.syncignore via disk delete dynamically unlocks and uploads private/local_only.txt.
+		if err := os.Remove(filepath.Join(mp.LocalRoot, "private", ".syncignore")); err != nil {
+			t.Fatalf("Remove(private/.syncignore): %v", err)
+		}
+		waitUntil(t, 5*time.Second, "private/local_only.txt uploaded after .syncignore removed", func() bool {
+			b, ok := readRemoteBytes(t, drv, "private/local_only.txt")
+			return ok && string(b) == "secret"
+		})
+	})
+
+	t.Run("selective exclude protects local folder containing .syncignore or .gitignore-ignored file", func(t *testing.T) {
+		h := newTestHarness(t)
+		_, mp, drv := h.createAccountAndMapping("acc-sel-si", "map-sel-si", state.ModeTwoWay, state.PolicyQueue, false, defaultCaps())
+
+		if err := h.store.SetIgnoreOptions(h.ctx, state.IgnoreOptions{
+			Scope:             mp.ID,
+			RespectGitignore:  state.IgnoreOptionEnabled,
+			RespectSyncignore: state.IgnoreOptionEnabled,
+		}); err != nil {
+			t.Fatalf("SetIgnoreOptions: %v", err)
+		}
+
+		writeLocalFile(t, mp.LocalRoot, "work/clean.txt", "clean")
+		coord := h.newCoordinator()
+		if err := coord.Start(h.ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = coord.Stop(context.Background()) }()
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if _, ok := readRemoteBytes(t, drv, "work/clean.txt"); !ok {
+			t.Fatal("expected work/clean.txt initially uploaded")
+		}
+
+		// Add .syncignore inside work/sub and exclude work via selective sync.
+		writeLocalFile(t, mp.LocalRoot, "work/sub/.syncignore", "")
+		if err := h.store.SetSelectiveRules(h.ctx, mp.ID, []state.SelectiveRule{
+			{RelPath: "work", Rule: state.SelectiveExclude},
+		}); err != nil {
+			t.Fatalf("SetSelectiveRules: %v", err)
+		}
+		if err := coord.TriggerScan(h.ctx, mp.ID); err != nil {
+			t.Fatalf("TriggerScan: %v", err)
+		}
+		waitForState(t, coord, mp.ID, engine.StateIdle, 10*time.Second)
+
+		if _, ok := readLocalFile(t, mp.LocalRoot, "work/sub/.syncignore"); !ok {
+			t.Fatal("expected work/sub/.syncignore preserved locally")
+		}
+		if _, ok := readLocalFile(t, mp.LocalRoot, "work/clean.txt"); !ok {
+			t.Fatal("expected work/clean.txt preserved locally due to protected .syncignore subtree")
+		}
+	})
+}

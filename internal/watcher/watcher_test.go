@@ -1462,3 +1462,227 @@ func TestWatcher_PreExistingFileRenameEmitsEventRename(t *testing.T) {
 		t.Fatalf("got event %+v, want EventRename from existing.txt -> renamed.txt", ev)
 	}
 }
+
+func TestScanAndWatch_GitignoreAndSyncignore(t *testing.T) {
+	t.Run("ScanLocalTree handles .gitignore and root/subdir .syncignore", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*.log\nignored/\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(.gitignore): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "app.log"), []byte("log"), 0o644); err != nil {
+			t.Fatalf("WriteFile(app.log): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("ok"), 0o644); err != nil {
+			t.Fatalf("WriteFile(keep.txt): %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "ignored"), 0o755); err != nil {
+			t.Fatalf("MkdirAll(ignored): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "ignored", "x.txt"), []byte("x"), 0o644); err != nil {
+			t.Fatalf("WriteFile(ignored/x.txt): %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "locked"), 0o755); err != nil {
+			t.Fatalf("MkdirAll(locked): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "locked", ".syncignore"), nil, 0o644); err != nil {
+			t.Fatalf("WriteFile(.syncignore): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "locked", "secret.txt"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile(secret.txt): %v", err)
+		}
+
+		matcher, err := ignore.LoadMatcher(context.Background(), root, ignore.Options{
+			RespectGitignore:  true,
+			RespectSyncignore: true,
+		})
+		if err != nil {
+			t.Fatalf("LoadMatcher: %v", err)
+		}
+		entries, warnings, err := ScanLocalTree(context.Background(), root, matcher)
+		if err != nil {
+			t.Fatalf("ScanLocalTree: %v", err)
+		}
+		if len(warnings) != 0 {
+			t.Fatalf("unexpected warnings: %+v", warnings)
+		}
+		var rels []string
+		for _, e := range entries {
+			rels = append(rels, e.RelPath)
+		}
+		if len(rels) != 2 || rels[0] != ".gitignore" || rels[1] != "keep.txt" {
+			t.Fatalf("ScanLocalTree rels = %v, want [.gitignore keep.txt]", rels)
+		}
+
+		// Root .syncignore excludes everything.
+		if err := os.WriteFile(filepath.Join(root, ".syncignore"), nil, 0o644); err != nil {
+			t.Fatalf("WriteFile(root .syncignore): %v", err)
+		}
+		rootMatcher, err := ignore.LoadMatcher(context.Background(), root, ignore.Options{
+			RespectGitignore:  true,
+			RespectSyncignore: true,
+		})
+		if err != nil {
+			t.Fatalf("LoadMatcher(root): %v", err)
+		}
+		entries, _, err = ScanLocalTree(context.Background(), root, rootMatcher)
+		if err != nil {
+			t.Fatalf("ScanLocalTree(root .syncignore): %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected 0 entries with root .syncignore, got %+v", entries)
+		}
+	})
+
+	t.Run("Watcher shallow-watches .syncignore dir and updates watches dynamically", func(t *testing.T) {
+		root := t.TempDir()
+		lockedDir := filepath.Join(root, "locked")
+		lockedSub := filepath.Join(lockedDir, "sub")
+		if err := os.MkdirAll(lockedSub, 0o755); err != nil {
+			t.Fatalf("MkdirAll(locked/sub): %v", err)
+		}
+		syncignorePath := filepath.Join(lockedDir, ".syncignore")
+		if err := os.WriteFile(syncignorePath, nil, 0o644); err != nil {
+			t.Fatalf("WriteFile(.syncignore): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedSub, "old.txt"), []byte("old"), 0o644); err != nil {
+			t.Fatalf("WriteFile(old.txt): %v", err)
+		}
+
+		opts := ignore.Options{
+			RespectGitignore:  true,
+			RespectSyncignore: true,
+			CaseInsensitive:   runtime.GOOS == "windows",
+		}
+		matcher, err := ignore.LoadMatcher(context.Background(), root, opts)
+		if err != nil {
+			t.Fatalf("LoadMatcher: %v", err)
+		}
+
+		w, err := New(root, matcher, 50*time.Millisecond)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := w.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		// Regular edits inside locked/ and locked/sub/ must emit ZERO events.
+		if err := os.WriteFile(filepath.Join(lockedDir, "inside.txt"), []byte("ignored"), 0o644); err != nil {
+			t.Fatalf("WriteFile(inside.txt): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedSub, "nested.txt"), []byte("ignored"), 0o644); err != nil {
+			t.Fatalf("WriteFile(nested.txt): %v", err)
+		}
+		if evs := collectEventsFor(w.Events(), 200*time.Millisecond); len(evs) != 0 {
+			t.Fatalf("expected zero events inside .syncignore dir, got %+v", evs)
+		}
+
+		// Removing locked/.syncignore must emit EventDelete for locked/.syncignore.
+		if err := os.Remove(syncignorePath); err != nil {
+			t.Fatalf("Remove(.syncignore): %v", err)
+		}
+		ev, _ := waitForMatchingEvent(t, w.Events(), 3*time.Second, func(e Event) bool {
+			return e.RelPath == "locked/.syncignore" && e.Kind == EventDelete
+		})
+		if ev.IsDir {
+			t.Fatalf("expected non-dir EventDelete for locked/.syncignore, got %+v", ev)
+		}
+
+		// UpdateMatcher with reloaded rules attaches watches to locked/ and locked/sub/.
+		nextMatcher, err := ignore.LoadMatcher(context.Background(), root, opts)
+		if err != nil {
+			t.Fatalf("LoadMatcher(after delete): %v", err)
+		}
+		if err := w.UpdateMatcher(ctx, nextMatcher); err != nil {
+			t.Fatalf("UpdateMatcher: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedSub, "unignored.txt"), []byte("now synced"), 0o644); err != nil {
+			t.Fatalf("WriteFile(unignored.txt): %v", err)
+		}
+		waitForMatchingEvent(t, w.Events(), 3*time.Second, func(e Event) bool {
+			return e.RelPath == "locked/sub/unignored.txt" && e.Kind == EventCreate
+		})
+
+		// Re-add .syncignore and call UpdateMatcher: child watches must be dropped again.
+		if err := os.WriteFile(syncignorePath, nil, 0o644); err != nil {
+			t.Fatalf("WriteFile(re-add .syncignore): %v", err)
+		}
+		waitForMatchingEvent(t, w.Events(), 3*time.Second, func(e Event) bool {
+			return e.RelPath == "locked/.syncignore" && e.Kind == EventCreate
+		})
+		reloadedMatcher, err := ignore.LoadMatcher(context.Background(), root, opts)
+		if err != nil {
+			t.Fatalf("LoadMatcher(re-add): %v", err)
+		}
+		if err := w.UpdateMatcher(ctx, reloadedMatcher); err != nil {
+			t.Fatalf("UpdateMatcher(re-add): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedSub, "ignored_again.txt"), []byte("skip"), 0o644); err != nil {
+			t.Fatalf("WriteFile(ignored_again.txt): %v", err)
+		}
+		if evs := collectEventsFor(w.Events(), 200*time.Millisecond); len(evs) != 0 {
+			t.Fatalf("expected zero events after re-adding .syncignore, got %+v", evs)
+		}
+	})
+
+	t.Run("UpdateMatcher re-attaches watches when .gitignore rule removed", func(t *testing.T) {
+		root := t.TempDir()
+		giPath := filepath.Join(root, ".gitignore")
+		if err := os.WriteFile(giPath, []byte("gen/\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(.gitignore): %v", err)
+		}
+		genDir := filepath.Join(root, "gen")
+		if err := os.MkdirAll(genDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(gen): %v", err)
+		}
+
+		opts := ignore.Options{
+			RespectGitignore: true,
+			CaseInsensitive:  runtime.GOOS == "windows",
+		}
+		m1, err := ignore.LoadMatcher(context.Background(), root, opts)
+		if err != nil {
+			t.Fatalf("LoadMatcher 1: %v", err)
+		}
+		w, err := New(root, m1, 50*time.Millisecond)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := w.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		if err := os.WriteFile(filepath.Join(genDir, "a.txt"), []byte("ignored"), 0o644); err != nil {
+			t.Fatalf("WriteFile(gen/a.txt): %v", err)
+		}
+		if evs := collectEventsFor(w.Events(), 200*time.Millisecond); len(evs) != 0 {
+			t.Fatalf("expected zero events inside gitignored dir, got %+v", evs)
+		}
+
+		if err := os.WriteFile(giPath, []byte(""), 0o644); err != nil {
+			t.Fatalf("WriteFile(clear .gitignore): %v", err)
+		}
+		waitForMatchingEvent(t, w.Events(), 3*time.Second, func(e Event) bool {
+			return e.RelPath == ".gitignore"
+		})
+		m2, err := ignore.LoadMatcher(context.Background(), root, opts)
+		if err != nil {
+			t.Fatalf("LoadMatcher 2: %v", err)
+		}
+		if err := w.UpdateMatcher(ctx, m2); err != nil {
+			t.Fatalf("UpdateMatcher: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(genDir, "b.txt"), []byte("synced"), 0o644); err != nil {
+			t.Fatalf("WriteFile(gen/b.txt): %v", err)
+		}
+		waitForMatchingEvent(t, w.Events(), 3*time.Second, func(e Event) bool {
+			return e.RelPath == "gen/b.txt" && e.Kind == EventCreate
+		})
+	})
+}

@@ -104,6 +104,9 @@ func scanFS(
 	if fsys == nil {
 		return nil, nil, errors.New("watcher: nil filesystem")
 	}
+	if matcher != nil && matcher.IsSyncignoreDir("") {
+		return nil, nil, nil
+	}
 
 	var entries []LocalEntry
 	var warnings []ScanWarning

@@ -498,34 +498,56 @@ func TestSyncctlFullWorkflow(t *testing.T) {
 		t.Fatalf("selective get = %q (err=%v)", out, err)
 	}
 
-	// 6. ignore.set / get.
+	// 6. ignore.set / get (patterns + --gitignore/--syncignore options).
 	out, _ = h.mustRun(
 		"ignore", "set",
 		"--scope", "map-1",
 		"--pattern", "*.tmp",
 		"--pattern", ".DS_Store",
+		"--gitignore", "enabled",
 		"--endpoint", h.endpoint,
 		"--json",
 	)
 	var ignSet ipc.IgnoreGetResult
-	if err := json.Unmarshal([]byte(out), &ignSet); err != nil || len(ignSet.Patterns) != 2 {
+	if err := json.Unmarshal([]byte(out), &ignSet); err != nil || len(ignSet.Patterns) != 2 ||
+		ignSet.RespectGitignore != state.IgnoreOptionEnabled || ignSet.RespectSyncignore != state.IgnoreOptionInherit {
 		t.Fatalf("ignore set = %q (err=%v)", out, err)
+	}
+
+	// Updating only --syncignore without --pattern/--clear must preserve existing patterns.
+	out, _ = h.mustRun(
+		"ignore", "set",
+		"--scope", "map-1",
+		"--syncignore", "disabled",
+		"--endpoint", h.endpoint,
+		"--json",
+	)
+	var ignOptOnly ipc.IgnoreGetResult
+	if err := json.Unmarshal([]byte(out), &ignOptOnly); err != nil || len(ignOptOnly.Patterns) != 2 ||
+		ignOptOnly.RespectGitignore != state.IgnoreOptionEnabled || ignOptOnly.RespectSyncignore != state.IgnoreOptionDisabled {
+		t.Fatalf("ignore set option-only = %q (err=%v)", out, err)
 	}
 
 	out, _ = h.mustRun("ignore", "get", "--scope", "map-1", "--endpoint", h.endpoint, "--json")
 	var ignGet ipc.IgnoreGetResult
-	if err := json.Unmarshal([]byte(out), &ignGet); err != nil || len(ignGet.Patterns) != 2 {
+	if err := json.Unmarshal([]byte(out), &ignGet); err != nil || len(ignGet.Patterns) != 2 ||
+		!ignGet.EffectiveRespectGitignore || ignGet.EffectiveRespectSyncignore {
 		t.Fatalf("ignore get = %q (err=%v)", out, err)
 	}
 
-	h.mustRun("ignore", "set", "--scope", "global", "--pattern", "*.keep", "--endpoint", h.endpoint, "--json")
+	h.mustRun("ignore", "set", "--scope", "global", "--pattern", "*.keep", "--gitignore", "enabled", "--syncignore", "enabled", "--endpoint", h.endpoint, "--json")
+	code, out, errOut = h.run("ignore", "set", "--scope", "global", "--gitignore", "inherit", "--endpoint", h.endpoint)
+	if code != 1 || !strings.Contains(errOut, "inherit") {
+		t.Fatalf("ignore set global inherit = (%d, %q, %q), want exit 1", code, out, errOut)
+	}
 	code, out, errOut = h.run("ignore", "set", "--scope", "", "--clear", "--endpoint", h.endpoint)
 	if code != 2 || !strings.Contains(errOut, "--scope cannot be empty") {
 		t.Fatalf("ignore set --scope '' --clear = (%d, %q, %q), want exit 2", code, out, errOut)
 	}
 	out, _ = h.mustRun("ignore", "get", "--scope", "global", "--endpoint", h.endpoint, "--json")
 	var globalIgn ipc.IgnoreGetResult
-	if err := json.Unmarshal([]byte(out), &globalIgn); err != nil || len(globalIgn.Patterns) != 1 || globalIgn.Patterns[0] != "*.keep" {
+	if err := json.Unmarshal([]byte(out), &globalIgn); err != nil || len(globalIgn.Patterns) != 1 || globalIgn.Patterns[0] != "*.keep" ||
+		!globalIgn.EffectiveRespectGitignore || !globalIgn.EffectiveRespectSyncignore {
 		t.Fatalf("global ignore rules were wiped or altered: %q (err=%v)", out, err)
 	}
 

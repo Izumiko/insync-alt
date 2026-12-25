@@ -46,6 +46,11 @@ var schemaStatements = []string{
 		sort_order INTEGER NOT NULL DEFAULT 0
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_ignore_rules_scope ON ignore_rules(scope, sort_order, id);`,
+	`CREATE TABLE IF NOT EXISTS ignore_options (
+		scope TEXT PRIMARY KEY,
+		respect_gitignore TEXT NOT NULL DEFAULT 'inherit',
+		respect_syncignore TEXT NOT NULL DEFAULT 'inherit'
+	);`,
 	`CREATE TABLE IF NOT EXISTS entries (
 		mapping_id TEXT NOT NULL REFERENCES mappings(id) ON DELETE CASCADE,
 		rel_path TEXT NOT NULL,

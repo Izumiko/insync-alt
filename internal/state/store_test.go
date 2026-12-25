@@ -962,3 +962,120 @@ func TestStore_TargetedMappingUpdatesResetAndActivityID(t *testing.T) {
 		t.Fatalf("ListActivities IDs [%d %d] != expected [%d %d]", listed[0].ID, listed[1].ID, ev2.ID, ev1.ID)
 	}
 }
+
+func TestIgnoreOptions_DefaultsValidationResolveConfigAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	acc, m1 := seedAccountAndMapping(t, s, `D:\Sync\Opt1`)
+	m2, err := s.CreateMapping(ctx, state.Mapping{
+		ID:         "map-2",
+		AccountID:  acc.ID,
+		LocalRoot:  `D:\Sync\Opt2`,
+		RemoteRoot: "/Opt2",
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping m2: %v", err)
+	}
+
+	// 1. Defaults: global is disabled/disabled, mapping is inherit/inherit.
+	gOpts, err := s.GetIgnoreOptions(ctx, "")
+	if err != nil {
+		t.Fatalf("GetIgnoreOptions(global): %v", err)
+	}
+	if gOpts.Scope != state.ScopeGlobal || gOpts.RespectGitignore != state.IgnoreOptionDisabled || gOpts.RespectSyncignore != state.IgnoreOptionDisabled {
+		t.Fatalf("unexpected default global ignore options: %+v", gOpts)
+	}
+	mOpts, err := s.GetIgnoreOptions(ctx, m1.ID)
+	if err != nil {
+		t.Fatalf("GetIgnoreOptions(m1): %v", err)
+	}
+	if mOpts.Scope != m1.ID || mOpts.RespectGitignore != state.IgnoreOptionInherit || mOpts.RespectSyncignore != state.IgnoreOptionInherit {
+		t.Fatalf("unexpected default mapping ignore options: %+v", mOpts)
+	}
+	if gi, si, err := s.ResolveIgnoreOptions(ctx, m1.ID); err != nil || gi || si {
+		t.Fatalf("initial ResolveIgnoreOptions(m1) = (%v, %v, %v), want (false, false, nil)", gi, si, err)
+	}
+
+	// 2. Validation rejects inherit on global and invalid values on any scope.
+	if err := s.SetIgnoreOptions(ctx, state.IgnoreOptions{
+		Scope:             state.ScopeGlobal,
+		RespectGitignore:  state.IgnoreOptionInherit,
+		RespectSyncignore: state.IgnoreOptionDisabled,
+	}); !errors.Is(err, state.ErrInvalidArgument) {
+		t.Fatalf("SetIgnoreOptions(global, inherit) err = %v, want ErrInvalidArgument", err)
+	}
+	if err := s.SetIgnoreOptions(ctx, state.IgnoreOptions{
+		Scope:             m1.ID,
+		RespectGitignore:  "bogus",
+		RespectSyncignore: state.IgnoreOptionInherit,
+	}); !errors.Is(err, state.ErrInvalidArgument) {
+		t.Fatalf("SetIgnoreOptions(m1, bogus) err = %v, want ErrInvalidArgument", err)
+	}
+
+	// 3. Truth table for ResolveIgnoreOptions.
+	if err := s.SetIgnoreOptions(ctx, state.IgnoreOptions{
+		Scope:             state.ScopeGlobal,
+		RespectGitignore:  state.IgnoreOptionEnabled,
+		RespectSyncignore: state.IgnoreOptionDisabled,
+	}); err != nil {
+		t.Fatalf("SetIgnoreOptions(global): %v", err)
+	}
+	if gi, si, err := s.ResolveIgnoreOptions(ctx, m1.ID); err != nil || !gi || si {
+		t.Fatalf("ResolveIgnoreOptions(m1 inherit) = (%v, %v, %v), want (true, false, nil)", gi, si, err)
+	}
+
+	if err := s.SetIgnoreOptions(ctx, state.IgnoreOptions{
+		Scope:             m1.ID,
+		RespectGitignore:  state.IgnoreOptionDisabled,
+		RespectSyncignore: state.IgnoreOptionEnabled,
+	}); err != nil {
+		t.Fatalf("SetIgnoreOptions(m1): %v", err)
+	}
+	if gi, si, err := s.ResolveIgnoreOptions(ctx, m1.ID); err != nil || gi || !si {
+		t.Fatalf("ResolveIgnoreOptions(m1 override) = (%v, %v, %v), want (false, true, nil)", gi, si, err)
+	}
+
+	// 4. Atomic SetIgnoreConfig with updateRules=true and updateRules=false.
+	if err := s.SetIgnoreConfig(ctx, m2.ID, []state.IgnoreRule{{Pattern: "*.bak"}}, true, state.IgnoreOptions{
+		RespectGitignore:  state.IgnoreOptionEnabled,
+		RespectSyncignore: state.IgnoreOptionInherit,
+	}); err != nil {
+		t.Fatalf("SetIgnoreConfig(updateRules=true): %v", err)
+	}
+	rules, err := s.ListIgnoreRules(ctx, m2.ID)
+	if err != nil || len(rules) != 1 || rules[0].Pattern != "*.bak" {
+		t.Fatalf("ListIgnoreRules(m2) = (%+v, %v), want [*.bak]", rules, err)
+	}
+
+	// updateRules=false must preserve existing patterns while updating options.
+	if err := s.SetIgnoreConfig(ctx, m2.ID, nil, false, state.IgnoreOptions{
+		RespectGitignore:  state.IgnoreOptionDisabled,
+		RespectSyncignore: state.IgnoreOptionEnabled,
+	}); err != nil {
+		t.Fatalf("SetIgnoreConfig(updateRules=false): %v", err)
+	}
+	rules, err = s.ListIgnoreRules(ctx, m2.ID)
+	if err != nil || len(rules) != 1 || rules[0].Pattern != "*.bak" {
+		t.Fatalf("ListIgnoreRules(m2) after updateRules=false = (%+v, %v), want preserved [*.bak]", rules, err)
+	}
+	m2Opts, err := s.GetIgnoreOptions(ctx, m2.ID)
+	if err != nil || m2Opts.RespectGitignore != state.IgnoreOptionDisabled || m2Opts.RespectSyncignore != state.IgnoreOptionEnabled {
+		t.Fatalf("GetIgnoreOptions(m2) = (%+v, %v)", m2Opts, err)
+	}
+
+	// 5. Cleanup on DeleteMapping and DeleteAccount.
+	if err := s.DeleteMapping(ctx, m1.ID); err != nil {
+		t.Fatalf("DeleteMapping(m1): %v", err)
+	}
+	var count int
+	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM ignore_options WHERE scope = ?;`, m1.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("m1 ignore_options rows after DeleteMapping = (%d, %v), want 0", count, err)
+	}
+
+	if err := s.DeleteAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("DeleteAccount: %v", err)
+	}
+	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM ignore_options WHERE scope = ?;`, m2.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("m2 ignore_options rows after DeleteAccount = (%d, %v), want 0", count, err)
+	}
+}

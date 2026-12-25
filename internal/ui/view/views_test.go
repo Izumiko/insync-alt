@@ -124,6 +124,28 @@ func (h *viewTestHarness) selectOption(label, optionText string) {
 	}
 }
 
+func (h *viewTestHarness) scrollIntoView(label string) {
+	h.t.Helper()
+	delta := float32(150)
+	// Point (20, 500) is inside the outer ScrollView's left card-padding gutter, avoiding inner Tree/TextArea scrollers.
+	scrollPt := ui.Point{X: 20, Y: 500}
+	for range 10 {
+		r, ok := h.tt.Find(label)
+		if !ok {
+			return
+		}
+		if r.Y >= 100 && r.Y+r.H <= 730 {
+			return
+		}
+		if r.Y < 100 && delta > 0 {
+			delta = -delta
+		} else if r.Y+r.H > 730 && delta < 0 {
+			delta = -delta
+		}
+		h.tt.Scroll(scrollPt, 0, delta)
+	}
+}
+
 func TestAccountsTab_AddWebDAVAndClearSecrets(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -546,9 +568,13 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		savedSelective *ipc.SelectiveSyncSetParams
-		ignoreByScope  = map[string][]string{
+		ignoreByScope = map[string][]string{
 			"global": {"*.tmp"},
 			"map-1":  {"build/"},
+		}
+		ignoreOptsByScope = map[string][2]string{
+			"global": {"disabled", "disabled"},
+			"map-1":  {"inherit", "inherit"},
 		}
 		gotIgnoreSets []ipc.IgnoreSetParams
 		failIgnore    bool
@@ -605,7 +631,16 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 		case ipc.MethodIgnoreGet:
 			var p ipc.IgnoreGetParams
 			_ = json.Unmarshal(req.Params, &p)
-			return ipc.IgnoreGetResult{Scope: p.Scope, Patterns: slices.Clone(ignoreByScope[p.Scope])}, nil
+			opts := ignoreOptsByScope[p.Scope]
+			globalOpts := ignoreOptsByScope["global"]
+			return ipc.IgnoreGetResult{
+				Scope:                   p.Scope,
+				Patterns:                slices.Clone(ignoreByScope[p.Scope]),
+				RespectGitignore:        opts[0],
+				RespectSyncignore:       opts[1],
+				GlobalRespectGitignore:  globalOpts[0] == "enabled",
+				GlobalRespectSyncignore: globalOpts[1] == "enabled",
+			}, nil
 		case ipc.MethodIgnoreSet:
 			var p ipc.IgnoreSetParams
 			_ = json.Unmarshal(req.Params, &p)
@@ -614,7 +649,23 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 			}
 			gotIgnoreSets = append(gotIgnoreSets, p)
 			ignoreByScope[p.Scope] = slices.Clone(p.Patterns)
-			return ipc.IgnoreGetResult{Scope: p.Scope, Patterns: p.Patterns}, nil
+			opts := ignoreOptsByScope[p.Scope]
+			if p.RespectGitignore != nil {
+				opts[0] = *p.RespectGitignore
+			}
+			if p.RespectSyncignore != nil {
+				opts[1] = *p.RespectSyncignore
+			}
+			ignoreOptsByScope[p.Scope] = opts
+			globalOpts := ignoreOptsByScope["global"]
+			return ipc.IgnoreGetResult{
+				Scope:                   p.Scope,
+				Patterns:                slices.Clone(p.Patterns),
+				RespectGitignore:        opts[0],
+				RespectSyncignore:       opts[1],
+				GlobalRespectGitignore:  globalOpts[0] == "enabled",
+				GlobalRespectSyncignore: globalOpts[1] == "enabled",
+			}, nil
 		default:
 			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
 		}
@@ -654,8 +705,33 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 		t.Fatalf("unexpected SelectiveSyncSetParams: %+v", sel)
 	}
 
+	// Verify global ignore options + descriptions render, toggle both, edit patterns, and save.
+	for _, want := range []string{
+		"Respect .gitignore files",
+		"Reads .gitignore files in the sync root and subfolders to ignore matching files and folders (.gitignore itself still syncs; existing files are not deleted).",
+		"Ignore folders containing .syncignore",
+		"Skips syncing any folder and all of its contents when a .syncignore file is present inside it (existing files are not deleted).",
+	} {
+		if !h.tt.HasText(want) {
+			t.Fatalf("expected global ignore UI text %q; texts=%v", want, h.tt.Texts())
+		}
+	}
+	h.scrollIntoView("Respect .gitignore files")
+	if err := h.tt.Click("Respect .gitignore files"); err != nil {
+		t.Fatalf("toggle Respect .gitignore files: %v", err)
+	}
+	h.scrollIntoView("Ignore folders containing .syncignore")
+	if err := h.tt.Click("Ignore folders containing .syncignore"); err != nil {
+		t.Fatalf("toggle Ignore folders containing .syncignore: %v", err)
+	}
+	if !h.tt.HasText("Unsaved changes") {
+		t.Fatalf("expected Unsaved changes after toggling ignore options; texts=%v", h.tt.Texts())
+	}
+
 	// Edit global ignore rules and save.
+	h.scrollIntoView("Ignore Patterns")
 	h.fillInput("Ignore Patterns", "*.log\nnode_modules/")
+	h.scrollIntoView("Save Ignore Rules")
 	if err := h.tt.Click("Save Ignore Rules"); err != nil {
 		t.Fatalf("save global ignore: %v", err)
 	}
@@ -667,22 +743,29 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 		return done && !h.vs.busy.Peek()
 	})
 	mu.Lock()
-	if gotIgnoreSets[0].Scope != "global" || !slices.Equal(gotIgnoreSets[0].Patterns, []string{"*.log", "node_modules/"}) {
+	if gotIgnoreSets[0].Scope != "global" || !slices.Equal(gotIgnoreSets[0].Patterns, []string{"*.log", "node_modules/"}) ||
+		gotIgnoreSets[0].RespectGitignore == nil || *gotIgnoreSets[0].RespectGitignore != "enabled" ||
+		gotIgnoreSets[0].RespectSyncignore == nil || *gotIgnoreSets[0].RespectSyncignore != "enabled" {
 		t.Fatalf("unexpected global ignore.set: %+v", gotIgnoreSets[0])
 	}
 	mu.Unlock()
 
-	// Switch ignore scope to Selected Mapping and save.
+	// Switch ignore scope to Selected Mapping and verify Inherit Global (Enabled) dropdowns + override save.
+	h.scrollIntoView("Selected Mapping")
 	if err := h.tt.Click("Selected Mapping"); err != nil {
 		t.Fatalf("switch ignore scope: %v", err)
 	}
 	waitUntil(t, 2*time.Second, "mapping ignore loaded", func() bool {
 		h.tt.Frame()
 		node, ok := h.tt.AccessByRole(ui.RoleTextField, "Ignore Patterns")
-		return ok && node.Value == "build/"
+		return ok && node.Value == "build/" && h.tt.HasText("Inherit Global (Enabled)")
 	})
 
+	h.scrollIntoView("Respect .gitignore files")
+	h.selectOption("Respect .gitignore files", "Disabled")
+	h.scrollIntoView("Ignore Patterns")
 	h.fillInput("Ignore Patterns", "dist/\n*.cache")
+	h.scrollIntoView("Save Ignore Rules")
 	if err := h.tt.Click("Save Ignore Rules"); err != nil {
 		t.Fatalf("save mapping ignore: %v", err)
 	}
@@ -694,14 +777,18 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 		return done && !h.vs.busy.Peek()
 	})
 	mu.Lock()
-	if gotIgnoreSets[1].Scope != "map-1" || !slices.Equal(gotIgnoreSets[1].Patterns, []string{"dist/", "*.cache"}) {
+	if gotIgnoreSets[1].Scope != "map-1" || !slices.Equal(gotIgnoreSets[1].Patterns, []string{"dist/", "*.cache"}) ||
+		gotIgnoreSets[1].RespectGitignore == nil || *gotIgnoreSets[1].RespectGitignore != "disabled" ||
+		gotIgnoreSets[1].RespectSyncignore == nil || *gotIgnoreSets[1].RespectSyncignore != "inherit" {
 		t.Fatalf("unexpected mapping ignore.set: %+v", gotIgnoreSets[1])
 	}
 	failIgnore = true
 	mu.Unlock()
 
 	// Trigger invalid-pattern error and verify it surfaces visibly.
+	h.scrollIntoView("Ignore Patterns")
 	h.fillInput("Ignore Patterns", "[bad")
+	h.scrollIntoView("Save Ignore Rules")
 	if err := h.tt.Click("Save Ignore Rules"); err != nil {
 		t.Fatalf("save invalid ignore: %v", err)
 	}

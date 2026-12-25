@@ -65,6 +65,12 @@ type pendingItem struct {
 	readyAt         time.Time
 }
 
+type matcherUpdateReq struct {
+	ctx     context.Context
+	matcher *ignore.Matcher
+	done    chan error
+}
+
 // Watcher monitors a local directory tree recursively via fsnotify, coalescing rapid bursts
 // and verifying file size/mtime stability before emitting events.
 type Watcher struct {
@@ -77,11 +83,13 @@ type Watcher struct {
 	eventsCh   chan Event
 	warningsCh chan ScanWarning
 
-	stopCh       chan struct{}
-	stopOnce     sync.Once
-	closeFswOnce sync.Once
-	pumpOnce     sync.Once
-	pumpWg       sync.WaitGroup
+	stopCh          chan struct{}
+	runDoneCh       chan struct{}
+	stopOnce        sync.Once
+	closeFswOnce    sync.Once
+	pumpOnce        sync.Once
+	pumpWg          sync.WaitGroup
+	matcherUpdateCh chan matcherUpdateReq
 
 	fswMu             sync.Mutex
 	fswEventsQ        []fsnotify.Event
@@ -92,16 +100,17 @@ type Watcher struct {
 	fswWake           chan struct{}
 	maxFSWQueue       int
 
-	mu                sync.Mutex
-	started           bool
-	closed            bool
-	closeErr          error
-	wg                sync.WaitGroup
-	watchedDirs       map[string]struct{}
-	ignoredDirs       map[string]struct{}
-	knownFileID       map[string]string
-	pending           map[string]*pendingItem
-	suppressedDeletes map[string]time.Time
+	mu                    sync.Mutex
+	started               bool
+	closed                bool
+	closeErr              error
+	wg                    sync.WaitGroup
+	watchedDirs           map[string]struct{}
+	syncignoreWatchedDirs map[string]struct{}
+	ignoredDirs           map[string]struct{}
+	knownFileID           map[string]string
+	pending               map[string]*pendingItem
+	suppressedDeletes     map[string]time.Time
 }
 
 // New constructs a Watcher rooted at localRoot with the given ignore matcher and debounce window.
@@ -136,21 +145,24 @@ func New(localRoot string, matcher *ignore.Matcher, debounce time.Duration) (*Wa
 	}
 
 	return &Watcher{
-		absRoot:           absRoot,
-		matcher:           matcher,
-		debounce:          debounce,
-		stability:         stability,
-		fsw:               fsw,
-		eventsCh:          make(chan Event, 256),
-		warningsCh:        make(chan ScanWarning, 128),
-		stopCh:            make(chan struct{}),
-		fswWake:           make(chan struct{}, 1),
-		maxFSWQueue:       defaultMaxFSWQueue,
-		watchedDirs:       make(map[string]struct{}),
-		ignoredDirs:       make(map[string]struct{}),
-		knownFileID:       make(map[string]string),
-		pending:           make(map[string]*pendingItem),
-		suppressedDeletes: make(map[string]time.Time),
+		absRoot:               absRoot,
+		matcher:               matcher,
+		debounce:              debounce,
+		stability:             stability,
+		fsw:                   fsw,
+		eventsCh:              make(chan Event, 256),
+		warningsCh:            make(chan ScanWarning, 128),
+		stopCh:                make(chan struct{}),
+		runDoneCh:             make(chan struct{}),
+		matcherUpdateCh:       make(chan matcherUpdateReq),
+		fswWake:               make(chan struct{}, 1),
+		maxFSWQueue:           defaultMaxFSWQueue,
+		watchedDirs:           make(map[string]struct{}),
+		syncignoreWatchedDirs: make(map[string]struct{}),
+		ignoredDirs:           make(map[string]struct{}),
+		knownFileID:           make(map[string]string),
+		pending:               make(map[string]*pendingItem),
+		suppressedDeletes:     make(map[string]time.Time),
 	}, nil
 }
 
@@ -196,6 +208,51 @@ func (w *Watcher) Events() <-chan Event {
 // Warnings returns the channel receiving non-fatal watch and permission warnings.
 func (w *Watcher) Warnings() <-chan ScanWarning {
 	return w.warningsCh
+}
+
+// UpdateMatcher atomically swaps the watcher's ignore matcher and reconciles directory watches
+// without interrupting active watching.
+func (w *Watcher) UpdateMatcher(ctx context.Context, matcher *ignore.Matcher) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	if !w.started {
+		w.matcher = matcher
+		w.mu.Unlock()
+		return nil
+	}
+	w.mu.Unlock()
+
+	req := matcherUpdateReq{
+		ctx:     ctx,
+		matcher: matcher,
+		done:    make(chan error, 1),
+	}
+	select {
+	case w.matcherUpdateCh <- req:
+	case <-w.stopCh:
+		return nil
+	case <-w.runDoneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-w.stopCh:
+		return nil
+	case <-w.runDoneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Close stops watching, drains background goroutines, and closes Events and Warnings channels.
@@ -334,6 +391,7 @@ func (w *Watcher) sendEvent(ctx context.Context, ev Event) bool {
 
 func (w *Watcher) run(ctx context.Context) {
 	defer func() {
+		close(w.runDoneCh)
 		_ = w.closeFSW()
 		close(w.eventsCh)
 		close(w.warningsCh)
@@ -415,6 +473,14 @@ func (w *Watcher) run(ctx context.Context) {
 		if isStopped() {
 			return
 		}
+		select {
+		case req := <-w.matcherUpdateCh:
+			req.done <- w.applyMatcherUpdate(req.ctx, req.matcher)
+			armTimer(time.Now())
+			continue
+		default:
+		}
+
 		events, errs, eventsOverflow, errorsOverflow, fswClosed := w.drainFSWBatch()
 		if eventsOverflow {
 			eventsOverflowPending = true
@@ -467,6 +533,9 @@ func (w *Watcher) run(ctx context.Context) {
 				errorsOverflowPending = false
 			}
 		case <-w.fswWake:
+		case req := <-w.matcherUpdateCh:
+			req.done <- w.applyMatcherUpdate(req.ctx, req.matcher)
+			armTimer(time.Now())
 		case <-timer.C:
 			timerActive = false
 			if !w.flushReady(ctx, time.Now()) {
@@ -516,14 +585,17 @@ func (w *Watcher) handleFSEvent(ctx context.Context, ev fsnotify.Event, now time
 		return
 	}
 
+	isControl := w.matcher != nil && w.matcher.IsControlFile(relPath)
+
 	info, statErr := os.Lstat(absPath)
 	isRemoveOrGoneRename := ev.Has(fsnotify.Remove) || (ev.Has(fsnotify.Rename) && errors.Is(statErr, os.ErrNotExist))
 	if isRemoveOrGoneRename {
 		fid := w.knownFileID[relPath]
 		_, wasWatchedDir := w.watchedDirs[relPath]
 		_, wasIgnoredDir := w.ignoredDirs[relPath]
-		wasDir := wasWatchedDir || wasIgnoredDir
-		if wasIgnoredDir {
+		_, wasSyncignoreDir := w.syncignoreWatchedDirs[relPath]
+		wasDir := wasWatchedDir || wasIgnoredDir || wasSyncignoreDir
+		if wasIgnoredDir || wasSyncignoreDir {
 			w.removeIgnoredTree(relPath)
 		}
 		if wasWatchedDir {
@@ -535,7 +607,7 @@ func (w *Watcher) handleFSEvent(ctx context.Context, ev fsnotify.Event, now time
 				return
 			}
 		}
-		if isIgnoredRelPath(w.matcher, relPath, wasDir) {
+		if (!isControl || wasDir) && isIgnoredRelPath(w.matcher, relPath, wasDir) {
 			return
 		}
 		w.recordDelete(relPath, wasDir, fid, now)
@@ -547,7 +619,7 @@ func (w *Watcher) handleFSEvent(ctx context.Context, ev fsnotify.Event, now time
 			// Path vanished before stat; a paired Remove/Rename event will settle it if non-ignored.
 			return
 		}
-		if !isIgnoredRelPath(w.matcher, relPath, false) {
+		if !isControl && !isIgnoredRelPath(w.matcher, relPath, false) {
 			w.emitWarning(ScanWarning{
 				RelPath: relPath,
 				Reason:  warningReason(statErr),
@@ -561,9 +633,10 @@ func (w *Watcher) handleFSEvent(ctx context.Context, ev fsnotify.Event, now time
 	delete(w.suppressedDeletes, relPath)
 	if !isDir {
 		delete(w.ignoredDirs, relPath)
+		delete(w.syncignoreWatchedDirs, relPath)
 	}
 	if skip, reason := isReparseOrSpecial(info.Mode()); skip {
-		if !isIgnoredRelPath(w.matcher, relPath, isDir) {
+		if (isDir || !isControl) && !isIgnoredRelPath(w.matcher, relPath, isDir) {
 			w.emitWarning(ScanWarning{
 				RelPath: relPath,
 				Reason:  reason,
@@ -572,7 +645,7 @@ func (w *Watcher) handleFSEvent(ctx context.Context, ev fsnotify.Event, now time
 		return
 	}
 
-	if isIgnoredRelPath(w.matcher, relPath, isDir) {
+	if (isDir || !isControl) && isIgnoredRelPath(w.matcher, relPath, isDir) {
 		if isDir {
 			w.ignoredDirs[relPath] = struct{}{}
 		}
@@ -649,6 +722,17 @@ func (w *Watcher) walkAndWatch(ctx context.Context, startAbs, startRel string, e
 			if isIgnoredRelPath(w.matcher, relPath, d.IsDir()) {
 				if d.IsDir() {
 					w.ignoredDirs[relPath] = struct{}{}
+					if w.matcher != nil && w.matcher.IsSyncignoreDir(relPath) {
+						if err := w.fsw.Add(curAbs); err != nil {
+							w.emitWarning(ScanWarning{
+								RelPath: relPath,
+								Reason:  warningReason(err),
+								Err:     err,
+							})
+						} else {
+							w.syncignoreWatchedDirs[relPath] = struct{}{}
+						}
+					}
 				}
 				return skipEntry(d)
 			}
@@ -673,14 +757,18 @@ func (w *Watcher) walkAndWatch(ctx context.Context, startAbs, startRel string, e
 				})
 				return fs.SkipDir
 			}
-			if relPath != "" {
-				w.watchedDirs[relPath] = struct{}{}
-				if fid, err := FileID(curAbs); err == nil && fid != "" {
-					w.knownFileID[relPath] = fid
+			if relPath == "" {
+				if w.matcher != nil && w.matcher.IsSyncignoreDir("") {
+					return fs.SkipDir
 				}
-				if emitCreate {
-					w.recordCreate(relPath, true, now)
-				}
+				return nil
+			}
+			w.watchedDirs[relPath] = struct{}{}
+			if fid, err := FileID(curAbs); err == nil && fid != "" {
+				w.knownFileID[relPath] = fid
+			}
+			if emitCreate {
+				w.recordCreate(relPath, true, now)
 			}
 			return nil
 		}
@@ -704,6 +792,140 @@ func (w *Watcher) removeIgnoredTree(dirRel string) {
 			delete(w.ignoredDirs, d)
 		}
 	}
+	for d := range w.syncignoreWatchedDirs {
+		if d == dirRel || strings.HasPrefix(d, prefix) {
+			delete(w.syncignoreWatchedDirs, d)
+			_ = w.fsw.Remove(w.absForRel(d))
+		}
+	}
+}
+
+func (w *Watcher) applyMatcherUpdate(ctx context.Context, next *ignore.Matcher) error {
+	if w.matcher.Equal(next) {
+		return nil
+	}
+	w.matcher = next
+
+	for k, p := range w.pending {
+		if (p.isDir || !next.IsControlFile(k)) && isIgnoredRelPath(next, k, p.isDir) {
+			delete(w.pending, k)
+		}
+	}
+
+	for d := range w.watchedDirs {
+		if isIgnoredRelPath(next, d, true) {
+			delete(w.watchedDirs, d)
+			if next != nil && next.IsSyncignoreDir(d) {
+				w.syncignoreWatchedDirs[d] = struct{}{}
+				w.ignoredDirs[d] = struct{}{}
+			} else {
+				_ = w.fsw.Remove(w.absForRel(d))
+				w.ignoredDirs[d] = struct{}{}
+			}
+		}
+	}
+
+	for d := range w.syncignoreWatchedDirs {
+		if next == nil || !next.IsSyncignoreDir(d) {
+			delete(w.syncignoreWatchedDirs, d)
+			_ = w.fsw.Remove(w.absForRel(d))
+			if next != nil && isIgnoredRelPath(next, d, true) {
+				w.ignoredDirs[d] = struct{}{}
+			} else {
+				delete(w.ignoredDirs, d)
+			}
+		}
+	}
+
+	return w.syncWatches(ctx)
+}
+
+func (w *Watcher) syncWatches(ctx context.Context) error {
+	if w.matcher != nil && w.matcher.IsSyncignoreDir("") {
+		for d := range w.watchedDirs {
+			_ = w.fsw.Remove(w.absForRel(d))
+		}
+		clear(w.watchedDirs)
+		for d := range w.syncignoreWatchedDirs {
+			_ = w.fsw.Remove(w.absForRel(d))
+		}
+		clear(w.syncignoreWatchedDirs)
+		clear(w.ignoredDirs)
+		return nil
+	}
+
+	return filepath.WalkDir(w.absRoot, func(curAbs string, d fs.DirEntry, walkErr error) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-w.stopCh:
+			return errors.New("watcher: stopped")
+		default:
+		}
+		if walkErr != nil {
+			return nil
+		}
+		if curAbs == w.absRoot {
+			return nil
+		}
+		relOS, err := filepath.Rel(w.absRoot, curAbs)
+		if err != nil {
+			return nil
+		}
+		relPath, normErr := pathutil.NormalizeRelPath(relOS)
+		if normErr != nil {
+			return skipEntry(d)
+		}
+
+		if isIgnoredRelPath(w.matcher, relPath, d.IsDir()) {
+			if d.IsDir() {
+				w.ignoredDirs[relPath] = struct{}{}
+				if w.matcher != nil && w.matcher.IsSyncignoreDir(relPath) {
+					if _, ok := w.syncignoreWatchedDirs[relPath]; !ok {
+						if err := w.fsw.Add(curAbs); err == nil {
+							w.syncignoreWatchedDirs[relPath] = struct{}{}
+						}
+					}
+				}
+			}
+			return skipEntry(d)
+		}
+
+		if skip, _ := isReparseOrSpecial(d.Type()); skip {
+			return skipEntry(d)
+		}
+
+		if d.IsDir() {
+			delete(w.ignoredDirs, relPath)
+			if _, ok := w.watchedDirs[relPath]; !ok {
+				if err := w.fsw.Add(curAbs); err != nil {
+					w.emitWarning(ScanWarning{
+						RelPath: relPath,
+						Reason:  warningReason(err),
+						Err:     err,
+					})
+					return fs.SkipDir
+				}
+				w.watchedDirs[relPath] = struct{}{}
+			}
+			if _, hasFID := w.knownFileID[relPath]; !hasFID {
+				if fid, err := FileID(curAbs); err == nil && fid != "" {
+					w.knownFileID[relPath] = fid
+				}
+			}
+			return nil
+		}
+
+		if _, hasFID := w.knownFileID[relPath]; !hasFID {
+			if fid, err := FileID(curAbs); err == nil && fid != "" {
+				w.knownFileID[relPath] = fid
+			}
+		}
+		return nil
+	})
 }
 
 func (w *Watcher) removeWatchedTree(dirRel string, now time.Time) {

@@ -533,14 +533,28 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 		t.Fatalf("unexpected selective rules: %+v", selRes)
 	}
 
+	enableOpt := state.IgnoreOptionEnabled
+	var globalIgnRes ipc.IgnoreGetResult
+	h.mustCall(ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
+		Scope:             state.ScopeGlobal,
+		Patterns:          []string{},
+		RespectGitignore:  &enableOpt,
+		RespectSyncignore: &enableOpt,
+	}, &globalIgnRes)
+	if !globalIgnRes.EffectiveRespectGitignore || !globalIgnRes.EffectiveRespectSyncignore {
+		t.Fatalf("unexpected global ignore options: %+v", globalIgnRes)
+	}
+
 	var ignRes ipc.IgnoreGetResult
 	h.mustCall(ipc.MethodIgnoreSet, ipc.IgnoreSetParams{
 		Scope:    mp.ID,
 		Patterns: []string{"*.tmp"},
 	}, &ignRes)
 	h.mustCall(ipc.MethodIgnoreGet, ipc.IgnoreGetParams{Scope: mp.ID}, &ignRes)
-	if len(ignRes.Patterns) != 1 || ignRes.Patterns[0] != "*.tmp" {
-		t.Fatalf("unexpected ignore rules: %+v", ignRes)
+	if len(ignRes.Patterns) != 1 || ignRes.Patterns[0] != "*.tmp" ||
+		ignRes.RespectGitignore != state.IgnoreOptionInherit ||
+		!ignRes.EffectiveRespectGitignore || !ignRes.EffectiveRespectSyncignore {
+		t.Fatalf("unexpected ignore rules/options: %+v", ignRes)
 	}
 
 	// Pause / resume & global sync controls.
@@ -641,6 +655,8 @@ func TestContract_AllRPCMethodsAndErrorCodes(t *testing.T) {
 	if len(mapList.Mappings) != 1 || mapList.Mappings[0].ConflictPolicy != state.PolicyQueue {
 		t.Fatalf("mapping.list after set_policy reset = %+v, want conflict_policy=%q", mapList.Mappings, state.PolicyQueue)
 	}
+
+	h.mustCall(ipc.MethodSyncTriggerScan, ipc.SyncTriggerScanParams{MappingID: mp.ID}, nil)
 
 	if err := os.WriteFile(seedPath, []byte("local-v2-edited"), 0o644); err != nil {
 		t.Fatalf("write local edit: %v", err)

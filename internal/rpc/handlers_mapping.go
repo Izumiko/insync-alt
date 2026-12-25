@@ -438,6 +438,39 @@ func (s *Server) handleSelectiveSyncSet(ctx context.Context, _ *connState, rawPa
 	}, nil, nil
 }
 
+func (s *Server) buildIgnoreGetResult(ctx context.Context, scope string) (ipc.IgnoreGetResult, error) {
+	rules, err := s.store.ListIgnoreRules(ctx, scope)
+	if err != nil {
+		return ipc.IgnoreGetResult{}, err
+	}
+	opts, err := s.store.GetIgnoreOptions(ctx, scope)
+	if err != nil {
+		return ipc.IgnoreGetResult{}, err
+	}
+	globalOpts, err := s.store.GetIgnoreOptions(ctx, state.ScopeGlobal)
+	if err != nil {
+		return ipc.IgnoreGetResult{}, err
+	}
+	effGI, effSI, err := s.store.ResolveIgnoreOptions(ctx, scope)
+	if err != nil {
+		return ipc.IgnoreGetResult{}, err
+	}
+	patterns := make([]string, 0, len(rules))
+	for _, r := range rules {
+		patterns = append(patterns, r.Pattern)
+	}
+	return ipc.IgnoreGetResult{
+		Scope:                      scope,
+		Patterns:                   patterns,
+		RespectGitignore:           opts.RespectGitignore,
+		RespectSyncignore:          opts.RespectSyncignore,
+		GlobalRespectGitignore:     globalOpts.RespectGitignore == state.IgnoreOptionEnabled,
+		GlobalRespectSyncignore:    globalOpts.RespectSyncignore == state.IgnoreOptionEnabled,
+		EffectiveRespectGitignore:  effGI,
+		EffectiveRespectSyncignore: effSI,
+	}, nil
+}
+
 func (s *Server) handleIgnoreGet(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
 	var params ipc.IgnoreGetParams
 	if err := decodeParams(rawParams, &params, true); err != nil {
@@ -452,15 +485,11 @@ func (s *Server) handleIgnoreGet(ctx context.Context, _ *connState, rawParams js
 			return nil, nil, toRPCError(err)
 		}
 	}
-	rules, err := s.store.ListIgnoreRules(ctx, scope)
+	res, err := s.buildIgnoreGetResult(ctx, scope)
 	if err != nil {
 		return nil, nil, toRPCError(err)
 	}
-	patterns := make([]string, 0, len(rules))
-	for _, r := range rules {
-		patterns = append(patterns, r.Pattern)
-	}
-	return ipc.IgnoreGetResult{Scope: scope, Patterns: patterns}, nil, nil
+	return res, nil, nil
 }
 
 func (s *Server) handleIgnoreSet(ctx context.Context, _ *connState, rawParams json.RawMessage) (any, postWriteFunc, *ipc.RPCError) {
@@ -477,19 +506,45 @@ func (s *Server) handleIgnoreSet(ctx context.Context, _ *connState, rawParams js
 			return nil, nil, toRPCError(err)
 		}
 	}
-	if _, err := ignore.NewMatcher(params.Patterns); err != nil {
-		return nil, nil, rpcError(ipc.CodeInvalidParams, err.Error())
-	}
 
-	rules := make([]state.IgnoreRule, len(params.Patterns))
-	for i, pat := range params.Patterns {
-		rules[i] = state.IgnoreRule{
-			Scope:     scope,
-			Pattern:   pat,
-			SortOrder: i,
+	updatePatterns := params.Patterns != nil || (params.RespectGitignore == nil && params.RespectSyncignore == nil)
+	if updatePatterns {
+		if _, err := ignore.NewMatcher(params.Patterns); err != nil {
+			return nil, nil, rpcError(ipc.CodeInvalidParams, err.Error())
 		}
 	}
-	if err := s.store.SetIgnoreRules(ctx, scope, rules); err != nil {
+
+	opts, err := s.store.GetIgnoreOptions(ctx, scope)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	if params.RespectGitignore != nil {
+		v := strings.ToLower(strings.TrimSpace(*params.RespectGitignore))
+		if v == "" {
+			return nil, nil, rpcError(ipc.CodeInvalidParams, "respect_gitignore cannot be empty")
+		}
+		opts.RespectGitignore = v
+	}
+	if params.RespectSyncignore != nil {
+		v := strings.ToLower(strings.TrimSpace(*params.RespectSyncignore))
+		if v == "" {
+			return nil, nil, rpcError(ipc.CodeInvalidParams, "respect_syncignore cannot be empty")
+		}
+		opts.RespectSyncignore = v
+	}
+
+	var rules []state.IgnoreRule
+	if updatePatterns {
+		rules = make([]state.IgnoreRule, len(params.Patterns))
+		for i, pat := range params.Patterns {
+			rules[i] = state.IgnoreRule{
+				Scope:     scope,
+				Pattern:   pat,
+				SortOrder: i,
+			}
+		}
+	}
+	if err := s.store.SetIgnoreConfig(ctx, scope, rules, updatePatterns, opts); err != nil {
 		return nil, nil, toRPCError(err)
 	}
 
@@ -503,9 +558,11 @@ func (s *Server) handleIgnoreSet(ctx context.Context, _ *connState, rawParams js
 		}
 	}
 
-	patterns := make([]string, len(params.Patterns))
-	copy(patterns, params.Patterns)
-	return ipc.IgnoreGetResult{Scope: scope, Patterns: patterns}, nil, nil
+	res, err := s.buildIgnoreGetResult(ctx, scope)
+	if err != nil {
+		return nil, nil, toRPCError(err)
+	}
+	return res, nil, nil
 }
 
 func validateLocalRootDir(raw string) (string, error) {
