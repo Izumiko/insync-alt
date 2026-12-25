@@ -21,7 +21,8 @@ var (
 	webdavVendors       = []string{"other", "nextcloud", "owncloud", "sharepoint"}
 	webdavReauthVendors = []string{"", "other", "nextcloud", "owncloud", "sharepoint"}
 	proxyModes          = []string{"direct", "http", "socks5"}
-	mappingModes        = []string{"two_way", "backup"}
+	mappingModes        = []string{"two_way", "backup", "download"}
+	selectiveDefaults   = []string{"include", "exclude"}
 	conflictPolicies    = []string{"inherit", "queue", "auto_rename"}
 
 	dialogPanelStyle = s.Of(
@@ -58,6 +59,18 @@ var (
 		s.Background(s.Palette.Warning.Alpha(0.18)),
 		s.BorderWidth(1),
 		s.BorderColor(s.Palette.Warning.Alpha(0.5)),
+		s.FontSize(11),
+		s.FontWeight(s.Medium),
+		s.TextColor(s.Palette.Text),
+		s.NoShrink(true),
+	)
+
+	downloadBadgeStyle = s.Of(
+		s.Padding(2, 7),
+		s.Radius(999),
+		s.Background(s.Palette.Accent.Alpha(0.14)),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Accent.Alpha(0.45)),
 		s.FontSize(11),
 		s.FontWeight(s.Medium),
 		s.TextColor(s.Palette.Text),
@@ -173,6 +186,271 @@ func mappingLabel(snap ipcclient.Snapshot, m ipc.MappingInfo) string {
 func isBackupMapping(snap ipcclient.Snapshot, mappingID string) bool {
 	m, ok := findMapping(snap, mappingID)
 	return ok && strings.EqualFold(strings.TrimSpace(m.Mode), "backup")
+}
+
+func isDownloadMapping(snap ipcclient.Snapshot, mappingID string) bool {
+	m, ok := findMapping(snap, mappingID)
+	return ok && strings.EqualFold(strings.TrimSpace(m.Mode), "download")
+}
+
+func friendlySyncMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "two_way":
+		return tr("mode.two_way")
+	case "backup":
+		return tr("mode.backup")
+	case "download":
+		return tr("mode.download")
+	default:
+		return raw
+	}
+}
+
+func mappingModeBadgeStyle(mode string) s.Attr {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "backup":
+		return backupBadgeStyle
+	case "download":
+		return downloadBadgeStyle
+	default:
+		return badgePillStyle
+	}
+}
+
+func friendlySelectiveDefault(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "include":
+		return tr("selective.default.include")
+	case "exclude":
+		return tr("selective.default.exclude")
+	default:
+		return raw
+	}
+}
+
+func friendlyDriveType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return tr("drive_type.default")
+	case "personal":
+		return tr("drive_type.personal")
+	case "business":
+		return tr("drive_type.business")
+	case "team_drive":
+		return tr("drive_type.team_drive")
+	case "documentlibrary":
+		return tr("drive_type.document_library")
+	case "shared_folder":
+		return tr("drive_type.shared_folder")
+	case "dropbox_namespace":
+		return tr("drive_type.dropbox_namespace")
+	case "shared_with_me":
+		return tr("drive_type.shared_with_me")
+	default:
+		return raw
+	}
+}
+
+func formatRemoteDriveLabel(d ipc.RemoteDriveInfo) string {
+	name := strings.TrimSpace(d.Name)
+	dt := ""
+	if strings.TrimSpace(d.DriveType) != "" {
+		dt = friendlyDriveType(d.DriveType)
+	}
+	if name == "" {
+		if dt != "" {
+			name = dt
+		} else if strings.TrimSpace(d.ID) != "" {
+			name = strings.TrimSpace(d.ID)
+		} else {
+			name = tr("drive_type.default")
+		}
+	}
+	label := name
+	if dt != "" && !strings.EqualFold(name, dt) {
+		label = trf("mapping_dialog.space_label_with_type", map[string]any{
+			"name": name,
+			"type": dt,
+		})
+	}
+	if d.ReadOnly {
+		label = trf("mapping_dialog.space_label_readonly", map[string]any{
+			"label": label,
+		})
+	}
+	return label
+}
+
+func mappingSpaceBadges(m ipc.MappingInfo) []string {
+	dt := strings.TrimSpace(m.RemoteDriveType)
+	id := strings.TrimSpace(m.RemoteDriveID)
+	rootID := strings.TrimSpace(m.RemoteRootID)
+	if dt == "" && id == "" && rootID == "" {
+		return nil
+	}
+	var badges []string
+	if dt != "" {
+		badges = append(badges, friendlyDriveType(dt))
+	} else if id != "" {
+		badges = append(badges, id)
+	}
+	if rootID != "" {
+		badges = append(badges, tr("mappings.space_pinned"))
+	}
+	return badges
+}
+
+type remoteSpaceRef struct {
+	DriveID   string
+	DriveType string
+	RootID    string
+}
+
+func (r remoteSpaceRef) key() string {
+	return r.DriveType + "\x00" + r.DriveID + "\x00" + r.RootID
+}
+
+func parseRemoteSpaceKey(k string) remoteSpaceRef {
+	parts := strings.SplitN(k, "\x00", 3)
+	var ref remoteSpaceRef
+	if len(parts) > 0 {
+		ref.DriveType = parts[0]
+	}
+	if len(parts) > 1 {
+		ref.DriveID = parts[1]
+	}
+	if len(parts) > 2 {
+		ref.RootID = parts[2]
+	}
+	return ref
+}
+
+type pinnedSharedFolder struct {
+	TopRelPath string
+	DriveID    string
+	DriveType  string
+	RootID     string
+}
+
+type spaceSelectionInput struct {
+	PrevDriveType       string
+	NextDriveType       string
+	Mode                string
+	SelectiveDefault    string
+	ModeOverridden      bool
+	SelectiveOverridden bool
+}
+
+type spaceSelectionResult struct {
+	Mode             string
+	SelectiveDefault string
+}
+
+func applySpaceSelectionDefaults(in spaceSelectionInput) spaceSelectionResult {
+	prevDT := strings.ToLower(strings.TrimSpace(in.PrevDriveType))
+	nextDT := strings.ToLower(strings.TrimSpace(in.NextDriveType))
+	mode := strings.TrimSpace(in.Mode)
+	if mode == "" {
+		mode = "two_way"
+	}
+	selDef := strings.TrimSpace(in.SelectiveDefault)
+	if selDef == "" {
+		selDef = "include"
+	}
+
+	if nextDT == "shared_with_me" {
+		if !in.ModeOverridden {
+			mode = "download"
+		}
+		if !in.SelectiveOverridden {
+			selDef = "exclude"
+		}
+	} else if prevDT == "shared_with_me" && nextDT != "shared_with_me" {
+		if !in.ModeOverridden && mode == "download" {
+			mode = "two_way"
+		}
+		if !in.SelectiveOverridden && selDef == "exclude" {
+			selDef = "include"
+		}
+	}
+	return spaceSelectionResult{
+		Mode:             mode,
+		SelectiveDefault: selDef,
+	}
+}
+
+type useFolderTarget struct {
+	Space      remoteSpaceRef
+	RemoteRoot string
+}
+
+func resolveUseFolderTarget(space remoteSpaceRef, browsePath string, pinned pinnedSharedFolder) useFolderTarget {
+	cleanedPath := cleanRemoteRelPath(browsePath)
+	if strings.EqualFold(strings.TrimSpace(space.DriveType), "shared_with_me") && strings.TrimSpace(space.RootID) == "" {
+		if cleanedPath == "" || (pinned.TopRelPath == "" && pinned.DriveType == "" && pinned.RootID == "" && pinned.DriveID == "") {
+			return useFolderTarget{
+				Space: remoteSpaceRef{
+					DriveType: "shared_with_me",
+				},
+				RemoteRoot: cleanedPath,
+			}
+		}
+		top := cleanRemoteRelPath(pinned.TopRelPath)
+		rel := ""
+		if top != "" {
+			if stripped, ok := stripRemoteRootPrefix(cleanedPath, top); ok {
+				rel = stripped
+			} else if cleanedPath != top {
+				rel = cleanedPath
+			}
+		} else {
+			rel = cleanedPath
+		}
+		return useFolderTarget{
+			Space: remoteSpaceRef{
+				DriveID:   strings.TrimSpace(pinned.DriveID),
+				DriveType: strings.TrimSpace(pinned.DriveType),
+				RootID:    strings.TrimSpace(pinned.RootID),
+			},
+			RemoteRoot: rel,
+		}
+	}
+	return useFolderTarget{
+		Space:      space,
+		RemoteRoot: cleanedPath,
+	}
+}
+
+func buildInitialSelectiveRules(checkedPaths []string, remoteRoot string) []ipc.SelectiveRuleDTO {
+	root := cleanRemoteRelPath(remoteRoot)
+	seen := make(map[string]struct{}, len(checkedPaths))
+	var rules []ipc.SelectiveRuleDTO
+	for _, raw := range checkedPaths {
+		cleaned := cleanRemoteRelPath(raw)
+		if cleaned == "" {
+			continue
+		}
+		rel := cleaned
+		if root != "" {
+			var ok bool
+			rel, ok = stripRemoteRootPrefix(cleaned, root)
+			if !ok || rel == "" {
+				continue
+			}
+		}
+		if _, dup := seen[rel]; dup {
+			continue
+		}
+		seen[rel] = struct{}{}
+		rules = append(rules, ipc.SelectiveRuleDTO{
+			RelPath: rel,
+			Rule:    "include",
+		})
+	}
+	slices.SortFunc(rules, func(a, b ipc.SelectiveRuleDTO) int {
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
+	return rules
 }
 
 func renderAccountsMappingsTab(vs *viewState) {
@@ -387,14 +665,18 @@ func renderMappingRow(vs *viewState, m ipc.MappingInfo, onEdit, onDelete func())
 		ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
 			ui.Column().Style(statusDotBaseStyle, s.Background(statusColor(status)))
 			ui.Text(fmt.Sprintf("%s → %s", m.LocalRoot, remote)).Style(ellipsisTextStyle)
-			ui.Text(func() string { return friendlyMode(mode) }).Style(func() s.Attr {
-				if mode == "backup" {
-					return backupBadgeStyle
-				}
-				return badgePillStyle
-			}())
+			for _, badge := range mappingSpaceBadges(m) {
+				ui.Text(badge).Style(badgePillStyle)
+			}
+			ui.Text(func() string { return friendlySyncMode(mode) }).Style(mappingModeBadgeStyle(mode))
 			if mode == "backup" && m.BackupDeleteRemote {
 				ui.Text(func() string { return tr("mappings.backup_delete_remote") }).Style(backupBadgeStyle)
+			}
+			if mode == "download" && m.DownloadDeleteLocal {
+				ui.Text(func() string { return tr("mappings.download_delete_local") }).Style(downloadBadgeStyle)
+			}
+			if strings.EqualFold(strings.TrimSpace(m.SelectiveDefault), "exclude") {
+				ui.Text(func() string { return tr("mappings.selective_opt_in") }).Style(badgePillStyle)
 			}
 			ui.Text(func() string { return friendlyPolicy(policy) }).Style(badgePillStyle)
 			ui.Text(func() string { return friendlySyncStatus(status) }).Style(smallMutedStyle)
@@ -1149,8 +1431,13 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 		}
 		initLocal := ""
 		initRemote := ""
+		initDriveID := ""
+		initDriveType := ""
+		initRootID := ""
 		initMode := "two_way"
 		initBackupDel := false
+		initDownloadDel := false
+		initSelectiveDef := "include"
 		initPolicy := "inherit"
 		initPoll := "0"
 		if req.edit {
@@ -1158,10 +1445,17 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			initAccID = req.mapping.AccountID
 			initLocal = req.mapping.LocalRoot
 			initRemote = req.mapping.RemoteRoot
+			initDriveID = req.mapping.RemoteDriveID
+			initDriveType = req.mapping.RemoteDriveType
+			initRootID = req.mapping.RemoteRootID
 			if req.mapping.Mode != "" {
 				initMode = req.mapping.Mode
 			}
 			initBackupDel = req.mapping.BackupDeleteRemote
+			initDownloadDel = req.mapping.DownloadDeleteLocal
+			if req.mapping.SelectiveDefault != "" {
+				initSelectiveDef = req.mapping.SelectiveDefault
+			}
 			if req.mapping.ConflictPolicy != "" {
 				initPolicy = req.mapping.ConflictPolicy
 			}
@@ -1170,11 +1464,32 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 
 		panel.Label(func() string { return tr(titleKey) }).Style(dialogPanelStyle)
 
+		initSpace := remoteSpaceRef{
+			DriveID:   initDriveID,
+			DriveType: initDriveType,
+			RootID:    initRootID,
+		}
 		accountID := ui.NewSignal(initAccID)
+		spaceKey := ui.NewSignal(initSpace.key())
+		drives := ui.NewSignalFunc([]ipc.RemoteDriveInfo(nil), nil)
+		drivesLoading := ui.NewSignal(false)
+		drivesErr := ui.NewSignal("")
+		pinnedLabel := ui.NewSignal("")
+
+		siteSearchOpen := ui.NewSignal(false)
+		siteQuery := ui.NewSignal("")
+		siteResults := ui.NewSignalFunc([]ipc.RemoteSiteInfo(nil), nil)
+		sitesLoading := ui.NewSignal(false)
+		sitesErr := ui.NewSignal("")
+		activeSiteID := ui.NewSignal("")
+		activeSiteName := ui.NewSignal("")
+
 		localRoot := ui.NewSignal(initLocal)
 		remoteRoot := ui.NewSignal(initRemote)
 		mode := ui.NewSignal(initMode)
 		backupDeleteRemote := ui.NewSignal(initBackupDel)
+		downloadDeleteLocal := ui.NewSignal(initDownloadDel)
+		selectiveDefault := ui.NewSignal(initSelectiveDef)
 		conflictPolicy := ui.NewSignal(initPolicy)
 		pollIntervalStr := ui.NewSignal(initPoll)
 
@@ -1183,9 +1498,15 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 		browseEntries := ui.NewSignalFunc([]ipc.RemoteTreeEntry(nil), nil)
 		browseLoading := ui.NewSignal(false)
 		browseErr := ui.NewSignal("")
+		checkedEntries := ui.NewSet[string]()
 
 		dialogErr := ui.NewSignal("")
 		working := ui.NewSignal(false)
+
+		prevDriveType := initDriveType
+		modeOverridden := req.edit
+		selectiveOverridden := req.edit
+		var pinnedTop pinnedSharedFolder
 
 		disposed := false
 		isCurrentDialog := func() bool {
@@ -1195,8 +1516,104 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			disposed = true
 		})
 
+		applySpaceChange := func(nextSpace remoteSpaceRef) {
+			nextDT := strings.TrimSpace(nextSpace.DriveType)
+			res := applySpaceSelectionDefaults(spaceSelectionInput{
+				PrevDriveType:       prevDriveType,
+				NextDriveType:       nextDT,
+				Mode:                mode.Peek(),
+				SelectiveDefault:    selectiveDefault.Peek(),
+				ModeOverridden:      modeOverridden,
+				SelectiveOverridden: selectiveOverridden,
+			})
+			prevDriveType = nextDT
+			spaceKey.Set(nextSpace.key())
+			mode.Set(res.Mode)
+			selectiveDefault.Set(res.SelectiveDefault)
+		}
+
+		drivesSeq := 0
+		loadDrives := func(c *ui.Context, accID, siteID string) {
+			if vs.client == nil || accID == "" {
+				return
+			}
+			drivesSeq++
+			seq := drivesSeq
+			drivesLoading.Set(true)
+			drivesErr.Set("")
+			go func() {
+				res, err := vs.client.ListRemoteDrives(context.Background(), ipc.RemoteListDrivesParams{
+					AccountID: accID,
+					SiteID:    siteID,
+				})
+				c.Post(func() {
+					if !isCurrentDialog() || seq != drivesSeq || accountID.Peek() != accID {
+						return
+					}
+					drivesLoading.Set(false)
+					if err != nil {
+						drivesErr.Set(err.Error())
+						drives.Set(nil)
+						return
+					}
+					drives.Set(res)
+					if siteID != "" && len(res) > 0 {
+						first := remoteSpaceRef{DriveID: res[0].ID, DriveType: res[0].DriveType, RootID: res[0].RootID}
+						pinnedLabel.Set("")
+						applySpaceChange(first)
+						return
+					}
+					if !req.edit && spaceKey.Peek() == (remoteSpaceRef{}).key() {
+						for _, d := range res {
+							if d.IsDefault {
+								defRef := remoteSpaceRef{DriveID: d.ID, DriveType: d.DriveType, RootID: d.RootID}
+								if defRef.key() != spaceKey.Peek() {
+									applySpaceChange(defRef)
+								}
+								break
+							}
+						}
+					}
+				})
+			}()
+		}
+
+		sitesSeq := 0
+		searchSites := func(c *ui.Context) {
+			if vs.client == nil {
+				return
+			}
+			accID := accountID.Peek()
+			q := strings.TrimSpace(siteQuery.Peek())
+			if accID == "" || q == "" {
+				return
+			}
+			sitesSeq++
+			seq := sitesSeq
+			sitesLoading.Set(true)
+			sitesErr.Set("")
+			go func() {
+				res, err := vs.client.SearchRemoteSites(context.Background(), ipc.RemoteSearchSitesParams{
+					AccountID: accID,
+					Query:     q,
+				})
+				c.Post(func() {
+					if !isCurrentDialog() || seq != sitesSeq || accountID.Peek() != accID {
+						return
+					}
+					sitesLoading.Set(false)
+					if err != nil {
+						sitesErr.Set(err.Error())
+						siteResults.Set(nil)
+						return
+					}
+					siteResults.Set(res)
+				})
+			}()
+		}
+
 		loadSeq := 0
-		loadRemoteDirs := func(c *ui.Context, targetPath string) {
+		loadRemoteEntries := func(c *ui.Context, targetPath string) {
 			if vs.client == nil {
 				return
 			}
@@ -1211,16 +1628,15 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			browsePath.Set(targetPath)
 			browseLoading.Set(true)
 			browseErr.Set("")
-			driveID := ""
-			if req.edit {
-				driveID = req.mapping.RemoteDriveID
-			}
+			curSpace := parseRemoteSpaceKey(spaceKey.Peek())
 			go func() {
 				entries, err := vs.client.ListRemoteTree(context.Background(), ipc.RemoteListTreeParams{
-					AccountID:     accID,
-					RemoteDriveID: driveID,
-					Path:          targetPath,
-					Recursive:     false,
+					AccountID:       accID,
+					RemoteDriveID:   curSpace.DriveID,
+					RemoteDriveType: curSpace.DriveType,
+					RemoteRootID:    curSpace.RootID,
+					Path:            targetPath,
+					Recursive:       false,
 				})
 				c.Post(func() {
 					if !isCurrentDialog() || seq != loadSeq {
@@ -1232,18 +1648,113 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 						browseEntries.Set(nil)
 						return
 					}
-					var dirs []ipc.RemoteTreeEntry
-					for _, e := range entries {
-						if e.IsDir {
-							dirs = append(dirs, e)
+					sorted := slices.Clone(entries)
+					slices.SortFunc(sorted, func(a, b ipc.RemoteTreeEntry) int {
+						if a.IsDir != b.IsDir {
+							if a.IsDir {
+								return -1
+							}
+							return 1
 						}
-					}
-					slices.SortFunc(dirs, func(a, b ipc.RemoteTreeEntry) int {
 						return strings.Compare(strings.ToLower(a.RelPath), strings.ToLower(b.RelPath))
 					})
-					browseEntries.Set(dirs)
+					browseEntries.Set(sorted)
 				})
 			}()
+		}
+
+		ui.WatchFunc(func() string {
+			return accountID.Get()
+		}, func(accID, prevAccID string) {
+			if prevAccID != "" && accID != prevAccID {
+				siteSearchOpen.Set(false)
+				siteQuery.Set("")
+				siteResults.Set(nil)
+				sitesErr.Set("")
+				activeSiteID.Set("")
+				activeSiteName.Set("")
+				pinnedTop = pinnedSharedFolder{}
+				pinnedLabel.Set("")
+				checkedEntries.Clear()
+				browserOpen.Set(false)
+				browsePath.Set("")
+				browseEntries.Set(nil)
+				browseErr.Set("")
+				applySpaceChange(remoteSpaceRef{})
+			}
+			if accID != "" {
+				loadDrives(ui.Current(), accID, "")
+			}
+		}, nil)
+
+		accountProvider := func() string {
+			accID := accountID.Get()
+			if a, ok := findAccount(vs.snapshot.Get(), accID); ok {
+				return normalizeUIProvider(a.Provider)
+			}
+			return ""
+		}
+
+		spaceOptions := func() []string {
+			list := drives.Get()
+			cur := spaceKey.Get()
+			keys := make([]string, 0, len(list)+1)
+			seen := false
+			for _, d := range list {
+				k := (remoteSpaceRef{DriveID: d.ID, DriveType: d.DriveType, RootID: d.RootID}).key()
+				if k == cur {
+					seen = true
+				}
+				keys = append(keys, k)
+			}
+			if !seen {
+				keys = append([]string{cur}, keys...)
+			}
+			return keys
+		}
+
+		spaceOptionName := func(k string) string {
+			for _, d := range drives.Get() {
+				if (remoteSpaceRef{DriveID: d.ID, DriveType: d.DriveType, RootID: d.RootID}).key() == k {
+					return formatRemoteDriveLabel(d)
+				}
+			}
+			ref := parseRemoteSpaceKey(k)
+			pLabel := pinnedLabel.Get()
+			if ref.DriveID == "" && ref.DriveType == "" && ref.RootID == "" {
+				return tr("drive_type.default")
+			}
+			return formatRemoteDriveLabel(ipc.RemoteDriveInfo{
+				ID:        ref.DriveID,
+				DriveType: ref.DriveType,
+				RootID:    ref.RootID,
+				Name:      pLabel,
+			})
+		}
+
+		selectedDriveInfo := func() (ipc.RemoteDriveInfo, bool) {
+			cur := spaceKey.Get()
+			for _, d := range drives.Get() {
+				if (remoteSpaceRef{DriveID: d.ID, DriveType: d.DriveType, RootID: d.RootID}).key() == cur {
+					return d, true
+				}
+			}
+			return ipc.RemoteDriveInfo{}, false
+		}
+
+		drillIntoFolder := func(e ipc.RemoteTreeEntry) {
+			curSpace := parseRemoteSpaceKey(spaceKey.Peek())
+			if strings.EqualFold(curSpace.DriveType, "shared_with_me") && curSpace.RootID == "" &&
+				cleanRemoteRelPath(browsePath.Peek()) == "" &&
+				(e.DriveType != "" || e.RootID != "" || e.DriveID != "") {
+				pinnedTop = pinnedSharedFolder{
+					TopRelPath: cleanRemoteRelPath(e.RelPath),
+					DriveID:    e.DriveID,
+					DriveType:  e.DriveType,
+					RootID:     e.RootID,
+				}
+			}
+			loadRemoteEntries(ui.Current(), e.RelPath)
 		}
 
 		ui.Text(func() string { return tr(titleKey) }).Style(sectionTitleStyle, s.FontSize(15))
@@ -1256,116 +1767,323 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			})
 		})
 
-		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text(func() string { return tr("mapping_dialog.account") }).Style(fieldLabelStyle)
-			ui.SelectNamed(accountID, func() []string {
-				accs := vs.snapshot.Get().Accounts
-				ids := make([]string, 0, len(accs))
-				for _, a := range accs {
-					ids = append(ids, a.ID)
-				}
-				return ids
-			}, func(id string) string {
-				return accountDisplayName(vs.snapshot.Get(), id)
-			}).Label(func() string { return tr("mapping_dialog.account") }).Disabled(req.edit)
-		})
-
-		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text(func() string { return tr("mapping_dialog.local_dir") }).Style(fieldLabelStyle)
-			ui.Row().Style(rowCenterStyle).Children(func() {
-				ui.TextInput(localRoot).Label(func() string { return tr("mapping_dialog.local_dir") }).Placeholder(func() string { return tr("mapping_dialog.local_placeholder") }).Style(s.Grow(1), s.MinWidth(0))
-				ui.Button(func() string { return tr("action.browse") }).OnClick(func() {
-					vs.pickDir(ui.Current(), tr("mapping_dialog.select_local_title"), func(chosen string) {
-						if !isCurrentDialog() {
-							return
+		ui.ScrollView().Style(s.MaxHeight(580)).Children(func() {
+			ui.Column().Style(s.Gap(10), s.PaddingRight(4)).Children(func() {
+				ui.Column().Style(fieldGroupStyle).Children(func() {
+					ui.Text(func() string { return tr("mapping_dialog.account") }).Style(fieldLabelStyle)
+					ui.SelectNamed(accountID, func() []string {
+						accs := vs.snapshot.Get().Accounts
+						ids := make([]string, 0, len(accs))
+						for _, a := range accs {
+							ids = append(ids, a.ID)
 						}
-						localRoot.Set(chosen)
-					})
+						return ids
+					}, func(id string) string {
+						return accountDisplayName(vs.snapshot.Get(), id)
+					}).Label(func() string { return tr("mapping_dialog.account") }).Disabled(req.edit)
 				})
-			})
-		})
 
-		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text(func() string { return tr("mapping_dialog.remote_dir") }).Style(fieldLabelStyle)
-			ui.Row().Style(rowCenterStyle).Children(func() {
-				ui.TextInput(remoteRoot).Label(func() string { return tr("mapping_dialog.remote_dir") }).Placeholder(func() string { return tr("mapping_dialog.remote_placeholder") }).Style(s.Grow(1), s.MinWidth(0))
-				ui.Button(func() string { return tr("mapping_dialog.load_remote") }).OnClick(func() {
-					browserOpen.Set(true)
-					loadRemoteDirs(ui.Current(), remoteRoot.Peek())
-				})
-			})
-		})
-
-		ui.Show(browserOpen.Get, func() {
-			ui.Column().Style(subPanelStyle).Children(func() {
-				ui.Row().Style(rowCenterStyle).Children(func() {
-					ui.Text(func() string {
-						return trf("mapping_dialog.remote_prefix", map[string]any{"path": browsePath.Get()})
-					}).Style(smallMutedStyle, s.Grow(1), s.MinWidth(0))
-					ui.Button(func() string { return tr("mapping_dialog.up") }).Disabled(func() bool {
-						return browsePath.Get() == "" || browseLoading.Get()
-					}).OnClick(func() {
-						loadRemoteDirs(ui.Current(), parentRemoteRelPath(browsePath.Peek()))
+				ui.Column().Style(fieldGroupStyle).Children(func() {
+					ui.Row().Style(rowCenterStyle).Children(func() {
+						ui.Text(func() string { return tr("mapping_dialog.space") }).Style(fieldLabelStyle)
+						ui.Spacer()
+						ui.Show(drivesLoading.Get, func() {
+							ui.Text(func() string { return tr("mapping_dialog.loading_spaces") }).Style(smallMutedStyle)
+						})
+						ui.Button(func() string { return tr("mapping_dialog.reload_spaces") }).Disabled(func() bool {
+							return vs.client == nil || drivesLoading.Get() || accountID.Get() == ""
+						}).OnClick(func() {
+							loadDrives(ui.Current(), accountID.Peek(), activeSiteID.Peek())
+						})
 					})
-					ui.Button(func() string { return tr("mapping_dialog.use_folder") }).OnClick(func() {
-						remoteRoot.Set(browsePath.Peek())
-						browserOpen.Set(false)
+					ui.SelectNamed(spaceKey, spaceOptions, spaceOptionName).Label(func() string { return tr("mapping_dialog.space") }).OnChange(func() {
+						nextSpace := parseRemoteSpaceKey(spaceKey.Peek())
+						pinnedTop = pinnedSharedFolder{}
+						pinnedLabel.Set("")
+						checkedEntries.Clear()
+						browsePath.Set("")
+						browseEntries.Set(nil)
+						browseErr.Set("")
+						applySpaceChange(nextSpace)
+						if browserOpen.Peek() {
+							loadRemoteEntries(ui.Current(), "")
+						}
+					})
+					ui.Show(func() bool { return drivesErr.Get() != "" }, func() {
+						ui.Text(func() string { return drivesErr.Get() }).Style(smallMutedStyle)
+					})
+					ui.Show(func() bool {
+						d, ok := selectedDriveInfo()
+						return ok && d.ReadOnly
+					}, func() {
+						ui.Text(func() string { return tr("mapping_dialog.readonly_hint") }).Style(smallMutedStyle)
 					})
 				})
 
 				ui.Show(func() bool {
-					return browseErr.Get() != ""
+					return accountProvider() == "onedrive"
 				}, func() {
-					ui.Text(func() string { return browseErr.Get() }).Style(errorTextStyle)
-				})
-
-				ui.Show(browseLoading.Get, func() {
-					ui.Text(func() string { return tr("mapping_dialog.loading_folders") }).Style(smallMutedStyle)
-				}, func() {
-					ui.Show(func() bool {
-						return len(browseEntries.Get()) > 0
-					}, func() {
-						ui.ScrollView().Style(s.MaxHeight(140)).Children(func() {
-							ui.Column().Style(s.Gap(4)).Children(func() {
-								ui.For(browseEntries.Get, func(e ipc.RemoteTreeEntry) string {
-									return e.RelPath
-								}, func(e ipc.RemoteTreeEntry) {
-									name := path.Base(cleanRemoteRelPath(e.RelPath))
-									ui.Button(name).Label(func() string {
-										return trf("mapping_dialog.open_folder", map[string]any{"path": e.RelPath})
-									}).Style(s.Justify(s.Start)).OnClick(func() {
-										loadRemoteDirs(ui.Current(), e.RelPath)
+					ui.Column().Style(fieldGroupStyle).Children(func() {
+						ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
+							ui.Button(func() string {
+								if siteSearchOpen.Get() {
+									return tr("mapping_dialog.hide_sharepoint")
+								}
+								return tr("mapping_dialog.search_sharepoint")
+							}).OnClick(func() {
+								siteSearchOpen.Set(!siteSearchOpen.Peek())
+							})
+							ui.Show(func() bool { return activeSiteID.Get() != "" }, func() {
+								ui.Text(func() string {
+									return trf("mapping_dialog.active_site", map[string]any{"name": activeSiteName.Get()})
+								}).Style(badgePillStyle)
+								ui.Button(func() string { return tr("mapping_dialog.clear_site") }).OnClick(func() {
+									activeSiteID.Set("")
+									activeSiteName.Set("")
+									loadDrives(ui.Current(), accountID.Peek(), "")
+								})
+							})
+						})
+						ui.Show(siteSearchOpen.Get, func() {
+							ui.Column().Style(subPanelStyle).Children(func() {
+								ui.Row().Style(rowCenterStyle).Children(func() {
+									ui.TextInput(siteQuery).Label(func() string { return tr("mapping_dialog.site_query_label") }).Placeholder(func() string { return tr("mapping_dialog.site_query_placeholder") }).Style(s.Grow(1), s.MinWidth(0))
+									ui.Button(func() string { return tr("mapping_dialog.search_sites_btn") }).Disabled(func() bool {
+										return vs.client == nil || sitesLoading.Get() || strings.TrimSpace(siteQuery.Get()) == ""
+									}).OnClick(func() {
+										searchSites(ui.Current())
+									})
+								})
+								ui.Show(func() bool { return sitesErr.Get() != "" }, func() {
+									ui.Text(func() string { return sitesErr.Get() }).Style(errorTextStyle)
+								})
+								ui.Show(sitesLoading.Get, func() {
+									ui.Text(func() string { return tr("mapping_dialog.searching_sites") }).Style(smallMutedStyle)
+								}, func() {
+									ui.Show(func() bool { return len(siteResults.Get()) > 0 }, func() {
+										ui.Column().Style(s.Gap(4)).Children(func() {
+											ui.For(siteResults.Get, func(site ipc.RemoteSiteInfo) string {
+												return site.ID
+											}, func(site ipc.RemoteSiteInfo) {
+												ui.Button(site.Name).Style(s.Justify(s.Start)).OnClick(func() {
+													activeSiteID.Set(site.ID)
+													activeSiteName.Set(site.Name)
+													siteSearchOpen.Set(false)
+													loadDrives(ui.Current(), accountID.Peek(), site.ID)
+												})
+											})
+										})
+									}, func() {
+										ui.Show(func() bool { return strings.TrimSpace(siteQuery.Get()) != "" && sitesErr.Get() == "" }, func() {
+											ui.Text(func() string { return tr("mapping_dialog.no_sites") }).Style(smallMutedStyle)
+										})
 									})
 								})
 							})
 						})
-					}, func() {
-						ui.Text(func() string { return tr("mapping_dialog.no_subfolders") }).Style(smallMutedStyle)
+					})
+				})
+
+				ui.Column().Style(fieldGroupStyle).Children(func() {
+					ui.Text(func() string { return tr("mapping_dialog.local_dir") }).Style(fieldLabelStyle)
+					ui.Row().Style(rowCenterStyle).Children(func() {
+						ui.TextInput(localRoot).Label(func() string { return tr("mapping_dialog.local_dir") }).Placeholder(func() string { return tr("mapping_dialog.local_placeholder") }).Style(s.Grow(1), s.MinWidth(0))
+						ui.Button(func() string { return tr("action.browse") }).OnClick(func() {
+							vs.pickDir(ui.Current(), tr("mapping_dialog.select_local_title"), func(chosen string) {
+								if !isCurrentDialog() {
+									return
+								}
+								localRoot.Set(chosen)
+							})
+						})
+					})
+				})
+
+				ui.Column().Style(fieldGroupStyle).Children(func() {
+					ui.Text(func() string { return tr("mapping_dialog.remote_dir") }).Style(fieldLabelStyle)
+					ui.Row().Style(rowCenterStyle).Children(func() {
+						ui.TextInput(remoteRoot).Label(func() string { return tr("mapping_dialog.remote_dir") }).Placeholder(func() string { return tr("mapping_dialog.remote_placeholder") }).Style(s.Grow(1), s.MinWidth(0))
+						ui.Button(func() string { return tr("mapping_dialog.load_remote") }).OnClick(func() {
+							browserOpen.Set(true)
+							pinnedTop = pinnedSharedFolder{}
+							loadRemoteEntries(ui.Current(), remoteRoot.Peek())
+						})
+					})
+				})
+
+				ui.Show(browserOpen.Get, func() {
+					ui.Column().Style(subPanelStyle).Children(func() {
+						ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
+							ui.Text(func() string {
+								return trf("mapping_dialog.remote_prefix", map[string]any{"path": browsePath.Get()})
+							}).Style(smallMutedStyle, s.Grow(1), s.MinWidth(0))
+							ui.Button(func() string { return tr("mapping_dialog.up") }).Disabled(func() bool {
+								return browsePath.Get() == "" || browseLoading.Get()
+							}).OnClick(func() {
+								parent := parentRemoteRelPath(browsePath.Peek())
+								if parent == "" {
+									pinnedTop = pinnedSharedFolder{}
+								}
+								loadRemoteEntries(ui.Current(), parent)
+							})
+							ui.Show(func() bool {
+								return selectiveDefault.Get() != "exclude"
+							}, func() {
+								ui.Button(func() string { return tr("mapping_dialog.use_folder") }).OnClick(func() {
+									curSpace := parseRemoteSpaceKey(spaceKey.Peek())
+									target := resolveUseFolderTarget(curSpace, browsePath.Peek(), pinnedTop)
+									if target.Space != curSpace {
+										pinnedLabel.Set(cleanRemoteRelPath(pinnedTop.TopRelPath))
+										prevDriveType = target.Space.DriveType
+										spaceKey.Set(target.Space.key())
+									}
+									remoteRoot.Set(target.RemoteRoot)
+									browserOpen.Set(false)
+								})
+							})
+						})
+
+						ui.Show(func() bool {
+							return selectiveDefault.Get() == "exclude"
+						}, func() {
+							ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
+								ui.Text(func() string { return tr("mapping_dialog.opt_in_hint") }).Style(smallMutedStyle, s.Grow(1), s.MinWidth(0))
+								ui.Text(func() string {
+									return trf("mapping_dialog.selected_count", map[string]any{"count": checkedEntries.Len()})
+								}).Style(badgePillStyle)
+								ui.Show(func() bool { return checkedEntries.Len() > 0 }, func() {
+									ui.Button(func() string { return tr("action.clear") }).OnClick(func() {
+										checkedEntries.Clear()
+									})
+								})
+							})
+						})
+
+						ui.Show(func() bool {
+							return browseErr.Get() != ""
+						}, func() {
+							ui.Text(func() string { return browseErr.Get() }).Style(errorTextStyle)
+						})
+
+						ui.Show(browseLoading.Get, func() {
+							ui.Text(func() string { return tr("mapping_dialog.loading_folders") }).Style(smallMutedStyle)
+						}, func() {
+							ui.Show(func() bool {
+								return len(browseEntries.Get()) > 0
+							}, func() {
+								ui.ScrollView().Style(s.MaxHeight(160)).Children(func() {
+									ui.Column().Style(s.Gap(4)).Children(func() {
+										ui.For(browseEntries.Get, func(e ipc.RemoteTreeEntry) string {
+											return e.RelPath
+										}, func(e ipc.RemoteTreeEntry) {
+											name := path.Base(cleanRemoteRelPath(e.RelPath))
+											tag := func() string {
+												if e.IsDir {
+													return tr("mapping_dialog.entry_folder_tag")
+												}
+												return trf("mapping_dialog.entry_file_tag", map[string]any{"size": formatBytes(e.Size)})
+											}
+											ui.Show(func() bool {
+												return selectiveDefault.Get() == "exclude"
+											}, func() {
+												checked := ui.NewSignal(checkedEntries.PeekHas(e.RelPath))
+												ui.Watch(func() bool {
+													return checkedEntries.Has(e.RelPath)
+												}, func(v, _ bool) {
+													checked.Set(v)
+												})
+												ui.Row().Style(rowCenterStyle).Children(func() {
+													ui.Checkbox(checked, name).Label(func() string {
+														return trf("mapping_dialog.select_entry", map[string]any{"path": e.RelPath})
+													}).Style(s.Grow(1), s.MinWidth(0)).OnChange(func() {
+														checkedEntries.Set(e.RelPath, checked.Peek())
+													})
+													ui.Text(tag).Style(smallMutedStyle)
+													if e.ReadOnly {
+														ui.Text(func() string { return tr("mapping_dialog.drive_readonly") }).Style(badgePillStyle)
+													}
+													if e.IsDir {
+														ui.Button(func() string { return tr("mapping_dialog.open_btn") }).Label(func() string {
+															return trf("mapping_dialog.open_folder", map[string]any{"path": e.RelPath})
+														}).OnClick(func() {
+															drillIntoFolder(e)
+														})
+													}
+												})
+											}, func() {
+												if e.IsDir {
+													ui.Row().Style(rowCenterStyle).Children(func() {
+														ui.Button(name).Label(func() string {
+															return trf("mapping_dialog.open_folder", map[string]any{"path": e.RelPath})
+														}).Style(s.Grow(1), s.MinWidth(0), s.Justify(s.Start)).OnClick(func() {
+															drillIntoFolder(e)
+														})
+														ui.Text(tag).Style(smallMutedStyle)
+														if e.ReadOnly {
+															ui.Text(func() string { return tr("mapping_dialog.drive_readonly") }).Style(badgePillStyle)
+														}
+													})
+												} else {
+													ui.Row().Style(rowCenterStyle, s.Padding(4, 8)).Children(func() {
+														ui.Text(name).Style(bodyStyle, s.Grow(1), s.MinWidth(0))
+														ui.Text(tag).Style(smallMutedStyle)
+														if e.ReadOnly {
+															ui.Text(func() string { return tr("mapping_dialog.drive_readonly") }).Style(badgePillStyle)
+														}
+													})
+												}
+											})
+										})
+									})
+								})
+							}, func() {
+								ui.Text(func() string { return tr("mapping_dialog.no_subfolders") }).Style(smallMutedStyle)
+							})
+						})
+					})
+				})
+
+				ui.Row().Style(rowStyle).Children(func() {
+					ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Text(func() string { return tr("mapping_dialog.mode") }).Style(fieldLabelStyle)
+						ui.SelectNamed(mode, mappingModes, friendlySyncMode).Label(func() string { return tr("mapping_dialog.mode") }).OnChange(func() {
+							modeOverridden = true
+						})
+					})
+					ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Text(func() string { return tr("mapping_dialog.selective_default") }).Style(fieldLabelStyle)
+						ui.SelectNamed(selectiveDefault, selectiveDefaults, friendlySelectiveDefault).Label(func() string { return tr("mapping_dialog.selective_default") }).OnChange(func() {
+							selectiveOverridden = true
+						})
+					})
+				})
+
+				ui.Show(func() bool {
+					return mode.Get() == "backup"
+				}, func() {
+					ui.Checkbox(backupDeleteRemote, tr("mappings.backup_delete_remote"))
+				})
+
+				ui.Show(func() bool {
+					return mode.Get() == "download"
+				}, func() {
+					ui.Column().Style(s.Gap(2)).Children(func() {
+						ui.Checkbox(downloadDeleteLocal, tr("mappings.download_delete_local"))
+						ui.Text(func() string { return tr("mapping_dialog.download_delete_local_hint") }).Style(smallMutedStyle)
+					})
+				})
+
+				ui.Row().Style(rowStyle).Children(func() {
+					ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Text(func() string { return tr("mapping_dialog.conflict_policy") }).Style(fieldLabelStyle)
+						ui.SelectNamed(conflictPolicy, conflictPolicies, friendlyPolicy).Label(func() string { return tr("mapping_dialog.conflict_policy") })
+					})
+					ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Text(func() string { return tr("mapping_dialog.poll_interval") }).Style(fieldLabelStyle)
+						ui.TextInput(pollIntervalStr).Label(func() string { return tr("mapping_dialog.poll_interval") }).Placeholder(func() string { return tr("mapping_dialog.poll_placeholder") })
 					})
 				})
 			})
-		})
-
-		ui.Row().Style(rowStyle).Children(func() {
-			ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
-				ui.Text(func() string { return tr("mapping_dialog.mode") }).Style(fieldLabelStyle)
-				ui.SelectNamed(mode, mappingModes, friendlyMode).Label(func() string { return tr("mapping_dialog.mode") })
-			})
-			ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
-				ui.Text(func() string { return tr("mapping_dialog.conflict_policy") }).Style(fieldLabelStyle)
-				ui.SelectNamed(conflictPolicy, conflictPolicies, friendlyPolicy).Label(func() string { return tr("mapping_dialog.conflict_policy") })
-			})
-		})
-
-		ui.Show(func() bool {
-			return mode.Get() == "backup"
-		}, func() {
-			ui.Checkbox(backupDeleteRemote, tr("mappings.backup_delete_remote"))
-		})
-
-		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text(func() string { return tr("mapping_dialog.poll_interval") }).Style(fieldLabelStyle)
-			ui.TextInput(pollIntervalStr).Label(func() string { return tr("mapping_dialog.poll_interval") }).Placeholder(func() string { return tr("mapping_dialog.poll_placeholder") })
 		})
 
 		ui.Row().Style(rowCenterStyle, s.Justify(s.End)).Children(func() {
@@ -1383,10 +2101,16 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 					return
 				}
 				accID := strings.TrimSpace(accountID.Peek())
+				curSpace := parseRemoteSpaceKey(spaceKey.Peek())
 				local := strings.TrimSpace(localRoot.Peek())
 				remote := strings.TrimSpace(remoteRoot.Peek())
 				md := mode.Peek()
 				delRemote := md == "backup" && backupDeleteRemote.Peek()
+				delLocal := md == "download" && downloadDeleteLocal.Peek()
+				selDef := selectiveDefault.Peek()
+				if selDef == "" {
+					selDef = "include"
+				}
 				policy := conflictPolicy.Peek()
 				pollRaw := strings.TrimSpace(pollIntervalStr.Peek())
 				pollSec := 0
@@ -1406,6 +2130,10 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 					dialogErr.Set(tr("mapping_dialog.err_local_required"))
 					return
 				}
+				var initialRules []ipc.SelectiveRuleDTO
+				if !req.edit && selDef == "exclude" {
+					initialRules = buildInitialSelectiveRules(checkedEntries.PeekKeys(), remote)
+				}
 
 				c := ui.Current()
 				dialogErr.Set("")
@@ -1414,23 +2142,34 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 					var err error
 					if req.edit {
 						_, err = vs.client.UpdateMapping(context.Background(), ipc.MappingUpdateParams{
-							MappingID:          req.mapping.ID,
-							LocalRoot:          &local,
-							RemoteRoot:         &remote,
-							Mode:               &md,
-							BackupDeleteRemote: &delRemote,
-							ConflictPolicy:     &policy,
-							PollIntervalSec:    &pollSec,
+							MappingID:           req.mapping.ID,
+							LocalRoot:           &local,
+							RemoteRoot:          &remote,
+							RemoteDriveID:       &curSpace.DriveID,
+							RemoteDriveType:     &curSpace.DriveType,
+							RemoteRootID:        &curSpace.RootID,
+							Mode:                &md,
+							BackupDeleteRemote:  &delRemote,
+							DownloadDeleteLocal: &delLocal,
+							SelectiveDefault:    &selDef,
+							ConflictPolicy:      &policy,
+							PollIntervalSec:     &pollSec,
 						})
 					} else {
 						_, err = vs.client.CreateMapping(context.Background(), ipc.MappingCreateParams{
-							AccountID:          accID,
-							LocalRoot:          local,
-							RemoteRoot:         remote,
-							Mode:               md,
-							BackupDeleteRemote: delRemote,
-							ConflictPolicy:     policy,
-							PollIntervalSec:    pollSec,
+							AccountID:             accID,
+							RemoteDriveID:         curSpace.DriveID,
+							RemoteDriveType:       curSpace.DriveType,
+							RemoteRootID:          curSpace.RootID,
+							LocalRoot:             local,
+							RemoteRoot:            remote,
+							Mode:                  md,
+							BackupDeleteRemote:    delRemote,
+							DownloadDeleteLocal:   delLocal,
+							SelectiveDefault:      selDef,
+							InitialSelectiveRules: initialRules,
+							ConflictPolicy:        policy,
+							PollIntervalSec:       pollSec,
 						})
 					}
 					c.Post(func() {

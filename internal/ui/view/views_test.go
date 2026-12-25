@@ -567,7 +567,8 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 
 	var (
 		mu             sync.Mutex
-		savedSelective *ipc.SelectiveSyncSetParams
+		savedUpdate    *ipc.MappingUpdateParams
+		listTreeCalls  []ipc.RemoteListTreeParams
 		ignoreByScope = map[string][]string{
 			"global": {"*.tmp"},
 			"map-1":  {"build/"},
@@ -594,7 +595,7 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 			}}}, nil
 		case ipc.MethodMappingList:
 			return ipc.MappingListResult{Mappings: []ipc.MappingInfo{{
-				ID: "map-1", AccountID: "acc-1", LocalRoot: "/work", RemoteRoot: "Work", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now,
+				ID: "map-1", AccountID: "acc-1", LocalRoot: "/work", RemoteRoot: "Work", Mode: "two_way", SelectiveDefault: "include", Status: "idle", CreatedAt: now, UpdatedAt: now,
 			}}}, nil
 		case ipc.MethodConflictList:
 			return ipc.ConflictListResult{}, nil
@@ -605,16 +606,24 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 			if err := json.Unmarshal(req.Params, &p); err != nil {
 				return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
 			}
-			if p.Path != "Work" {
-				return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "expected remote.list_tree path Work, got " + p.Path}
+			listTreeCalls = append(listTreeCalls, p)
+			if p.Recursive {
+				return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "expected lazy Recursive=false"}
 			}
-			return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
-				{RelPath: "Work", IsDir: true},
-				{RelPath: "Work/Projects", IsDir: true},
-				{RelPath: "Work/Projects/Archive", IsDir: true},
-				{RelPath: "Other", IsDir: true},
-				{RelPath: "WorkOther/ShouldSkip", IsDir: true},
-			}}, nil
+			if p.Path == "Work" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "Work", IsDir: true},
+					{RelPath: "Work/Projects", IsDir: true},
+					{RelPath: "Other", IsDir: true},
+					{RelPath: "WorkOther/ShouldSkip", IsDir: true},
+				}}, nil
+			}
+			if p.Path == "Work/Projects" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "Work/Projects/Archive", IsDir: true},
+				}}, nil
+			}
+			return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "unexpected remote.list_tree path " + p.Path}
 		case ipc.MethodSelectiveSyncGet:
 			return ipc.SelectiveSyncGetResult{
 				MappingID: "map-1",
@@ -622,12 +631,22 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 					{RelPath: "Projects", Rule: "include", AutoSyncNewChildren: false},
 				},
 			}, nil
-		case ipc.MethodSelectiveSyncSet:
-			var p ipc.SelectiveSyncSetParams
+		case ipc.MethodMappingUpdate:
+			var p ipc.MappingUpdateParams
 			_ = json.Unmarshal(req.Params, &p)
 			cp := p
-			savedSelective = &cp
-			return ipc.SelectiveSyncGetResult{MappingID: p.MappingID, Rules: p.Rules}, nil
+			savedUpdate = &cp
+			return ipc.MappingInfo{
+				ID:               p.MappingID,
+				AccountID:        "acc-1",
+				LocalRoot:        "/work",
+				RemoteRoot:       "Work",
+				Mode:             "two_way",
+				SelectiveDefault: "include",
+				Status:           "idle",
+				CreatedAt:        now,
+				UpdatedAt:        now,
+			}, nil
 		case ipc.MethodIgnoreGet:
 			var p ipc.IgnoreGetParams
 			_ = json.Unmarshal(req.Params, &p)
@@ -671,13 +690,27 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 		}
 	})
 
-	waitUntil(t, 2*time.Second, "remote tree and global ignore loaded", func() bool {
+	waitUntil(t, 2*time.Second, "remote tree root and global ignore loaded", func() bool {
 		h.tt.Frame()
-		return h.tt.HasText("Projects") && h.tt.HasText("Archive") && h.tt.HasText("*.tmp")
+		return h.tt.HasText("Projects") && h.tt.HasText("*.tmp")
 	})
+	if h.tt.HasText("Archive") {
+		t.Fatalf("expected Archive not yet loaded before expanding Projects; texts=%v", h.tt.Texts())
+	}
 	if h.tt.HasText("Other") || h.tt.HasText("ShouldSkip") {
 		t.Fatalf("out-of-root remote entries leaked into selective sync tree; texts=%v", h.tt.Texts())
 	}
+
+	// Expand Projects lazily to load Archive.
+	if err := h.tt.Focus("Remote Files & Folders"); err != nil {
+		t.Fatalf("focus selective tree: %v", err)
+	}
+	h.tt.Key(0, ui.KeyDown)
+	h.tt.Key(0, ui.KeyRight)
+	waitUntil(t, 2*time.Second, "Archive lazily loaded on expand", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Archive")
+	})
 
 	// Toggle Projects to exclude and enable auto_sync_new_children on Projects.
 	if err := h.tt.Click("Include Projects"); err != nil {
@@ -690,19 +723,24 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 		t.Fatalf("click Save Selective Rules: %v", err)
 	}
 
-	waitUntil(t, 2*time.Second, "selective_sync.set RPC", func() bool {
+	waitUntil(t, 2*time.Second, "mapping.update RPC", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return savedSelective != nil
+		return savedUpdate != nil
 	})
 	h.tt.Frame()
 
 	mu.Lock()
-	sel := savedSelective
+	upd := savedUpdate
+	calls := slices.Clone(listTreeCalls)
 	mu.Unlock()
-	if sel.MappingID != "map-1" || len(sel.Rules) != 1 ||
-		sel.Rules[0].RelPath != "Projects" || sel.Rules[0].Rule != "exclude" || !sel.Rules[0].AutoSyncNewChildren {
-		t.Fatalf("unexpected SelectiveSyncSetParams: %+v", sel)
+	if upd.MappingID != "map-1" || upd.SelectiveDefault == nil || *upd.SelectiveDefault != "include" ||
+		upd.SelectiveRules == nil || len(*upd.SelectiveRules) != 1 ||
+		(*upd.SelectiveRules)[0].RelPath != "Projects" || (*upd.SelectiveRules)[0].Rule != "exclude" || !(*upd.SelectiveRules)[0].AutoSyncNewChildren {
+		t.Fatalf("unexpected MappingUpdateParams: %+v", upd)
+	}
+	if len(calls) < 2 || calls[0].Recursive || calls[1].Recursive {
+		t.Fatalf("expected lazy Recursive=false list_tree calls, got %+v", calls)
 	}
 
 	// Verify global ignore options + descriptions render, toggle both, edit patterns, and save.
@@ -1506,8 +1544,8 @@ func TestRulesTab_LoadingAndRulesErrorGuardAndStaleSaveIgnored(t *testing.T) {
 				return nil, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "rules load failed"}
 			}
 			return ipc.SelectiveSyncGetResult{MappingID: p.MappingID, Rules: rules}, nil
-		case ipc.MethodSelectiveSyncSet:
-			var p ipc.SelectiveSyncSetParams
+		case ipc.MethodMappingUpdate:
+			var p ipc.MappingUpdateParams
 			_ = json.Unmarshal(req.Params, &p)
 			shouldBlock := blockSelSave
 			mu.Unlock()
@@ -1518,7 +1556,7 @@ func TestRulesTab_LoadingAndRulesErrorGuardAndStaleSaveIgnored(t *testing.T) {
 				}
 				<-selSaveRel
 			}
-			return ipc.SelectiveSyncGetResult{MappingID: p.MappingID, Rules: p.Rules}, nil
+			return ipc.MappingInfo{ID: p.MappingID, AccountID: "acc-1", Mode: "two_way", SelectiveDefault: "include", Status: "idle", CreatedAt: now, UpdatedAt: now}, nil
 		case ipc.MethodIgnoreGet:
 			var p ipc.IgnoreGetParams
 			_ = json.Unmarshal(req.Params, &p)
@@ -1610,7 +1648,7 @@ func TestRulesTab_SwitchMappingTreeErrorAndDeleteDuringInitialLoad(t *testing.T)
 	// while GetSelectiveSync succeeds must NOT keep map-1's Docs rendered or savable under map-2.
 	var (
 		mu       sync.Mutex
-		savedSet *ipc.SelectiveSyncSetParams
+		savedUpd *ipc.MappingUpdateParams
 	)
 	h := newViewTestHarness(t, TabRules, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
 		mu.Lock()
@@ -1647,12 +1685,12 @@ func TestRulesTab_SwitchMappingTreeErrorAndDeleteDuringInitialLoad(t *testing.T)
 				return ipc.SelectiveSyncGetResult{MappingID: "map-1", Rules: []ipc.SelectiveRuleDTO{{RelPath: "Docs", Rule: "include"}}}, nil
 			}
 			return ipc.SelectiveSyncGetResult{MappingID: "map-2", Rules: []ipc.SelectiveRuleDTO{{RelPath: "OnlyMap2", Rule: "exclude"}}}, nil
-		case ipc.MethodSelectiveSyncSet:
-			var p ipc.SelectiveSyncSetParams
+		case ipc.MethodMappingUpdate:
+			var p ipc.MappingUpdateParams
 			_ = json.Unmarshal(req.Params, &p)
 			cp := p
-			savedSet = &cp
-			return ipc.SelectiveSyncGetResult{MappingID: p.MappingID, Rules: p.Rules}, nil
+			savedUpd = &cp
+			return ipc.MappingInfo{ID: p.MappingID, AccountID: "acc-1", Mode: "two_way", SelectiveDefault: "include", Status: "idle", CreatedAt: now, UpdatedAt: now}, nil
 		case ipc.MethodIgnoreGet:
 			var p ipc.IgnoreGetParams
 			_ = json.Unmarshal(req.Params, &p)
@@ -1679,17 +1717,17 @@ func TestRulesTab_SwitchMappingTreeErrorAndDeleteDuringInitialLoad(t *testing.T)
 	if err := h.tt.Click("Save Selective Rules"); err != nil {
 		t.Fatalf("click Save Selective Rules on map-2: %v", err)
 	}
-	waitUntil(t, 2*time.Second, "map-2 selective_sync.set completed", func() bool {
+	waitUntil(t, 2*time.Second, "map-2 mapping.update completed", func() bool {
 		h.tt.Frame()
 		mu.Lock()
 		defer mu.Unlock()
-		return savedSet != nil
+		return savedUpd != nil
 	})
 	mu.Lock()
-	got := savedSet
+	got := savedUpd
 	mu.Unlock()
-	if got.MappingID != "map-2" || len(got.Rules) != 1 || got.Rules[0].RelPath != "OnlyMap2" {
-		t.Fatalf("unexpected SelectiveSyncSetParams for map-2: %+v", got)
+	if got.MappingID != "map-2" || got.SelectiveRules == nil || len(*got.SelectiveRules) != 1 || (*got.SelectiveRules)[0].RelPath != "OnlyMap2" {
+		t.Fatalf("unexpected MappingUpdateParams for map-2: %+v", got)
 	}
 	h.assertCleanGraph()
 
@@ -2376,4 +2414,777 @@ func TestAccountsTab_OAuthLoopbackAutoPollAndCancel(t *testing.T) {
 		}
 		h.assertCleanGraph()
 	})
+}
+
+func TestApplySpaceSelectionDefaults(t *testing.T) {
+	// Selecting shared_with_me from default applies download + exclude.
+	got := applySpaceSelectionDefaults(spaceSelectionInput{
+		PrevDriveType:    "",
+		NextDriveType:    "shared_with_me",
+		Mode:             "two_way",
+		SelectiveDefault: "include",
+	})
+	if got.Mode != "download" || got.SelectiveDefault != "exclude" {
+		t.Fatalf("select shared_with_me = %+v, want download + exclude", got)
+	}
+
+	// Switching away without user overrides restores two_way + include.
+	got = applySpaceSelectionDefaults(spaceSelectionInput{
+		PrevDriveType:    "shared_with_me",
+		NextDriveType:    "team_drive",
+		Mode:             "download",
+		SelectiveDefault: "exclude",
+	})
+	if got.Mode != "two_way" || got.SelectiveDefault != "include" {
+		t.Fatalf("switch away without override = %+v, want two_way + include", got)
+	}
+
+	// Manual Mode override stays intact on shared_with_me and when switching away, while untouched SelectiveDefault restores.
+	got = applySpaceSelectionDefaults(spaceSelectionInput{
+		PrevDriveType:       "shared_with_me",
+		NextDriveType:       "team_drive",
+		Mode:                "two_way",
+		SelectiveDefault:    "exclude",
+		ModeOverridden:      true,
+		SelectiveOverridden: false,
+	})
+	if got.Mode != "two_way" || got.SelectiveDefault != "include" {
+		t.Fatalf("mode overridden switch away = %+v, want two_way + include", got)
+	}
+
+	// Manual SelectiveDefault override on shared_with_me stays intact when switching spaces.
+	got = applySpaceSelectionDefaults(spaceSelectionInput{
+		PrevDriveType:       "",
+		NextDriveType:       "shared_with_me",
+		Mode:                "backup",
+		SelectiveDefault:    "include",
+		ModeOverridden:      true,
+		SelectiveOverridden: true,
+	})
+	if got.Mode != "backup" || got.SelectiveDefault != "include" {
+		t.Fatalf("both overridden entering shared_with_me = %+v, want backup + include", got)
+	}
+
+	// Manual download override on shared_with_me stays download when switching away.
+	got = applySpaceSelectionDefaults(spaceSelectionInput{
+		PrevDriveType:       "shared_with_me",
+		NextDriveType:       "documentLibrary",
+		Mode:                "download",
+		SelectiveDefault:    "exclude",
+		ModeOverridden:      true,
+		SelectiveOverridden: true,
+	})
+	if got.Mode != "download" || got.SelectiveDefault != "exclude" {
+		t.Fatalf("manual download+exclude preserved = %+v, want download + exclude", got)
+	}
+}
+
+func TestResolveUseFolderTarget(t *testing.T) {
+	sharedSpace := remoteSpaceRef{DriveType: "shared_with_me"}
+
+	// Staying at shared_with_me root keeps shared_with_me.
+	got := resolveUseFolderTarget(sharedSpace, "", pinnedSharedFolder{})
+	if got.Space != sharedSpace || got.RemoteRoot != "" {
+		t.Fatalf("shared_with_me root = %+v, want shared_with_me with empty RemoteRoot", got)
+	}
+
+	// Google Drive pinnable shared folder (DriveType: "shared_folder", RootID: "g-fld-1").
+	gPinned := pinnedSharedFolder{
+		TopRelPath: "TeamDocs",
+		DriveID:    "",
+		DriveType:  "shared_folder",
+		RootID:     "g-fld-1",
+	}
+	got = resolveUseFolderTarget(sharedSpace, "TeamDocs", gPinned)
+	if got.Space != (remoteSpaceRef{DriveType: "shared_folder", RootID: "g-fld-1"}) || got.RemoteRoot != "" {
+		t.Fatalf("gdrive pinned top = %+v", got)
+	}
+	got = resolveUseFolderTarget(sharedSpace, "TeamDocs/2026/Q1", gPinned)
+	if got.Space != (remoteSpaceRef{DriveType: "shared_folder", RootID: "g-fld-1"}) || got.RemoteRoot != "2026/Q1" {
+		t.Fatalf("gdrive pinned sub = %+v", got)
+	}
+
+	// OneDrive sharer folder (DriveID + native DriveType + RootID).
+	odPinned := pinnedSharedFolder{
+		TopRelPath: "Budget",
+		DriveID:    "sharer-drv-1",
+		DriveType:  "business",
+		RootID:     "od-item-99",
+	}
+	got = resolveUseFolderTarget(sharedSpace, "Budget/FY26", odPinned)
+	if got.Space != (remoteSpaceRef{DriveID: "sharer-drv-1", DriveType: "business", RootID: "od-item-99"}) || got.RemoteRoot != "FY26" {
+		t.Fatalf("onedrive pinned sub = %+v", got)
+	}
+
+	// Dropbox shared folder (DriveID + dropbox_namespace).
+	dbPinned := pinnedSharedFolder{
+		TopRelPath: "Design",
+		DriveID:    "ns-777",
+		DriveType:  "dropbox_namespace",
+		RootID:     "",
+	}
+	got = resolveUseFolderTarget(sharedSpace, "Design", dbPinned)
+	if got.Space != (remoteSpaceRef{DriveID: "ns-777", DriveType: "dropbox_namespace"}) || got.RemoteRoot != "" {
+		t.Fatalf("dropbox pinned top = %+v", got)
+	}
+
+	// Non-shared_with_me space keeps original space fields and sets RemoteRoot.
+	tdSpace := remoteSpaceRef{DriveID: "td-1", DriveType: "team_drive"}
+	got = resolveUseFolderTarget(tdSpace, "Eng/Specs", pinnedSharedFolder{})
+	if got.Space != tdSpace || got.RemoteRoot != "Eng/Specs" {
+		t.Fatalf("team_drive = %+v", got)
+	}
+}
+
+func TestBuildInitialSelectiveRules(t *testing.T) {
+	rules := buildInitialSelectiveRules([]string{
+		"TeamDocs/Q1.pdf",
+		"budget.xlsx",
+		"TeamDocs/Q1.pdf",
+		"/TeamDocs/Archive/",
+	}, "")
+	want := []ipc.SelectiveRuleDTO{
+		{RelPath: "TeamDocs/Archive", Rule: "include"},
+		{RelPath: "TeamDocs/Q1.pdf", Rule: "include"},
+		{RelPath: "budget.xlsx", Rule: "include"},
+	}
+	if !slices.Equal(rules, want) {
+		t.Fatalf("buildInitialSelectiveRules root = %+v, want %+v", rules, want)
+	}
+
+	scoped := buildInitialSelectiveRules([]string{
+		"Work/TeamDocs/Q1.pdf",
+		"Work/Notes.txt",
+		"Outside/Skip.txt",
+	}, "Work")
+	wantScoped := []ipc.SelectiveRuleDTO{
+		{RelPath: "Notes.txt", Rule: "include"},
+		{RelPath: "TeamDocs/Q1.pdf", Rule: "include"},
+	}
+	if !slices.Equal(scoped, wantScoped) {
+		t.Fatalf("buildInitialSelectiveRules scoped = %+v, want %+v", scoped, wantScoped)
+	}
+}
+
+func TestRulesHelpers_MergeLazyTreeAndSwitchSelectiveDefaultDraft(t *testing.T) {
+	// Root lazy load includes both folders and files; folders remain Loaded=false.
+	roots := mergeLazyTreeChildren(nil, "", []ipc.RemoteTreeEntry{
+		{RelPath: "readme.md", IsDir: false, Size: 2048},
+		{RelPath: "TeamA", IsDir: true},
+		{RelPath: "Archive", IsDir: true},
+	}, nil)
+	if len(roots) != 3 {
+		t.Fatalf("root count = %d, want 3", len(roots))
+	}
+	// Folders sorted before files, alphabetically.
+	if roots[0].RelPath != "Archive" || !roots[0].IsDir || roots[0].Loaded ||
+		roots[1].RelPath != "TeamA" || !roots[1].IsDir || roots[1].Loaded ||
+		roots[2].RelPath != "readme.md" || roots[2].IsDir || roots[2].Size != 2048 || roots[2].Children != nil {
+		t.Fatalf("unexpected sorted root nodes: %+v, %+v, %+v", roots[0], roots[1], roots[2])
+	}
+
+	// Expanding TeamA merges children and marks TeamA.Loaded = true.
+	roots = mergeLazyTreeChildren(roots, "TeamA", []ipc.RemoteTreeEntry{
+		{RelPath: "TeamA/spec.pdf", IsDir: false, Size: 5120},
+		{RelPath: "TeamA/Sub", IsDir: true},
+	}, nil)
+	if !roots[1].Loaded || len(roots[1].Children) != 2 {
+		t.Fatalf("expected TeamA Loaded=true with 2 children, got %+v", roots[1])
+	}
+	if roots[1].Children[0].RelPath != "TeamA/Sub" || !roots[1].Children[0].IsDir ||
+		roots[1].Children[1].RelPath != "TeamA/spec.pdf" || roots[1].Children[1].IsDir {
+		t.Fatalf("unexpected TeamA children: %+v", roots[1].Children)
+	}
+
+	// Switching include -> exclude pre-checks visible non-excluded top-level items (TeamA, readme.md)
+	// while preserving Archive as excluded without mutating the input map.
+	orig := map[string]ipc.SelectiveRuleDTO{
+		"Archive": {RelPath: "Archive", Rule: "exclude"},
+	}
+	draft := switchSelectiveDefaultDraft("include", "exclude", roots, orig)
+	if _, leaked := orig["TeamA"]; leaked {
+		t.Fatalf("switchSelectiveDefaultDraft mutated input map: %+v", orig)
+	}
+	if draft["TeamA"].Rule != "include" || draft["readme.md"].Rule != "include" || draft["Archive"].Rule != "exclude" {
+		t.Fatalf("unexpected draft rules after include->exclude: %+v", draft)
+	}
+}
+
+func TestMappingsTab_SpacesSharePointSearchDownloadAndOptInBrowser(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var (
+		mu             sync.Mutex
+		mappings       []ipc.MappingInfo
+		driveCalls     []ipc.RemoteListDrivesParams
+		siteCalls      []ipc.RemoteSearchSitesParams
+		treeCalls      []ipc.RemoteListTreeParams
+		createdParams  []ipc.MappingCreateParams
+	)
+
+	h := newViewTestHarness(t, TabAccounts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 2, MappingCount: len(mappings)}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{
+				{ID: "acc-od", Provider: "onedrive", DisplayName: "Work OneDrive", Status: "active", CreatedAt: now, UpdatedAt: now},
+				{ID: "acc-gd", Provider: "gdrive", DisplayName: "Personal Google", Status: "active", CreatedAt: now, UpdatedAt: now},
+			}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{Mappings: slices.Clone(mappings)}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodRemoteListDrives:
+			var p ipc.RemoteListDrivesParams
+			_ = json.Unmarshal(req.Params, &p)
+			driveCalls = append(driveCalls, p)
+			if p.AccountID == "acc-od" && p.SiteID == "site-fin" {
+				return ipc.RemoteListDrivesResult{Drives: []ipc.RemoteDriveInfo{
+					{ID: "drv-fin-1", DriveType: "documentLibrary", Name: "Finance Docs", IsShared: true},
+				}}, nil
+			}
+			if p.AccountID == "acc-od" {
+				return ipc.RemoteListDrivesResult{Drives: []ipc.RemoteDriveInfo{
+					{ID: "drv-od-me", DriveType: "personal", Name: "OneDrive", IsDefault: true},
+					{ID: "drv-od-ro", DriveType: "documentLibrary", Name: "Engineering", ReadOnly: true, IsShared: true},
+					{ID: "", DriveType: "shared_with_me", Name: "Shared with me", IsShared: true},
+				}}, nil
+			}
+			return ipc.RemoteListDrivesResult{Drives: []ipc.RemoteDriveInfo{
+				{ID: "", DriveType: "", Name: "My Drive", IsDefault: true},
+				{ID: "td-1", DriveType: "team_drive", Name: "Team Alpha", ReadOnly: true, IsShared: true},
+				{ID: "", DriveType: "shared_with_me", Name: "Shared with me", IsShared: true},
+			}}, nil
+		case ipc.MethodRemoteSearchSites:
+			var p ipc.RemoteSearchSitesParams
+			_ = json.Unmarshal(req.Params, &p)
+			siteCalls = append(siteCalls, p)
+			return ipc.RemoteSearchSitesResult{Sites: []ipc.RemoteSiteInfo{
+				{ID: "site-fin", Name: "Finance Portal", WebURL: "https://contoso.sharepoint.com/sites/fin"},
+			}}, nil
+		case ipc.MethodRemoteListTree:
+			var p ipc.RemoteListTreeParams
+			_ = json.Unmarshal(req.Params, &p)
+			treeCalls = append(treeCalls, p)
+			if p.Recursive {
+				return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "dialog browser must use Recursive=false"}
+			}
+			if p.RemoteDriveType == "shared_with_me" && p.Path == "" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "TeamDocs", IsDir: true, DriveType: "shared_folder", RootID: "fld-shared-1", Owner: "Alice"},
+					{RelPath: "budget.xlsx", IsDir: false, Size: 4096, ReadOnly: true, Owner: "Bob"},
+				}}, nil
+			}
+			if p.RemoteDriveType == "shared_with_me" && p.Path == "TeamDocs" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "TeamDocs/Q1.pdf", IsDir: false, Size: 8192},
+				}}, nil
+			}
+			return ipc.RemoteListTreeResult{}, nil
+		case ipc.MethodMappingCreate:
+			var p ipc.MappingCreateParams
+			_ = json.Unmarshal(req.Params, &p)
+			createdParams = append(createdParams, p)
+			m := ipc.MappingInfo{
+				ID:                  "map-" + string(rune('1'+len(mappings))),
+				AccountID:           p.AccountID,
+				RemoteDriveID:       p.RemoteDriveID,
+				RemoteDriveType:     p.RemoteDriveType,
+				RemoteRootID:        p.RemoteRootID,
+				LocalRoot:           p.LocalRoot,
+				RemoteRoot:          p.RemoteRoot,
+				Mode:                p.Mode,
+				BackupDeleteRemote:  p.BackupDeleteRemote,
+				DownloadDeleteLocal: p.DownloadDeleteLocal,
+				SelectiveDefault:    p.SelectiveDefault,
+				ConflictPolicy:      p.ConflictPolicy,
+				Status:              "idle",
+				CreatedAt:           now,
+				UpdatedAt:           now,
+			}
+			mappings = append(mappings, m)
+			return m, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+
+	if err := h.tt.Click("New Mapping"); err != nil {
+		t.Fatalf("click New Mapping: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "onedrive drives loaded", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return len(driveCalls) >= 1
+	})
+
+	// Search SharePoint sites on OneDrive and load Finance Docs.
+	if err := h.tt.Click("Search SharePoint Sites"); err != nil {
+		t.Fatalf("open SharePoint search: %v", err)
+	}
+	h.fillInput("SharePoint Site Query", "Finance")
+	if err := h.tt.Click("Search Sites"); err != nil {
+		t.Fatalf("click Search Sites: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "SharePoint site result visible", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Finance Portal")
+	})
+	if err := h.tt.Click("Finance Portal"); err != nil {
+		t.Fatalf("select SharePoint site: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "Finance Docs library selected", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Finance Docs · SharePoint")
+	})
+
+	// Switch account to Google Drive and verify drives reload & SharePoint search hides.
+	h.selectOption("Account", "Personal Google")
+	waitUntil(t, 2*time.Second, "gdrive drives loaded", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range driveCalls {
+			if c.AccountID == "acc-gd" {
+				return true
+			}
+		}
+		return false
+	})
+	if h.tt.HasText("Search SharePoint Sites") {
+		t.Fatalf("SharePoint search must hide for gdrive; texts=%v", h.tt.Texts())
+	}
+
+	// Select Shared with me -> defaults Mode=download and Selective Sync Mode=exclude.
+	h.selectOption("Remote Space", "Shared with me")
+	h.tt.Frame()
+	if !h.tt.HasText("download_delete_local") {
+		t.Fatalf("expected download_delete_local checkbox when mode auto-set to download; texts=%v", h.tt.Texts())
+	}
+	if h.tt.Checked("download_delete_local") {
+		t.Fatalf("download_delete_local must default to unchecked")
+	}
+
+	// Open remote browser: shows BOTH folders and files, allows opt-in checking across folders.
+	if err := h.tt.Click("Load Remote"); err != nil {
+		t.Fatalf("click Load Remote: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "shared_with_me root entries rendered", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("TeamDocs") && h.tt.HasText("budget.xlsx")
+	})
+	if err := h.tt.Click("Select budget.xlsx"); err != nil {
+		t.Fatalf("check budget.xlsx: %v", err)
+	}
+	if err := h.tt.Click("Open folder TeamDocs"); err != nil {
+		t.Fatalf("open TeamDocs: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "TeamDocs/Q1.pdf rendered", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Q1.pdf")
+	})
+	if err := h.tt.Click("Select TeamDocs/Q1.pdf"); err != nil {
+		t.Fatalf("check TeamDocs/Q1.pdf: %v", err)
+	}
+	h.tt.Frame()
+	if !h.tt.HasText("2 selected") {
+		t.Fatalf("expected selected counter '2 selected'; texts=%v", h.tt.Texts())
+	}
+
+	h.fillInput("Local Directory", "/downloads/shared")
+	if err := h.tt.Click("Create Mapping"); err != nil {
+		t.Fatalf("click Create Mapping: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "opt-in shared_with_me mapping created", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return len(createdParams) == 1 && len(h.client.Snapshot().Mappings) == 1
+	})
+
+	mu.Lock()
+	cr1 := createdParams[0]
+	mu.Unlock()
+	wantRules := []ipc.SelectiveRuleDTO{
+		{RelPath: "TeamDocs/Q1.pdf", Rule: "include"},
+		{RelPath: "budget.xlsx", Rule: "include"},
+	}
+	if cr1.AccountID != "acc-gd" || cr1.RemoteDriveType != "shared_with_me" ||
+		cr1.Mode != "download" || cr1.DownloadDeleteLocal || cr1.SelectiveDefault != "exclude" ||
+		!slices.Equal(cr1.InitialSelectiveRules, wantRules) {
+		t.Fatalf("unexpected opt-in MappingCreateParams: %+v", cr1)
+	}
+	if !h.tt.HasText("download") || !h.tt.HasText("Shared with me") || !h.tt.HasText("opt-in") {
+		t.Fatalf("expected download, Shared with me, and opt-in badges on mapping card; texts=%v", h.tt.Texts())
+	}
+
+	// Second mapping: switch selective_default to include, drill into pinnable TeamDocs, click Use This Folder -> pins shared_folder + RootID.
+	if err := h.tt.Click("New Mapping"); err != nil {
+		t.Fatalf("open second New Mapping: %v", err)
+	}
+	h.selectOption("Account", "Personal Google")
+	waitUntil(t, 2*time.Second, "gdrive drives loaded for second mapping", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Shared with me")
+	})
+	h.selectOption("Remote Space", "Shared with me")
+	h.selectOption("Selective Sync Mode", "Include all by default")
+	if err := h.tt.Click("Load Remote"); err != nil {
+		t.Fatalf("load remote for pinned shared folder: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "TeamDocs visible", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("TeamDocs")
+	})
+	if err := h.tt.Click("Open folder TeamDocs"); err != nil {
+		t.Fatalf("drill into TeamDocs: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "TeamDocs opened", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Remote: /TeamDocs")
+	})
+	if err := h.tt.Click("Use This Folder"); err != nil {
+		t.Fatalf("click Use This Folder: %v", err)
+	}
+	if err := h.tt.Click("download_delete_local"); err != nil {
+		t.Fatalf("check download_delete_local: %v", err)
+	}
+	h.fillInput("Local Directory", "/downloads/teamdocs")
+	if err := h.tt.Click("Create Mapping"); err != nil {
+		t.Fatalf("create pinned mapping: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "pinned shared folder mapping created", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return len(createdParams) == 2 && len(h.client.Snapshot().Mappings) == 2
+	})
+
+	mu.Lock()
+	cr2 := createdParams[1]
+	sCalls := slices.Clone(siteCalls)
+	tCalls := slices.Clone(treeCalls)
+	mu.Unlock()
+	if cr2.RemoteDriveType != "shared_folder" || cr2.RemoteRootID != "fld-shared-1" || cr2.RemoteRoot != "" ||
+		cr2.Mode != "download" || !cr2.DownloadDeleteLocal || cr2.SelectiveDefault != "include" {
+		t.Fatalf("unexpected pinned MappingCreateParams: %+v", cr2)
+	}
+	if len(sCalls) != 1 || sCalls[0].Query != "Finance" {
+		t.Fatalf("unexpected SharePoint site search calls: %+v", sCalls)
+	}
+	if len(tCalls) == 0 {
+		t.Fatalf("expected remote.list_tree calls")
+	}
+	if !h.tt.HasText("Shared Folder") || !h.tt.HasText("Pinned") || !h.tt.HasText("download_delete_local") {
+		t.Fatalf("expected Shared Folder, Pinned, and download_delete_local badges on second card; texts=%v", h.tt.Texts())
+	}
+
+	h.assertCleanGraph()
+}
+
+func TestRulesTab_LazyExpandFilesAndDraftSelectiveDefault(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var (
+		mu             sync.Mutex
+		listTreeCalls  []ipc.RemoteListTreeParams
+		selSetCalls    int
+		mappingUpdates []ipc.MappingUpdateParams
+	)
+
+	h := newViewTestHarness(t, TabRules, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 1, MappingCount: 1}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-1", Provider: "onedrive", DisplayName: "OD", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{Mappings: []ipc.MappingInfo{{
+				ID:               "map-1",
+				AccountID:        "acc-1",
+				RemoteDriveID:    "drv-sp",
+				RemoteDriveType:  "documentLibrary",
+				RemoteRootID:     "root-1",
+				LocalRoot:        "/work",
+				RemoteRoot:       "Work",
+				Mode:             "download",
+				SelectiveDefault: "include",
+				Status:           "idle",
+				CreatedAt:        now,
+				UpdatedAt:        now,
+			}}}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodRemoteListTree:
+			var p ipc.RemoteListTreeParams
+			_ = json.Unmarshal(req.Params, &p)
+			listTreeCalls = append(listTreeCalls, p)
+			if p.Recursive {
+				return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "must not use Recursive=true"}
+			}
+			if p.Path == "Work" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "Work/TeamA", IsDir: true},
+					{RelPath: "Work/Archive", IsDir: true},
+					{RelPath: "Work/readme.md", IsDir: false, Size: 1024},
+				}}, nil
+			}
+			if p.Path == "Work/TeamA" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "Work/TeamA/spec.pdf", IsDir: false, Size: 4096},
+					{RelPath: "Work/TeamA/Sub", IsDir: true},
+				}}, nil
+			}
+			return ipc.RemoteListTreeResult{}, nil
+		case ipc.MethodSelectiveSyncGet:
+			return ipc.SelectiveSyncGetResult{
+				MappingID: "map-1",
+				Rules:     []ipc.SelectiveRuleDTO{{RelPath: "Archive", Rule: "exclude"}},
+			}, nil
+		case ipc.MethodSelectiveSyncSet:
+			selSetCalls++
+			return ipc.SelectiveSyncGetResult{}, nil
+		case ipc.MethodMappingUpdate:
+			var p ipc.MappingUpdateParams
+			_ = json.Unmarshal(req.Params, &p)
+			mappingUpdates = append(mappingUpdates, p)
+			return ipc.MappingInfo{
+				ID:               "map-1",
+				AccountID:        "acc-1",
+				RemoteDriveID:    "drv-sp",
+				RemoteDriveType:  "documentLibrary",
+				RemoteRootID:     "root-1",
+				LocalRoot:        "/work",
+				RemoteRoot:       "Work",
+				Mode:             "download",
+				SelectiveDefault: *p.SelectiveDefault,
+				Status:           "idle",
+				CreatedAt:        now,
+				UpdatedAt:        now,
+			}, nil
+		case ipc.MethodIgnoreGet:
+			return ipc.IgnoreGetResult{Scope: "global"}, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+
+	waitUntil(t, 2*time.Second, "root files and folders loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("TeamA") && h.tt.HasText("readme.md") && h.tt.HasText("Archive")
+	})
+	if h.tt.HasText("spec.pdf") {
+		t.Fatalf("expected spec.pdf not loaded before expanding TeamA")
+	}
+	// File row should NOT have auto_sync_new_children checkbox; folder row should.
+	if _, ok := h.tt.Find("auto_sync_new_children readme.md"); ok {
+		t.Fatalf("file row readme.md must not render auto_sync_new_children checkbox")
+	}
+	if _, ok := h.tt.Find("auto_sync_new_children TeamA"); !ok {
+		t.Fatalf("folder row TeamA should render auto_sync_new_children checkbox")
+	}
+
+	// Expand TeamA lazily.
+	if err := h.tt.Focus("Remote Files & Folders"); err != nil {
+		t.Fatalf("focus tree: %v", err)
+	}
+	h.tt.Key(0, ui.KeyDown) // Archive (dirs sorted alphabetically: Archive, TeamA, readme.md)
+	h.tt.Key(0, ui.KeyDown) // TeamA
+	h.tt.Key(0, ui.KeyRight)
+	waitUntil(t, 2*time.Second, "TeamA children lazily loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("spec.pdf") && h.tt.HasText("Sub")
+	})
+
+	mu.Lock()
+	calls := slices.Clone(listTreeCalls)
+	mu.Unlock()
+	if len(calls) != 2 ||
+		calls[0].RemoteDriveID != "drv-sp" || calls[0].RemoteDriveType != "documentLibrary" || calls[0].RemoteRootID != "root-1" || calls[0].Path != "Work" || calls[0].Recursive ||
+		calls[1].Path != "Work/TeamA" || calls[1].Recursive {
+		t.Fatalf("unexpected lazy ListRemoteTree calls: %+v", calls)
+	}
+
+	// Switch Selective Default from include -> exclude: marks Unsaved changes without firing RPC,
+	// pre-checking TeamA and readme.md while leaving Archive excluded.
+	h.selectOption("Selective Default", "Opt-in only (exclude by default)")
+	h.tt.Frame()
+	if !h.tt.HasText("Unsaved changes") {
+		t.Fatalf("expected Unsaved changes badge after draft selective_default change; texts=%v", h.tt.Texts())
+	}
+	mu.Lock()
+	if len(mappingUpdates) != 0 || selSetCalls != 0 {
+		mu.Unlock()
+		t.Fatalf("draft selective_default switch must not fire RPC immediately")
+	}
+	mu.Unlock()
+	if !h.tt.Checked("Include TeamA") || !h.tt.Checked("Include readme.md") || h.tt.Checked("Include Archive") {
+		t.Fatalf("expected TeamA=true, readme.md=true, Archive=false after include->exclude draft conversion")
+	}
+
+	// Uncheck readme.md and save atomically via mapping.update.
+	if err := h.tt.Click("Include readme.md"); err != nil {
+		t.Fatalf("uncheck readme.md: %v", err)
+	}
+	if err := h.tt.Click("Save Selective Rules"); err != nil {
+		t.Fatalf("save selective rules: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "atomic mapping.update completed", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return len(mappingUpdates) == 1
+	})
+
+	mu.Lock()
+	upds := slices.Clone(mappingUpdates)
+	sCalls := selSetCalls
+	mu.Unlock()
+	if sCalls != 0 {
+		t.Fatalf("expected no selective_sync.set RPC when saving atomically via mapping.update, got %d", sCalls)
+	}
+	if len(upds) != 1 || upds[0].MappingID != "map-1" ||
+		upds[0].SelectiveDefault == nil || *upds[0].SelectiveDefault != "exclude" ||
+		upds[0].SelectiveRules == nil {
+		t.Fatalf("unexpected atomic mapping.update params: %+v", upds)
+	}
+	var gotTeamA bool
+	for _, r := range *upds[0].SelectiveRules {
+		if r.RelPath == "readme.md" && r.Rule == "include" {
+			t.Fatalf("unchecked readme.md should not remain included: %+v", *upds[0].SelectiveRules)
+		}
+		if r.RelPath == "TeamA" && r.Rule == "include" {
+			gotTeamA = true
+		}
+	}
+	if !gotTeamA {
+		t.Fatalf("expected TeamA include rule in atomic update: %+v", *upds[0].SelectiveRules)
+	}
+
+	h.assertCleanGraph()
+}
+
+func TestConflictsTab_DownloadKeepLocalGuardAndHint(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var (
+		mu            sync.Mutex
+		mappings      = []ipc.MappingInfo{
+			{ID: "map-two", AccountID: "acc-1", LocalRoot: "/two", RemoteRoot: "Two", Mode: "two_way", ConflictPolicy: "queue", Status: "conflict", CreatedAt: now, UpdatedAt: now},
+			{ID: "map-dl", AccountID: "acc-1", LocalRoot: "/dl", RemoteRoot: "Shared", RemoteDriveType: "shared_with_me", Mode: "download", ConflictPolicy: "queue", Status: "conflict", CreatedAt: now, UpdatedAt: now},
+		}
+		conflicts = []ipc.ConflictInfo{
+			{ID: "c-two", MappingID: "map-two", RelPath: "two.txt", Kind: "local_edit_remote_edit", Status: "pending", CreatedAt: now},
+			{ID: "c-dl", MappingID: "map-dl", RelPath: "dl.txt", Kind: "local_edit_remote_edit", Status: "pending", CreatedAt: now},
+		}
+		resolvedCalls []ipc.ConflictResolveParams
+	)
+
+	h := newViewTestHarness(t, TabConflicts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "conflict", DefaultConflictPolicy: "queue", AccountCount: 1, MappingCount: len(mappings), PendingConflicts: len(conflicts)}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-1", Provider: "gdrive", DisplayName: "GD", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{Mappings: slices.Clone(mappings)}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{Conflicts: slices.Clone(conflicts)}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodConflictResolve:
+			var p ipc.ConflictResolveParams
+			_ = json.Unmarshal(req.Params, &p)
+			resolvedCalls = append(resolvedCalls, p)
+			for i := range conflicts {
+				if conflicts[i].ID == p.ConflictID {
+					conflicts[i].Status = "resolved"
+					conflicts[i].Resolution = p.Resolution
+					ts := now
+					conflicts[i].ResolvedAt = &ts
+					return conflicts[i], nil
+				}
+			}
+			return nil, &ipc.RPCError{Code: ipc.CodeNotFound, Message: p.ConflictID}
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+
+	if !isDownloadMapping(h.client.Snapshot(), "map-dl") || isDownloadMapping(h.client.Snapshot(), "map-two") {
+		t.Fatalf("isDownloadMapping mismatch")
+	}
+	if !h.tt.HasText("download") || !h.tt.HasText("Download mapping (Keep Local disabled)") {
+		t.Fatalf("expected download badge and per-row download hint; texts=%v", h.tt.Texts())
+	}
+
+	dlLocalBtn, ok := h.tt.AccessByRole(ui.RoleButton, "Keep Local c-dl")
+	if !ok || !dlLocalBtn.Disabled {
+		t.Fatalf("Keep Local c-dl: found=%v disabled=%v, want found & disabled", ok, dlLocalBtn.Disabled)
+	}
+	dlRemoteBtn, ok := h.tt.AccessByRole(ui.RoleButton, "Keep Remote c-dl")
+	if !ok || dlRemoteBtn.Disabled {
+		t.Fatalf("Keep Remote c-dl: found=%v disabled=%v, want found & enabled", ok, dlRemoteBtn.Disabled)
+	}
+	twoLocalBtn, ok := h.tt.AccessByRole(ui.RoleButton, "Keep Local c-two")
+	if !ok || twoLocalBtn.Disabled {
+		t.Fatalf("Keep Local c-two: found=%v disabled=%v, want found & enabled", ok, twoLocalBtn.Disabled)
+	}
+
+	// Selecting c-dl disables Batch Keep Local and shows banner hint.
+	if err := h.tt.Click("Select c-dl"); err != nil {
+		t.Fatalf("select c-dl: %v", err)
+	}
+	h.tt.Frame()
+	batchLocal, ok := h.tt.AccessByRole(ui.RoleButton, "Batch Keep Local")
+	if !ok || !batchLocal.Disabled {
+		t.Fatalf("Batch Keep Local: found=%v disabled=%v, want found & disabled", ok, batchLocal.Disabled)
+	}
+	if !h.tt.HasText("Keep Local is unavailable for download mappings") {
+		t.Fatalf("expected keep_local download banner hint; texts=%v", h.tt.Texts())
+	}
+
+	// Resolve c-dl via Keep Remote.
+	if err := h.tt.Click("Keep Remote c-dl"); err != nil {
+		t.Fatalf("click Keep Remote c-dl: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "conflict.resolve c-dl keep_remote", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return len(resolvedCalls) == 1
+	})
+
+	// Defensive batch check refuses keep_local on download mapping while allowing two_way item.
+	snapCopy := h.client.Snapshot()
+	pendingTwo := ipc.ConflictInfo{ID: "c-two", MappingID: "map-two", RelPath: "two.txt", Status: "pending"}
+	pendingDL := ipc.ConflictInfo{ID: "c-dl", MappingID: "map-dl", RelPath: "dl.txt", Status: "pending"}
+	succeeded, resolvedIDs, errs := resolveConflictsBatch(context.Background(), h.client, snapCopy, []ipc.ConflictInfo{pendingDL, pendingTwo}, "keep_local")
+	if succeeded != 1 || !slices.Equal(resolvedIDs, []string{"c-two"}) || len(errs) != 1 || !strings.Contains(errs[0], "Keep Local is unavailable for download mappings") {
+		t.Fatalf("defensive batch resolve got succeeded=%d resolvedIDs=%v errs=%v", succeeded, resolvedIDs, errs)
+	}
+
+	h.assertCleanGraph()
 }

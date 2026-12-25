@@ -81,6 +81,9 @@ func TestI18nCatalogCompleteness(t *testing.T) {
 		"etag":        "efgh",
 		"mode":        "SOCKS5",
 		"address":     "127.0.0.1:1080",
+		"type":        "Shared Drive",
+		"label":       "Engineering · SharePoint",
+		"size":        "1.0 KB",
 	}
 
 	for _, lang := range []string{LocaleEn, LocaleZh} {

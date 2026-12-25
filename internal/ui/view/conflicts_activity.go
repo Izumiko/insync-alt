@@ -18,6 +18,10 @@ func keepRemoteBackupHint() string {
 	return tr("conflicts.keep_remote_backup_hint")
 }
 
+func keepLocalDownloadHint() string {
+	return tr("conflicts.keep_local_download_hint")
+}
+
 var (
 	globalConflictPolicies = []string{"queue", "auto_rename"}
 	conflictStatusFilters  = []string{"pending", "resolved", "all"}
@@ -95,6 +99,16 @@ func renderConflictsTab(vs *viewState) {
 		snap := vs.snapshot.Get()
 		for _, c := range selectedPendingConflicts() {
 			if isBackupMapping(snap, c.MappingID) {
+				return true
+			}
+		}
+		return false
+	}
+
+	hasSelectedDownload := func() bool {
+		snap := vs.snapshot.Get()
+		for _, c := range selectedPendingConflicts() {
+			if isDownloadMapping(snap, c.MappingID) {
 				return true
 			}
 		}
@@ -239,12 +253,7 @@ func renderConflictsTab(vs *viewState) {
 								ui.Text(func() string {
 									return mappingLabel(vs.snapshot.Get(), m)
 								}).Style(ellipsisTextStyle)
-								ui.Text(func() string { return friendlyMode(mode) }).Style(func() s.Attr {
-									if mode == "backup" {
-										return backupBadgeStyle
-									}
-									return badgePillStyle
-								}())
+								ui.Text(func() string { return friendlySyncMode(mode) }).Style(mappingModeBadgeStyle(mode))
 								ui.SelectNamed(rowPolicy, conflictPolicies, friendlyPolicy).Label(func() string {
 									return trf("conflicts.policy.for_mapping", map[string]any{"id": m.ID})
 								}).Disabled(func() bool {
@@ -292,7 +301,7 @@ func renderConflictsTab(vs *viewState) {
 					}).Style(smallMutedStyle)
 					ui.Spacer()
 					ui.Button(func() string { return tr("conflicts.keep_local") }).Label(func() string { return tr("conflicts.batch_keep_local") }).Disabled(func() bool {
-						return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get() || len(selectedPendingConflicts()) == 0
+						return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get() || len(selectedPendingConflicts()) == 0 || hasSelectedDownload()
 					}).OnClick(func() {
 						runBatchResolve("keep_local")
 					})
@@ -311,6 +320,11 @@ func renderConflictsTab(vs *viewState) {
 				ui.Show(hasSelectedBackup, func() {
 					ui.Row().Style(bannerWarnStyle).Children(func() {
 						ui.Text(func() string { return keepRemoteBackupHint() }).Style(bodyStyle)
+					})
+				})
+				ui.Show(hasSelectedDownload, func() {
+					ui.Row().Style(bannerWarnStyle).Children(func() {
+						ui.Text(func() string { return keepLocalDownloadHint() }).Style(bodyStyle)
 					})
 				})
 
@@ -407,13 +421,13 @@ func renderConflictRow(vs *viewState, item ipc.ConflictInfo, selected *ui.Set[st
 				return item.MappingID
 			}).Style(smallMutedStyle)
 			ui.Text(func() string {
-				if isBackupMapping(vs.snapshot.Get(), item.MappingID) {
-					return friendlyMode("backup")
+				if m, ok := findMapping(vs.snapshot.Get(), item.MappingID); ok {
+					return friendlySyncMode(m.Mode)
 				}
-				return friendlyMode("two_way")
+				return friendlySyncMode("two_way")
 			}).Style(s.Dynamic(func() s.Attr {
-				if isBackupMapping(vs.snapshot.Get(), item.MappingID) {
-					return backupBadgeStyle
+				if m, ok := findMapping(vs.snapshot.Get(), item.MappingID); ok {
+					return mappingModeBadgeStyle(m.Mode)
 				}
 				return badgePillStyle
 			}))
@@ -441,11 +455,16 @@ func renderConflictRow(vs *viewState, item ipc.ConflictInfo, selected *ui.Set[st
 				}, func() {
 					ui.Text(func() string { return tr("conflicts.backup_hint_row") }).Style(smallMutedStyle)
 				})
+				ui.Show(func() bool {
+					return isDownloadMapping(vs.snapshot.Get(), item.MappingID)
+				}, func() {
+					ui.Text(func() string { return tr("conflicts.download_hint_row") }).Style(smallMutedStyle)
+				})
 				ui.Spacer()
 				ui.Button(func() string { return tr("conflicts.keep_local") }).Label(func() string {
 					return trf("conflicts.keep_local_row", map[string]any{"id": item.ID})
 				}).Disabled(func() bool {
-					return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
+					return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get() || isDownloadMapping(vs.snapshot.Get(), item.MappingID)
 				}).OnClick(func() {
 					resolveSingleConflict(vs, item.ID, "keep_local", selected)
 				})
@@ -481,6 +500,15 @@ func resolveSingleConflict(vs *viewState, conflictID, resolution string, selecte
 			}
 		}
 	}
+	if resolution == "keep_local" {
+		snap := vs.snapshot.Peek()
+		for _, c := range snap.Conflicts {
+			if c.ID == conflictID && isDownloadMapping(snap, c.MappingID) {
+				vs.setError(keepLocalDownloadHint())
+				return
+			}
+		}
+	}
 	c := ui.Current()
 	vs.runAsync(c, func(ctx context.Context) error {
 		_, err := vs.client.ResolveConflict(ctx, conflictID, resolution)
@@ -501,6 +529,10 @@ func resolveConflictsBatch(
 	for _, c := range conflicts {
 		if resolution == "keep_remote" && isBackupMapping(snap, c.MappingID) {
 			errs = append(errs, fmt.Sprintf("%s: %s", c.RelPath, keepRemoteBackupHint()))
+			continue
+		}
+		if resolution == "keep_local" && isDownloadMapping(snap, c.MappingID) {
+			errs = append(errs, fmt.Sprintf("%s: %s", c.RelPath, keepLocalDownloadHint()))
 			continue
 		}
 		if c.Status != "pending" {

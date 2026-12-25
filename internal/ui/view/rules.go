@@ -3,6 +3,7 @@ package view
 import (
 	"context"
 	"maps"
+	"path"
 	"slices"
 	"strings"
 
@@ -12,13 +13,107 @@ import (
 	"insync-alt/pkg/ipc"
 )
 
-type remoteDirNode struct {
+type remoteTreeNode struct {
 	RelPath  string
 	Name     string
-	Children []*remoteDirNode
+	IsDir    bool
+	Size     int64
+	ReadOnly bool
+	Loaded   bool
+	Children []*remoteTreeNode
 }
 
 var mappingIgnoreOptionChoices = []string{"inherit", "enabled", "disabled"}
+
+func normalizeSelectiveDefaultValue(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "exclude") {
+		return "exclude"
+	}
+	return "include"
+}
+
+func isNodeIncludedInDraft(relPath, draftDefault string, rules map[string]ipc.SelectiveRuleDTO) bool {
+	rel := cleanRemoteRelPath(relPath)
+	if rel != "" {
+		if r, ok := rules[rel]; ok {
+			return r.Rule != "exclude"
+		}
+		for cur := parentRemoteRelPath(rel); cur != ""; cur = parentRemoteRelPath(cur) {
+			if r, ok := rules[cur]; ok {
+				return r.Rule != "exclude"
+			}
+		}
+	}
+	return normalizeSelectiveDefaultValue(draftDefault) != "exclude"
+}
+
+func hasIncludedAncestorRule(relPath string, rules map[string]ipc.SelectiveRuleDTO) bool {
+	for cur := parentRemoteRelPath(cleanRemoteRelPath(relPath)); cur != ""; cur = parentRemoteRelPath(cur) {
+		if r, ok := rules[cur]; ok {
+			return r.Rule != "exclude"
+		}
+	}
+	return false
+}
+
+func switchSelectiveDefaultDraft(
+	prevDefault string,
+	nextDefault string,
+	roots []*remoteTreeNode,
+	rules map[string]ipc.SelectiveRuleDTO,
+) map[string]ipc.SelectiveRuleDTO {
+	prev := normalizeSelectiveDefaultValue(prevDefault)
+	next := normalizeSelectiveDefaultValue(nextDefault)
+	out := maps.Clone(rules)
+	if out == nil {
+		out = make(map[string]ipc.SelectiveRuleDTO)
+	}
+	if prev == next {
+		return out
+	}
+	if prev == "include" && next == "exclude" {
+		for _, root := range roots {
+			rel := cleanRemoteRelPath(root.RelPath)
+			if rel == "" {
+				continue
+			}
+			r, exists := out[rel]
+			if !exists {
+				out[rel] = ipc.SelectiveRuleDTO{
+					RelPath: rel,
+					Rule:    "include",
+				}
+			} else if r.Rule != "exclude" {
+				r.RelPath = rel
+				r.Rule = "include"
+				out[rel] = r
+			}
+		}
+	}
+	return out
+}
+
+func findRemoteTreeNode(nodes []*remoteTreeNode, relPath string) *remoteTreeNode {
+	target := cleanRemoteRelPath(relPath)
+	if target == "" {
+		return nil
+	}
+	var walk func([]*remoteTreeNode) *remoteTreeNode
+	walk = func(list []*remoteTreeNode) *remoteTreeNode {
+		for _, n := range list {
+			if n.RelPath == target {
+				return n
+			}
+			if strings.HasPrefix(target, n.RelPath+"/") {
+				if hit := walk(n.Children); hit != nil {
+					return hit
+				}
+			}
+		}
+		return nil
+	}
+	return walk(nodes)
+}
 
 func renderRulesTab(vs *viewState) {
 	initSnap := vs.snapshot.Peek()
@@ -30,8 +125,11 @@ func renderRulesTab(vs *viewState) {
 	selectedMappingID := ui.NewSignal(initMapID)
 
 	// Selective sync state.
-	treeRoots := ui.NewSignalFunc([]*remoteDirNode(nil), nil)
+	treeRoots := ui.NewSignalFunc([]*remoteTreeNode(nil), nil)
 	expandedDirs := ui.NewSet[string]()
+	loadingDirs := ui.NewSet[string]()
+	selectedTreePath := ui.NewSignal("")
+	selectiveDefaultDraft := ui.NewSignal("include")
 	selectiveRules := ui.NewSignalFunc(map[string]ipc.SelectiveRuleDTO{}, nil)
 	selectiveDirty := ui.NewSignal(false)
 	selectiveLoading := ui.NewSignal(false)
@@ -56,11 +154,17 @@ func renderRulesTab(vs *viewState) {
 	ignLoadSeq := 0
 	globalIgnoreLoaded := false
 	loadedSelectiveMapID := ""
+	lastSelectiveDefault := "include"
 
 	clearSelectiveState := func() {
 		selLoadSeq++
 		loadedSelectiveMapID = ""
+		lastSelectiveDefault = "include"
 		treeRoots.Set(nil)
+		expandedDirs.Clear()
+		loadingDirs.Clear()
+		selectedTreePath.Set("")
+		selectiveDefaultDraft.Set("include")
 		selectiveRules.Set(map[string]ipc.SelectiveRuleDTO{})
 		selectiveDirty.Set(false)
 		selectiveLoading.Set(false)
@@ -87,12 +191,18 @@ func renderRulesTab(vs *viewState) {
 			clearSelectiveState()
 			return
 		}
+		initDef := normalizeSelectiveDefaultValue(m.SelectiveDefault)
 		if loadedSelectiveMapID != mapID {
 			loadedSelectiveMapID = ""
 			treeRoots.Set(nil)
 			selectiveRules.Set(map[string]ipc.SelectiveRuleDTO{})
 			selectiveDirty.Set(false)
+			selectiveDefaultDraft.Set(initDef)
+			lastSelectiveDefault = initDef
 		}
+		expandedDirs.Clear()
+		loadingDirs.Clear()
+		selectedTreePath.Set("")
 		rootPrefix := cleanRemoteRelPath(m.RemoteRoot)
 		selLoadSeq++
 		seq := selLoadSeq
@@ -102,10 +212,12 @@ func renderRulesTab(vs *viewState) {
 
 		go func() {
 			entries, treeErr := vs.client.ListRemoteTree(context.Background(), ipc.RemoteListTreeParams{
-				AccountID:     m.AccountID,
-				RemoteDriveID: m.RemoteDriveID,
-				Path:          rootPrefix,
-				Recursive:     true,
+				AccountID:       m.AccountID,
+				RemoteDriveID:   m.RemoteDriveID,
+				RemoteDriveType: m.RemoteDriveType,
+				RemoteRootID:    m.RemoteRootID,
+				Path:            rootPrefix,
+				Recursive:       false,
 			})
 			rules, rulesErr := vs.client.GetSelectiveSync(context.Background(), mapID)
 			c.Post(func() {
@@ -136,6 +248,8 @@ func renderRulesTab(vs *viewState) {
 						extraPaths = append(extraPaths, rel)
 					}
 					selectiveRules.Set(ruleMap)
+					selectiveDefaultDraft.Set(initDef)
+					lastSelectiveDefault = initDef
 					selectiveDirty.Set(false)
 					selectiveRulesOK.Set(true)
 					loadedSelectiveMapID = mapID
@@ -151,13 +265,58 @@ func renderRulesTab(vs *viewState) {
 						e.RelPath = rel
 						mappedEntries = append(mappedEntries, e)
 					}
-					roots := buildRemoteDirTree(mappedEntries, extraPaths)
+					roots := mergeLazyTreeChildren(nil, "", mappedEntries, extraPaths)
 					treeRoots.Set(roots)
-					for _, root := range roots {
-						expandedDirs.Add(root.RelPath)
-					}
 					loadedSelectiveMapID = mapID
 				}
+			})
+		}()
+	}
+
+	loadSelectiveChildren := func(c *ui.Context, mapID, relPath string) {
+		if vs.client == nil || mapID == "" || relPath == "" {
+			return
+		}
+		m, ok := findMapping(vs.snapshot.Peek(), mapID)
+		if !ok {
+			return
+		}
+		rootPrefix := cleanRemoteRelPath(m.RemoteRoot)
+		targetPath := relPath
+		if rootPrefix != "" {
+			targetPath = rootPrefix + "/" + relPath
+		}
+		seq := selLoadSeq
+		loadingDirs.Add(relPath)
+		go func() {
+			entries, err := vs.client.ListRemoteTree(context.Background(), ipc.RemoteListTreeParams{
+				AccountID:       m.AccountID,
+				RemoteDriveID:   m.RemoteDriveID,
+				RemoteDriveType: m.RemoteDriveType,
+				RemoteRootID:    m.RemoteRootID,
+				Path:            targetPath,
+				Recursive:       false,
+			})
+			c.Post(func() {
+				loadingDirs.Delete(relPath)
+				if seq != selLoadSeq || selectedMappingID.Peek() != mapID {
+					return
+				}
+				if err != nil {
+					selectiveErr.Set(err.Error())
+					expandedDirs.Delete(relPath)
+					return
+				}
+				mappedEntries := make([]ipc.RemoteTreeEntry, 0, len(entries))
+				for _, e := range entries {
+					rel, ok := stripRemoteRootPrefix(e.RelPath, rootPrefix)
+					if !ok {
+						continue
+					}
+					e.RelPath = rel
+					mappedEntries = append(mappedEntries, e)
+				}
+				treeRoots.Set(mergeLazyTreeChildren(treeRoots.Peek(), relPath, mappedEntries, nil))
 			})
 		}()
 	}
@@ -279,6 +438,28 @@ func renderRulesTab(vs *viewState) {
 		}
 	}, nil)
 
+	ui.WatchFunc(func() []string {
+		if !vs.snapshot.Get().Connected || len(treeRoots.Get()) == 0 {
+			return nil
+		}
+		keys := expandedDirs.Keys()
+		slices.Sort(keys)
+		return keys
+	}, func(keys, _ []string) {
+		mapID := selectedMappingID.Peek()
+		if mapID == "" || vs.client == nil {
+			return
+		}
+		c := ui.Current()
+		for _, rel := range keys {
+			node := findRemoteTreeNode(treeRoots.Peek(), rel)
+			if node == nil || !node.IsDir || node.Loaded || loadingDirs.PeekHas(rel) {
+				continue
+			}
+			loadSelectiveChildren(c, mapID, rel)
+		}
+	}, slices.Equal)
+
 	updateRule := func(relPath string, mutate func(*ipc.SelectiveRuleDTO)) {
 		next := maps.Clone(selectiveRules.Peek())
 		if next == nil {
@@ -286,13 +467,48 @@ func renderRulesTab(vs *viewState) {
 		}
 		r, ok := next[relPath]
 		if !ok {
+			defRule := "include"
+			if !isNodeIncludedInDraft(relPath, selectiveDefaultDraft.Peek(), next) {
+				defRule = "exclude"
+			}
 			r = ipc.SelectiveRuleDTO{
 				RelPath: relPath,
-				Rule:    "include",
+				Rule:    defRule,
 			}
 		}
 		mutate(&r)
 		next[relPath] = r
+		selectiveRules.Set(next)
+		selectiveDirty.Set(true)
+	}
+
+	toggleIncluded := func(relPath string, inc bool) {
+		next := maps.Clone(selectiveRules.Peek())
+		if next == nil {
+			next = make(map[string]ipc.SelectiveRuleDTO)
+		}
+		draftDef := selectiveDefaultDraft.Peek()
+		if inc {
+			r := next[relPath]
+			r.RelPath = relPath
+			r.Rule = "include"
+			next[relPath] = r
+		} else {
+			r, hasExisting := next[relPath]
+			if normalizeSelectiveDefaultValue(draftDef) == "exclude" && !hasIncludedAncestorRule(relPath, next) {
+				if hasExisting && r.AutoSyncNewChildren {
+					r.RelPath = relPath
+					r.Rule = "exclude"
+					next[relPath] = r
+				} else {
+					delete(next, relPath)
+				}
+			} else {
+				r.RelPath = relPath
+				r.Rule = "exclude"
+				next[relPath] = r
+			}
+		}
 		selectiveRules.Set(next)
 		selectiveDirty.Set(true)
 	}
@@ -349,12 +565,17 @@ func renderRulesTab(vs *viewState) {
 							return
 						}
 						rules := sortedSelectiveRules(selectiveRules.Peek())
+						selDef := normalizeSelectiveDefaultValue(selectiveDefaultDraft.Peek())
 						c := ui.Current()
 						selLoadSeq++
 						saveSeq := selLoadSeq
 						selectiveErr.Set("")
 						vs.runAsync(c, func(ctx context.Context) error {
-							saved, err := vs.client.SetSelectiveSync(ctx, mapID, rules)
+							updated, err := vs.client.UpdateMapping(ctx, ipc.MappingUpdateParams{
+								MappingID:        mapID,
+								SelectiveDefault: &selDef,
+								SelectiveRules:   &rules,
+							})
 							if err != nil {
 								c.Post(func() {
 									if saveSeq != selLoadSeq || selectedMappingID.Peek() != mapID {
@@ -368,8 +589,9 @@ func renderRulesTab(vs *viewState) {
 								if saveSeq != selLoadSeq || selectedMappingID.Peek() != mapID {
 									return
 								}
-								next := make(map[string]ipc.SelectiveRuleDTO, len(saved))
-								for _, r := range saved {
+								savedDef := normalizeSelectiveDefaultValue(updated.SelectiveDefault)
+								next := make(map[string]ipc.SelectiveRuleDTO, len(rules))
+								for _, r := range rules {
 									rel := cleanRemoteRelPath(r.RelPath)
 									if rel == "" {
 										continue
@@ -377,6 +599,8 @@ func renderRulesTab(vs *viewState) {
 									r.RelPath = rel
 									next[rel] = r
 								}
+								selectiveDefaultDraft.Set(savedDef)
+								lastSelectiveDefault = savedDef
 								selectiveRules.Set(next)
 								selectiveDirty.Set(false)
 								selectiveRulesOK.Set(true)
@@ -386,6 +610,33 @@ func renderRulesTab(vs *viewState) {
 						}, func() {
 							vs.setInfo(tr("rules.selective.saved"))
 						})
+					})
+				})
+
+				ui.Show(func() bool {
+					return selectedMappingID.Get() != ""
+				}, func() {
+					ui.Column().Style(s.Gap(4)).Children(func() {
+						ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
+							ui.Text(func() string { return tr("rules.selective.default_mode_label") }).Style(fieldLabelStyle)
+							ui.SelectNamed(selectiveDefaultDraft, selectiveDefaults, friendlySelectiveDefault).Label(func() string {
+								return tr("rules.selective.default_mode_label")
+							}).Disabled(func() bool {
+								return vs.client == nil || !vs.snapshot.Get().Connected || selectiveLoading.Get() || !selectiveRulesOK.Get() || vs.busy.Get()
+							}).OnChange(func() {
+								nextDef := normalizeSelectiveDefaultValue(selectiveDefaultDraft.Peek())
+								nextRules := switchSelectiveDefaultDraft(lastSelectiveDefault, nextDef, treeRoots.Peek(), selectiveRules.Peek())
+								lastSelectiveDefault = nextDef
+								selectiveRules.Set(nextRules)
+								selectiveDirty.Set(true)
+							})
+						})
+						ui.Text(func() string {
+							if selectiveDefaultDraft.Get() == "exclude" {
+								return tr("rules.selective.guidance_exclude")
+							}
+							return tr("rules.selective.guidance_include")
+						}).Style(smallMutedStyle)
 					})
 				})
 
@@ -404,33 +655,53 @@ func renderRulesTab(vs *viewState) {
 						return len(treeRoots.Get()) > 0
 					}, func() {
 						ui.Tree(treeRoots,
-							func(n *remoteDirNode) string { return n.RelPath },
-							func(n *remoteDirNode) []*remoteDirNode { return n.Children },
-							func(n *remoteDirNode, _ ui.TreeRow) {
-								initRule := selectiveRules.Peek()[n.RelPath]
-								included := ui.NewSignal(initRule.Rule != "exclude")
-								autoChildren := ui.NewSignal(initRule.AutoSyncNewChildren)
+							func(n *remoteTreeNode) string { return n.RelPath },
+							func(n *remoteTreeNode) []*remoteTreeNode {
+								if !n.IsDir {
+									return nil
+								}
+								return n.Children
+							},
+							func(n *remoteTreeNode, _ ui.TreeRow) {
+								initRules := selectiveRules.Peek()
+								initDef := selectiveDefaultDraft.Peek()
+								included := ui.NewSignal(isNodeIncludedInDraft(n.RelPath, initDef, initRules))
+								autoChildren := ui.NewSignal(initRules[n.RelPath].AutoSyncNewChildren)
 
-								ui.Watch(func() ipc.SelectiveRuleDTO {
-									return selectiveRules.Get()[n.RelPath]
-								}, func(r, _ ipc.SelectiveRuleDTO) {
-									included.Set(r.Rule != "exclude")
-									autoChildren.Set(r.AutoSyncNewChildren)
-								})
+								ui.WatchFunc(func() struct {
+									included bool
+									auto     bool
+								} {
+									rules := selectiveRules.Get()
+									def := selectiveDefaultDraft.Get()
+									return struct {
+										included bool
+										auto     bool
+									}{
+										included: isNodeIncludedInDraft(n.RelPath, def, rules),
+										auto:     rules[n.RelPath].AutoSyncNewChildren,
+									}
+								}, func(st, _ struct {
+									included bool
+									auto     bool
+								}) {
+									included.Set(st.included)
+									autoChildren.Set(st.auto)
+								}, nil)
 
 								ui.Row().Style(rowCenterStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
 									ui.Checkbox(included, n.Name).Label(func() string {
 										return trf("rules.selective.include_label", map[string]any{"path": n.RelPath})
 									}).OnChange(func() {
-										inc := included.Peek()
-										updateRule(n.RelPath, func(r *ipc.SelectiveRuleDTO) {
-											if inc {
-												r.Rule = "include"
-											} else {
-												r.Rule = "exclude"
-											}
-										})
+										toggleIncluded(n.RelPath, included.Peek())
 									})
+									if n.IsDir {
+										ui.Text(func() string { return tr("rules.selective.kind_folder") }).Style(badgePillStyle)
+									} else {
+										ui.Text(func() string {
+											return trf("rules.selective.kind_file", map[string]any{"size": formatBytes(n.Size)})
+										}).Style(smallMutedStyle)
+									}
 									ui.Text(func() string {
 										if included.Get() {
 											return tr("rules.selective.rule_include")
@@ -442,22 +713,30 @@ func renderRulesTab(vs *viewState) {
 										}
 										return backupBadgeStyle
 									}))
-									ui.Spacer()
-									ui.Checkbox(autoChildren, tr("rules.selective.auto_sync_new_children")).Label(func() string {
-										return trf("rules.selective.auto_sync_label", map[string]any{"path": n.RelPath})
-									}).OnChange(func() {
-										val := autoChildren.Peek()
-										updateRule(n.RelPath, func(r *ipc.SelectiveRuleDTO) {
-											r.AutoSyncNewChildren = val
+									if n.IsDir {
+										ui.Show(func() bool { return loadingDirs.Has(n.RelPath) }, func() {
+											ui.Text(func() string { return tr("rules.selective.loading_children") }).Style(smallMutedStyle)
 										})
-									})
+									}
+									ui.Spacer()
+									if n.IsDir {
+										ui.Checkbox(autoChildren, tr("rules.selective.auto_sync_new_children")).Label(func() string {
+											return trf("rules.selective.auto_sync_label", map[string]any{"path": n.RelPath})
+										}).OnChange(func() {
+											val := autoChildren.Peek()
+											updateRule(n.RelPath, func(r *ipc.SelectiveRuleDTO) {
+												r.AutoSyncNewChildren = val
+											})
+										})
+									}
 								})
 							},
 						).Expanded(expandedDirs).
-							RowLabel(func(n *remoteDirNode) string { return n.Name }).
+							Select(selectedTreePath).
+							RowLabel(func(n *remoteTreeNode) string { return n.Name }).
 							RowHeight(34).
 							Label(func() string { return tr("rules.selective.tree_label") }).
-							Style(s.Height(180), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(6))
+							Style(s.Height(210), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(6))
 					}, func() {
 						ui.Text(func() string {
 							if selectedMappingID.Get() == "" {
@@ -696,16 +975,66 @@ func stripRemoteRootPrefix(raw, root string) (string, bool) {
 	return strings.TrimPrefix(rel, prefix), true
 }
 
-func buildRemoteDirTree(entries []ipc.RemoteTreeEntry, extraPaths []string) []*remoteDirNode {
-	byPath := make(map[string]*remoteDirNode)
-	ensureNode := func(raw string) *remoteDirNode {
+func cloneTreeNodes(nodes []*remoteTreeNode, byPath map[string]*remoteTreeNode) []*remoteTreeNode {
+	if nodes == nil {
+		return nil
+	}
+	out := make([]*remoteTreeNode, len(nodes))
+	for i, n := range nodes {
+		cp := *n
+		cp.Children = cloneTreeNodes(n.Children, byPath)
+		if cp.IsDir && cp.Children == nil {
+			cp.Children = []*remoteTreeNode{}
+		}
+		byPath[cp.RelPath] = &cp
+		out[i] = &cp
+	}
+	return out
+}
+
+func sortRemoteTreeNodes(nodes []*remoteTreeNode) {
+	slices.SortFunc(nodes, func(a, b *remoteTreeNode) int {
+		if a.IsDir != b.IsDir {
+			if a.IsDir {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
+	for _, n := range nodes {
+		if len(n.Children) > 0 {
+			sortRemoteTreeNodes(n.Children)
+		}
+	}
+}
+
+func mergeLazyTreeChildren(
+	existing []*remoteTreeNode,
+	parentRel string,
+	entries []ipc.RemoteTreeEntry,
+	extraPaths []string,
+) []*remoteTreeNode {
+	byPath := make(map[string]*remoteTreeNode)
+	roots := cloneTreeNodes(existing, byPath)
+	parentRel = cleanRemoteRelPath(parentRel)
+
+	attachNode := func(node *remoteTreeNode, parent *remoteTreeNode) {
+		if parent != nil {
+			parent.Children = append(parent.Children, node)
+			return
+		}
+		roots = append(roots, node)
+	}
+
+	ensureDirNode := func(raw string) *remoteTreeNode {
 		rel := cleanRemoteRelPath(raw)
 		if rel == "" {
 			return nil
 		}
 		parts := strings.Split(rel, "/")
 		curr := ""
-		var parent *remoteDirNode
+		var parent *remoteTreeNode
 		for _, part := range parts {
 			if part == "" {
 				continue
@@ -717,13 +1046,18 @@ func buildRemoteDirTree(entries []ipc.RemoteTreeEntry, extraPaths []string) []*r
 			}
 			node, ok := byPath[curr]
 			if !ok {
-				node = &remoteDirNode{
-					RelPath: curr,
-					Name:    part,
+				node = &remoteTreeNode{
+					RelPath:  curr,
+					Name:     part,
+					IsDir:    true,
+					Children: []*remoteTreeNode{},
 				}
 				byPath[curr] = node
-				if parent != nil {
-					parent.Children = append(parent.Children, node)
+				attachNode(node, parent)
+			} else if !node.IsDir {
+				node.IsDir = true
+				if node.Children == nil {
+					node.Children = []*remoteTreeNode{}
 				}
 			}
 			parent = node
@@ -731,31 +1065,79 @@ func buildRemoteDirTree(entries []ipc.RemoteTreeEntry, extraPaths []string) []*r
 		return parent
 	}
 
-	for _, e := range entries {
-		if e.IsDir {
-			ensureNode(e.RelPath)
+	upsertEntry := func(e ipc.RemoteTreeEntry) {
+		rel := cleanRemoteRelPath(e.RelPath)
+		if rel == "" {
+			return
 		}
-	}
-	for _, p := range extraPaths {
-		ensureNode(p)
+		if parentRel != "" {
+			if rel == parentRel || !strings.HasPrefix(rel, parentRel+"/") {
+				return
+			}
+		}
+		var parent *remoteTreeNode
+		if parentPath := parentRemoteRelPath(rel); parentPath != "" {
+			parent = ensureDirNode(parentPath)
+		}
+		if node, ok := byPath[rel]; ok {
+			node.Size = e.Size
+			node.ReadOnly = e.ReadOnly
+			if e.IsDir && !node.IsDir {
+				node.IsDir = true
+				if node.Children == nil {
+					node.Children = []*remoteTreeNode{}
+				}
+			}
+			return
+		}
+		var kids []*remoteTreeNode
+		if e.IsDir {
+			kids = []*remoteTreeNode{}
+		}
+		node := &remoteTreeNode{
+			RelPath:  rel,
+			Name:     path.Base(rel),
+			IsDir:    e.IsDir,
+			Size:     e.Size,
+			ReadOnly: e.ReadOnly,
+			Children: kids,
+		}
+		byPath[rel] = node
+		attachNode(node, parent)
 	}
 
-	var roots []*remoteDirNode
-	for rel, node := range byPath {
-		if !strings.Contains(rel, "/") {
-			roots = append(roots, node)
+	for _, e := range entries {
+		upsertEntry(e)
+	}
+	if parentRel != "" {
+		if parentNode := ensureDirNode(parentRel); parentNode != nil {
+			parentNode.Loaded = true
 		}
 	}
-	var sortTree func([]*remoteDirNode)
-	sortTree = func(nodes []*remoteDirNode) {
-		slices.SortFunc(nodes, func(a, b *remoteDirNode) int {
-			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
-		})
-		for _, n := range nodes {
-			sortTree(n.Children)
+
+	for _, ep := range extraPaths {
+		rel := cleanRemoteRelPath(ep)
+		if rel == "" {
+			continue
 		}
+		if _, ok := byPath[rel]; ok {
+			continue
+		}
+		var parent *remoteTreeNode
+		if parentPath := parentRemoteRelPath(rel); parentPath != "" {
+			parent = ensureDirNode(parentPath)
+		}
+		node := &remoteTreeNode{
+			RelPath:  rel,
+			Name:     path.Base(rel),
+			IsDir:    false,
+			Children: nil,
+		}
+		byPath[rel] = node
+		attachNode(node, parent)
 	}
-	sortTree(roots)
+
+	sortRemoteTreeNodes(roots)
 	return roots
 }
 
