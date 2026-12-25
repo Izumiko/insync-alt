@@ -1757,6 +1757,10 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			loadRemoteEntries(ui.Current(), e.RelPath)
 		}
 
+		showOptInBrowser := func() bool {
+			return !req.edit && selectiveDefault.Get() == "exclude"
+		}
+
 		ui.Text(func() string { return tr(titleKey) }).Style(sectionTitleStyle, s.FontSize(15))
 
 		ui.Show(func() bool {
@@ -1927,7 +1931,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 								loadRemoteEntries(ui.Current(), parent)
 							})
 							ui.Show(func() bool {
-								return selectiveDefault.Get() != "exclude"
+								return !showOptInBrowser()
 							}, func() {
 								ui.Button(func() string { return tr("mapping_dialog.use_folder") }).OnClick(func() {
 									curSpace := parseRemoteSpaceKey(spaceKey.Peek())
@@ -1943,9 +1947,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 							})
 						})
 
-						ui.Show(func() bool {
-							return selectiveDefault.Get() == "exclude"
-						}, func() {
+						ui.Show(showOptInBrowser, func() {
 							ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
 								ui.Text(func() string { return tr("mapping_dialog.opt_in_hint") }).Style(smallMutedStyle, s.Grow(1), s.MinWidth(0))
 								ui.Text(func() string {
@@ -1983,9 +1985,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 												}
 												return trf("mapping_dialog.entry_file_tag", map[string]any{"size": formatBytes(e.Size)})
 											}
-											ui.Show(func() bool {
-												return selectiveDefault.Get() == "exclude"
-											}, func() {
+											ui.Show(showOptInBrowser, func() {
 												checked := ui.NewSignal(checkedEntries.PeekHas(e.RelPath))
 												ui.Watch(func() bool {
 													return checkedEntries.Has(e.RelPath)

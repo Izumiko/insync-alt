@@ -3188,3 +3188,168 @@ func TestConflictsTab_DownloadKeepLocalGuardAndHint(t *testing.T) {
 
 	h.assertCleanGraph()
 }
+
+func TestMappingsTab_EditDownloadOptInMappingPreservesFieldsAndUseFolder(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var (
+		mu          sync.Mutex
+		driveCalls  int
+		treeQueries []ipc.RemoteListTreeParams
+		mappings    = []ipc.MappingInfo{{
+			ID:                  "map-edit-shared",
+			AccountID:           "acc-od",
+			RemoteDriveID:       "sharer-drv-1",
+			RemoteDriveType:     "shared_folder",
+			RemoteRootID:        "fld-root-9",
+			LocalRoot:           "/local/shared",
+			RemoteRoot:          "InitialSub",
+			Mode:                "download",
+			DownloadDeleteLocal: true,
+			SelectiveDefault:    "exclude",
+			ConflictPolicy:      "queue",
+			PollIntervalSec:     120,
+			Status:              "idle",
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		}}
+		gotUpdate *ipc.MappingUpdateParams
+	)
+
+	h := newViewTestHarness(t, TabAccounts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 1, MappingCount: len(mappings)}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-od", Provider: "onedrive", DisplayName: "Work OD", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{Mappings: slices.Clone(mappings)}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodRemoteListDrives:
+			driveCalls++
+			return ipc.RemoteListDrivesResult{Drives: []ipc.RemoteDriveInfo{
+				{ID: "drv-me", DriveType: "personal", Name: "OneDrive", IsDefault: true},
+				{ID: "", DriveType: "shared_with_me", Name: "Shared with me", IsShared: true},
+			}}, nil
+		case ipc.MethodRemoteListTree:
+			var p ipc.RemoteListTreeParams
+			_ = json.Unmarshal(req.Params, &p)
+			treeQueries = append(treeQueries, p)
+			if p.Recursive {
+				return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "expected Recursive=false"}
+			}
+			if p.Path == "InitialSub" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+					{RelPath: "InitialSub/SubFolder", IsDir: true},
+					{RelPath: "InitialSub/note.txt", IsDir: false, Size: 512},
+				}}, nil
+			}
+			return ipc.RemoteListTreeResult{}, nil
+		case ipc.MethodMappingUpdate:
+			var p ipc.MappingUpdateParams
+			_ = json.Unmarshal(req.Params, &p)
+			cp := p
+			gotUpdate = &cp
+			if p.RemoteRoot != nil {
+				mappings[0].RemoteRoot = *p.RemoteRoot
+			}
+			return mappings[0], nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+
+	if err := h.tt.Click("Edit /local/shared"); err != nil {
+		t.Fatalf("click Edit /local/shared: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "ListRemoteDrives resolved in Edit dialog", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return driveCalls >= 1
+	})
+
+	if !h.tt.Checked("download_delete_local") {
+		t.Fatalf("expected download_delete_local initially checked in Edit dialog")
+	}
+
+	if err := h.tt.Click("Load Remote"); err != nil {
+		t.Fatalf("click Load Remote: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "edit remote browser entries rendered", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("SubFolder") && h.tt.HasText("note.txt")
+	})
+
+	if !h.tt.HasText("Use This Folder") {
+		t.Fatalf("expected Use This Folder button in Edit dialog even with selective_default=exclude; texts=%v", h.tt.Texts())
+	}
+	if _, ok := h.tt.Find("Select InitialSub/SubFolder"); ok {
+		t.Fatalf("create-only opt-in checkbox must not appear in Edit dialog")
+	}
+	if _, ok := h.tt.Find("Select InitialSub/note.txt"); ok {
+		t.Fatalf("create-only opt-in file checkbox must not appear in Edit dialog")
+	}
+	if h.tt.HasText("0 selected") {
+		t.Fatalf("create-only selected counter must not appear in Edit dialog; texts=%v", h.tt.Texts())
+	}
+
+	if err := h.tt.Click("Open folder InitialSub/SubFolder"); err != nil {
+		t.Fatalf("open InitialSub/SubFolder: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "Remote: /InitialSub/SubFolder rendered", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Remote: /InitialSub/SubFolder")
+	})
+	if err := h.tt.Click("Use This Folder"); err != nil {
+		t.Fatalf("click Use This Folder: %v", err)
+	}
+	remNode, ok := h.tt.AccessByRole(ui.RoleTextField, "Remote Directory")
+	if !ok || remNode.Value != "InitialSub/SubFolder" {
+		t.Fatalf("Remote Directory = %q (ok=%v), want InitialSub/SubFolder", remNode.Value, ok)
+	}
+
+	if err := h.tt.Click("Save Mapping"); err != nil {
+		t.Fatalf("click Save Mapping: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "mapping.update completed", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return gotUpdate != nil && !h.tt.HasText("Edit Mapping")
+	})
+
+	mu.Lock()
+	upd := gotUpdate
+	queries := slices.Clone(treeQueries)
+	mu.Unlock()
+	if len(queries) < 2 ||
+		queries[0].RemoteDriveID != "sharer-drv-1" ||
+		queries[0].RemoteDriveType != "shared_folder" ||
+		queries[0].RemoteRootID != "fld-root-9" {
+		t.Fatalf("expected ListRemoteTree to preserve space fields, got %+v", queries)
+	}
+	if upd.MappingID != "map-edit-shared" ||
+		upd.RemoteDriveID == nil || *upd.RemoteDriveID != "sharer-drv-1" ||
+		upd.RemoteDriveType == nil || *upd.RemoteDriveType != "shared_folder" ||
+		upd.RemoteRootID == nil || *upd.RemoteRootID != "fld-root-9" ||
+		upd.RemoteRoot == nil || *upd.RemoteRoot != "InitialSub/SubFolder" ||
+		upd.Mode == nil || *upd.Mode != "download" ||
+		upd.DownloadDeleteLocal == nil || !*upd.DownloadDeleteLocal ||
+		upd.SelectiveDefault == nil || *upd.SelectiveDefault != "exclude" ||
+		upd.SelectiveRules != nil ||
+		upd.PollIntervalSec == nil || *upd.PollIntervalSec != 120 {
+		t.Fatalf("unexpected MappingUpdateParams: %+v", upd)
+	}
+
+	h.assertCleanGraph()
+}
