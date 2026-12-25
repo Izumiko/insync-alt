@@ -20,8 +20,9 @@ var (
 	oauthProviders      = []string{"onedrive", "gdrive", "dropbox", "webdav"}
 	webdavVendors       = []string{"other", "nextcloud", "owncloud", "sharepoint"}
 	webdavReauthVendors = []string{"", "other", "nextcloud", "owncloud", "sharepoint"}
-	mappingModes    = []string{"two_way", "backup"}
-	conflictPolicies = []string{"inherit", "queue", "auto_rename"}
+	proxyModes          = []string{"direct", "http", "socks5"}
+	mappingModes        = []string{"two_way", "backup"}
+	conflictPolicies    = []string{"inherit", "queue", "auto_rename"}
 
 	dialogPanelStyle = s.Of(
 		s.Width(500),
@@ -100,6 +101,10 @@ type accountModalReq struct {
 	account ipc.AccountInfo
 }
 
+type proxyModalReq struct {
+	account ipc.AccountInfo
+}
+
 type mappingModalReq struct {
 	edit    bool
 	mapping ipc.MappingInfo
@@ -142,7 +147,7 @@ func accountDisplayName(snap ipcclient.Snapshot, id string) string {
 		}
 	}
 	if id == "" {
-		return "Unknown Account"
+		return tr("accounts.unknown")
 	}
 	return id
 }
@@ -172,6 +177,7 @@ func isBackupMapping(snap ipcclient.Snapshot, mappingID string) bool {
 
 func renderAccountsMappingsTab(vs *viewState) {
 	accountModal := ui.NewSignal[*accountModalReq](nil)
+	proxyModal := ui.NewSignal[*proxyModalReq](nil)
 	mappingModal := ui.NewSignal[*mappingModalReq](nil)
 
 	confirmRemoveAccOpen := ui.NewSignal(false)
@@ -185,9 +191,9 @@ func renderAccountsMappingsTab(vs *viewState) {
 			// Accounts section.
 			ui.Column().Style(cardStyle).Children(func() {
 				ui.Row().Style(rowCenterStyle).Children(func() {
-					ui.Text("Accounts").Style(sectionTitleStyle)
+					ui.Text(func() string { return tr("accounts.section") }).Style(sectionTitleStyle)
 					ui.Spacer()
-					ui.PrimaryButton("Add Account").Disabled(func() bool {
+					ui.PrimaryButton(func() string { return tr("accounts.add") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 					}).OnClick(func() {
 						accountModal.Set(&accountModalReq{})
@@ -204,6 +210,8 @@ func renderAccountsMappingsTab(vs *viewState) {
 							return a.ID
 						}, func(a ipc.AccountInfo) {
 							renderAccountRow(vs, a, func() {
+								proxyModal.Set(&proxyModalReq{account: a})
+							}, func() {
 								accountModal.Set(&accountModalReq{reauth: true, account: a})
 							}, func() {
 								confirmRemoveAcc.Set(a)
@@ -212,16 +220,16 @@ func renderAccountsMappingsTab(vs *viewState) {
 						})
 					})
 				}, func() {
-					ui.Text("No accounts connected").Style(mutedStyle)
+					ui.Text(func() string { return tr("accounts.empty") }).Style(mutedStyle)
 				})
 			})
 
 			// Mappings section.
 			ui.Column().Style(cardStyle).Children(func() {
 				ui.Row().Style(rowCenterStyle).Children(func() {
-					ui.Text("Mappings").Style(sectionTitleStyle)
+					ui.Text(func() string { return tr("mappings.section") }).Style(sectionTitleStyle)
 					ui.Spacer()
-					ui.PrimaryButton("New Mapping").Disabled(func() bool {
+					ui.PrimaryButton(func() string { return tr("mappings.new") }).Disabled(func() bool {
 						snap := vs.snapshot.Get()
 						return vs.client == nil || !snap.Connected || len(snap.Accounts) == 0 || vs.busy.Get()
 					}).OnClick(func() {
@@ -247,69 +255,78 @@ func renderAccountsMappingsTab(vs *viewState) {
 						})
 					})
 				}, func() {
-					ui.Text("No folder mappings configured").Style(mutedStyle)
+					ui.Text(func() string { return tr("mappings.empty") }).Style(mutedStyle)
 				})
 			})
 		})
 	})
 
 	renderAccountDialog(vs, accountModal)
+	renderProxyDialog(vs, proxyModal)
 	renderMappingDialog(vs, mappingModal)
 
-	ui.AlertDialog(confirmRemoveAccOpen,
-		"Remove Account?",
+	renderConfirmDialog(confirmRemoveAccOpen,
+		func() string { return tr("accounts.confirm_remove.title") },
 		func() string {
 			a := confirmRemoveAcc.Get()
 			name := strings.TrimSpace(a.DisplayName)
 			if name == "" {
 				name = a.ID
 			}
-			return fmt.Sprintf("Remove %q? Any mappings using this account will be affected.", name)
+			return trf("accounts.confirm_remove.body", map[string]any{"name": name})
 		},
-		ui.AlertButton{Label: "Cancel"},
-		ui.AlertButton{
-			Label:       "Remove",
-			Destructive: true,
-			OnClick: func() {
-				if vs.client == nil {
-					return
-				}
-				accID := confirmRemoveAcc.Peek().ID
-				vs.runAsync(ui.Current(), func(ctx context.Context) error {
-					return vs.client.RemoveAccount(ctx, accID)
-				}, func() {
-					vs.setInfo("Account removed.")
-				})
-			},
+		func() string { return tr("action.cancel") },
+		func() string { return tr("action.remove") },
+		func() {
+			if vs.client == nil {
+				return
+			}
+			accID := confirmRemoveAcc.Peek().ID
+			vs.runAsync(ui.Current(), func(ctx context.Context) error {
+				return vs.client.RemoveAccount(ctx, accID)
+			}, func() {
+				vs.setInfo(tr("accounts.removed"))
+			})
 		},
 	)
 
-	ui.AlertDialog(confirmDeleteMapOpen,
-		"Delete Mapping?",
+	renderConfirmDialog(confirmDeleteMapOpen,
+		func() string { return tr("mappings.confirm_delete.title") },
 		func() string {
 			m := confirmDeleteMap.Get()
-			return fmt.Sprintf("Delete mapping %q → %q? Local and remote files will not be deleted.", m.LocalRoot, m.RemoteRoot)
+			return trf("mappings.confirm_delete.body", map[string]any{
+				"local":  m.LocalRoot,
+				"remote": m.RemoteRoot,
+			})
 		},
-		ui.AlertButton{Label: "Cancel"},
-		ui.AlertButton{
-			Label:       "Delete",
-			Destructive: true,
-			OnClick: func() {
-				if vs.client == nil {
-					return
-				}
-				mapID := confirmDeleteMap.Peek().ID
-				vs.runAsync(ui.Current(), func(ctx context.Context) error {
-					return vs.client.DeleteMapping(ctx, mapID)
-				}, func() {
-					vs.setInfo("Mapping deleted.")
-				})
-			},
+		func() string { return tr("action.cancel") },
+		func() string { return tr("action.delete") },
+		func() {
+			if vs.client == nil {
+				return
+			}
+			mapID := confirmDeleteMap.Peek().ID
+			vs.runAsync(ui.Current(), func(ctx context.Context) error {
+				return vs.client.DeleteMapping(ctx, mapID)
+			}, func() {
+				vs.setInfo(tr("mappings.deleted"))
+			})
 		},
 	)
 }
 
-func renderAccountRow(vs *viewState, a ipc.AccountInfo, onReauth, onRemove func()) {
+func friendlyAccountProxyBadge(p ipc.ProxyInfo) string {
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	if mode == "" || mode == "direct" {
+		return tr("proxy.badge.direct")
+	}
+	return trf("proxy.badge.endpoint", map[string]any{
+		"mode":    strings.ToUpper(mode),
+		"address": p.Address,
+	})
+}
+
+func renderAccountRow(vs *viewState, a ipc.AccountInfo, onProxy, onReauth, onRemove func()) {
 	status := strings.TrimSpace(a.Status)
 	if status == "" {
 		status = "active"
@@ -325,15 +342,21 @@ func renderAccountRow(vs *viewState, a ipc.AccountInfo, onReauth, onRemove func(
 
 	ui.Row().Style(listItemStyle, s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 		ui.Column().Style(statusDotBaseStyle, s.Background(statusColor(dotState)))
-		ui.Text(a.Provider).Style(badgePillStyle)
+		ui.Text(func() string { return friendlyProvider(a.Provider) }).Style(badgePillStyle)
 		ui.Column().Style(s.Grow(1), s.MinWidth(120), s.Gap(1)).Children(func() {
 			ui.Text(name).Style(bodyStrongStyle)
-			ui.Text(status).Style(smallMutedStyle)
+			ui.Text(func() string { return friendlyAccountStatus(status) }).Style(smallMutedStyle)
 		})
-		ui.Button("Reauth").Disabled(func() bool {
+		ui.Text(func() string { return friendlyAccountProxyBadge(a.Proxy) }).Style(badgePillStyle)
+		ui.Button(func() string { return tr("action.proxy") }).Label(func() string {
+			return trf("mappings.action_target", map[string]any{"action": tr("action.proxy"), "target": name})
+		}).Disabled(func() bool {
+			return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
+		}).OnClick(onProxy)
+		ui.Button(func() string { return tr("action.reauth") }).Disabled(func() bool {
 			return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 		}).OnClick(onReauth)
-		ui.Button("Remove").Disabled(func() bool {
+		ui.Button(func() string { return tr("action.remove") }).Disabled(func() bool {
 			return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 		}).OnClick(onRemove)
 	})
@@ -364,17 +387,17 @@ func renderMappingRow(vs *viewState, m ipc.MappingInfo, onEdit, onDelete func())
 		ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
 			ui.Column().Style(statusDotBaseStyle, s.Background(statusColor(status)))
 			ui.Text(fmt.Sprintf("%s → %s", m.LocalRoot, remote)).Style(ellipsisTextStyle)
-			ui.Text(mode).Style(func() s.Attr {
+			ui.Text(func() string { return friendlyMode(mode) }).Style(func() s.Attr {
 				if mode == "backup" {
 					return backupBadgeStyle
 				}
 				return badgePillStyle
 			}())
 			if mode == "backup" && m.BackupDeleteRemote {
-				ui.Text("backup_delete_remote").Style(backupBadgeStyle)
+				ui.Text(func() string { return tr("mappings.backup_delete_remote") }).Style(backupBadgeStyle)
 			}
-			ui.Text(policy).Style(badgePillStyle)
-			ui.Text(status).Style(smallMutedStyle)
+			ui.Text(func() string { return friendlyPolicy(policy) }).Style(badgePillStyle)
+			ui.Text(func() string { return friendlySyncStatus(status) }).Style(smallMutedStyle)
 		})
 
 		ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
@@ -382,14 +405,20 @@ func renderMappingRow(vs *viewState, m ipc.MappingInfo, onEdit, onDelete func())
 				return accountDisplayName(vs.snapshot.Get(), m.AccountID)
 			}).Style(smallMutedStyle)
 			if m.PollIntervalSec > 0 {
-				ui.Text(fmt.Sprintf("· poll %ds", m.PollIntervalSec)).Style(smallMutedStyle)
+				ui.Text(func() string {
+					return trf("mappings.poll_sec", map[string]any{"sec": m.PollIntervalSec})
+				}).Style(smallMutedStyle)
 			}
 			ui.Spacer()
-			pauseLabel := "Pause"
-			if m.Paused {
-				pauseLabel = "Resume"
+			pauseAction := func() string {
+				if m.Paused {
+					return tr("action.resume")
+				}
+				return tr("action.pause")
 			}
-			ui.Button(pauseLabel).Label(pauseLabel + " " + m.LocalRoot).Disabled(func() bool {
+			ui.Button(pauseAction).Label(func() string {
+				return trf("mappings.action_target", map[string]any{"action": pauseAction(), "target": m.LocalRoot})
+			}).Disabled(func() bool {
 				return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 			}).OnClick(func() {
 				if vs.client == nil {
@@ -408,7 +437,9 @@ func renderMappingRow(vs *viewState, m ipc.MappingInfo, onEdit, onDelete func())
 					return err
 				}, nil)
 			})
-			ui.Button("Scan").Label("Scan " + m.LocalRoot).Disabled(func() bool {
+			ui.Button(func() string { return tr("action.scan") }).Label(func() string {
+				return trf("mappings.action_target", map[string]any{"action": tr("action.scan"), "target": m.LocalRoot})
+			}).Disabled(func() bool {
 				return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 			}).OnClick(func() {
 				if vs.client == nil {
@@ -417,13 +448,17 @@ func renderMappingRow(vs *viewState, m ipc.MappingInfo, onEdit, onDelete func())
 				vs.runAsync(ui.Current(), func(ctx context.Context) error {
 					return vs.client.TriggerScan(ctx, m.ID)
 				}, func() {
-					vs.setInfo("Scan requested.")
+					vs.setInfo(tr("overview.info.scan_requested"))
 				})
 			})
-			ui.Button("Edit").Label("Edit " + m.LocalRoot).Disabled(func() bool {
+			ui.Button(func() string { return tr("action.edit") }).Label(func() string {
+				return trf("mappings.action_target", map[string]any{"action": tr("action.edit"), "target": m.LocalRoot})
+			}).Disabled(func() bool {
 				return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 			}).OnClick(onEdit)
-			ui.Button("Delete").Label("Delete " + m.LocalRoot).Disabled(func() bool {
+			ui.Button(func() string { return tr("action.delete") }).Label(func() string {
+				return trf("mappings.action_target", map[string]any{"action": tr("action.delete"), "target": m.LocalRoot})
+			}).Disabled(func() bool {
 				return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 			}).OnClick(onDelete)
 		})
@@ -436,16 +471,24 @@ func renderMappingRow(vs *viewState, m ipc.MappingInfo, onEdit, onDelete func())
 
 func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 	ui.DialogFor(modal, func(req *accountModalReq, panel ui.Element) {
-		title := "Add Account"
+		titleKey := "account_dialog.add_title"
 		initProvider := "onedrive"
 		initName := ""
+		initProxyMode := "direct"
+		initProxyAddr := ""
+		initProxyUser := ""
 		if req.reauth {
-			title = "Reauth Account"
+			titleKey = "account_dialog.reauth_title"
 			initProvider = normalizeUIProvider(req.account.Provider)
 			initName = req.account.DisplayName
+			if m := strings.ToLower(strings.TrimSpace(req.account.Proxy.Mode)); m != "" {
+				initProxyMode = m
+			}
+			initProxyAddr = req.account.Proxy.Address
+			initProxyUser = req.account.Proxy.Username
 		}
 
-		panel.Label(title).Style(dialogPanelStyle)
+		panel.Label(func() string { return tr(titleKey) }).Style(dialogPanelStyle)
 
 		provider := ui.NewSignal(initProvider)
 		displayName := ui.NewSignal(initName)
@@ -468,6 +511,12 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 		davPass := ui.NewSignal("").OwnedWrite()
 		davBearer := ui.NewSignal("").OwnedWrite()
 
+		// Per-account proxy fields.
+		proxyMode := ui.NewSignal(initProxyMode)
+		proxyAddr := ui.NewSignal(initProxyAddr)
+		proxyUser := ui.NewSignal(initProxyUser)
+		proxyPass := ui.NewSignal("").OwnedWrite()
+
 		dialogErr := ui.NewSignal("")
 		working := ui.NewSignal(false)
 
@@ -489,6 +538,7 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 			codeOrURL.Set("")
 			davPass.Set("")
 			davBearer.Set("")
+			proxyPass.Set("")
 		}
 		ui.OnCleanup(func() {
 			disposed = true
@@ -504,7 +554,490 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 			}
 		}
 
-		ui.Text(title).Style(sectionTitleStyle, s.FontSize(15))
+		readProxyInput := func(clearPassAfter bool) (*ipc.ProxyInput, bool) {
+			mode := strings.ToLower(strings.TrimSpace(proxyMode.Peek()))
+			if mode == "" {
+				mode = "direct"
+			}
+			addr := strings.TrimSpace(proxyAddr.Peek())
+			user := strings.TrimSpace(proxyUser.Peek())
+			pass := proxyPass.Peek()
+			if clearPassAfter {
+				proxyPass.Set("")
+			}
+			if mode != "direct" && addr == "" {
+				dialogErr.Set(tr("proxy_dialog.err_address_required"))
+				return nil, false
+			}
+			return &ipc.ProxyInput{
+				Mode:     mode,
+				Address:  addr,
+				Username: user,
+				Password: pass,
+			}, true
+		}
+
+		ui.Text(func() string { return tr(titleKey) }).Style(sectionTitleStyle, s.FontSize(15))
+
+		ui.Show(func() bool {
+			return dialogErr.Get() != ""
+		}, func() {
+			ui.Row().Style(bannerErrStyle).Children(func() {
+				ui.Text(func() string { return dialogErr.Get() }).Style(errorTextStyle, s.Grow(1), s.MinWidth(0))
+			})
+		})
+
+		ui.Row().Style(rowStyle).Children(func() {
+			ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text(func() string { return tr("account_dialog.provider") }).Style(fieldLabelStyle)
+				ui.SelectNamed(provider, oauthProviders, friendlyProvider).Label(func() string { return tr("account_dialog.provider") }).Disabled(req.reauth)
+			})
+			ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text(func() string { return tr("account_dialog.display_name") }).Style(fieldLabelStyle)
+				ui.TextInput(displayName).Label(func() string { return tr("account_dialog.display_name") }).Placeholder(func() string { return tr("account_dialog.display_name_placeholder") })
+			})
+		})
+
+		ui.Row().Style(rowStyle).Children(func() {
+			ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text(func() string { return tr("proxy_dialog.mode") }).Style(fieldLabelStyle)
+				ui.SelectNamed(proxyMode, proxyModes, friendlyProxyMode).Label(func() string { return tr("proxy_dialog.mode") })
+			})
+			ui.Show(func() bool {
+				return proxyMode.Get() != "direct"
+			}, func() {
+				ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Text(func() string { return tr("proxy_dialog.address") }).Style(fieldLabelStyle)
+					ui.TextInput(proxyAddr).Label(func() string { return tr("proxy_dialog.address") }).Placeholder(func() string { return tr("proxy_dialog.address_placeholder") })
+				})
+			})
+		})
+		ui.Show(func() bool {
+			return proxyMode.Get() != "direct"
+		}, func() {
+			ui.Row().Style(rowStyle).Children(func() {
+				ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Text(func() string { return tr("proxy_dialog.username") }).Style(fieldLabelStyle)
+					ui.TextInput(proxyUser).Label(func() string { return tr("proxy_dialog.username_label") }).Placeholder(func() string { return tr("proxy_dialog.username_placeholder") })
+				})
+				ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Text(func() string { return tr("proxy_dialog.password") }).Style(fieldLabelStyle)
+					ui.TextInput(proxyPass).Password(true).Label(func() string { return tr("proxy_dialog.password_label") }).Placeholder(func() string {
+						if req.reauth && req.account.Proxy.HasPassword {
+							return tr("proxy_dialog.password_keep_placeholder")
+						}
+						return tr("proxy_dialog.password_placeholder")
+					})
+				})
+			})
+		})
+
+		ui.Show(func() bool {
+			return provider.Get() != "webdav"
+		}, func() {
+					ui.Column().Style(sectionStyle).Children(func() {
+						ui.Row().Style(rowStyle).Children(func() {
+							ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Text(func() string { return tr("account_dialog.client_id") }).Style(fieldLabelStyle)
+								ui.TextInput(clientID).Label(func() string { return tr("account_dialog.client_id_label") }).Placeholder(func() string { return tr("account_dialog.client_id_placeholder") })
+							})
+							ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Text(func() string { return tr("account_dialog.client_secret") }).Style(fieldLabelStyle)
+								ui.TextInput(clientSecret).Password(true).Label(func() string { return tr("account_dialog.client_secret_label") }).Placeholder(func() string { return tr("account_dialog.client_secret_placeholder") })
+							})
+						})
+						ui.Checkbox(headless, tr("account_dialog.headless"))
+
+						ui.Row().Style(rowCenterStyle).Children(func() {
+							ui.Button(func() string { return tr("account_dialog.start_auth") }).Disabled(func() bool {
+								return vs.client == nil || working.Get()
+							}).OnClick(func() {
+								if vs.client == nil {
+									return
+								}
+								proxyInput, ok := readProxyInput(true)
+								if !ok {
+									return
+								}
+								c := ui.Current()
+								prov := provider.Peek()
+								dn := strings.TrimSpace(displayName.Peek())
+								cid := strings.TrimSpace(clientID.Peek())
+								sec := clientSecret.Peek()
+								hl := headless.Peek()
+								clientSecret.Set("")
+								stopPoll()
+								dialogErr.Set("")
+								working.Set(true)
+
+								beforeUpdated := req.account.UpdatedAt
+								beforeAccts := vs.client.Snapshot().Accounts
+								beforeIDs := make(map[string]struct{}, len(beforeAccts))
+								for _, a := range beforeAccts {
+									beforeIDs[a.ID] = struct{}{}
+								}
+
+								go func() {
+									var (
+										sess *ipc.StartOAuthResult
+										err  error
+									)
+									if req.reauth {
+										res, callErr := vs.client.ReauthAccount(context.Background(), ipc.AccountReauthParams{
+											AccountID:    req.account.ID,
+											DisplayName:  dn,
+											ClientID:     cid,
+											ClientSecret: sec,
+											Headless:     hl,
+											Proxy:        proxyInput,
+										})
+										err = callErr
+										sess = res.OAuth
+									} else {
+										res, callErr := vs.client.StartOAuth(context.Background(), ipc.StartOAuthParams{
+											Provider:     prov,
+											DisplayName:  dn,
+											ClientID:     cid,
+											ClientSecret: sec,
+											Headless:     hl,
+											Proxy:        proxyInput,
+										})
+										err = callErr
+										if callErr == nil {
+											cp := res
+											sess = &cp
+										}
+									}
+									c.Post(func() {
+										if !isCurrentDialog() {
+											if err != nil {
+												vs.setError(err.Error())
+											}
+											return
+										}
+										working.Set(false)
+										if err != nil {
+											dialogErr.Set(err.Error())
+											return
+										}
+										if sess == nil {
+											dialogErr.Set(tr("account_dialog.err_no_session"))
+											return
+										}
+										oauthSession.Set(sess)
+										if sess.Mode == "loopback" {
+											stopPoll()
+											pollCtx, cancel := context.WithCancel(context.Background())
+											pollCancel = cancel
+											targetID := sess.AccountID
+											isReauth := req.reauth
+											reauthAccID := req.account.ID
+											client := vs.client
+											go func() {
+												ticker := time.NewTicker(500 * time.Millisecond)
+												defer ticker.Stop()
+												for {
+													select {
+													case <-pollCtx.Done():
+														return
+													case <-ticker.C:
+													}
+													if err := client.Refresh(pollCtx); err != nil {
+														if pollCtx.Err() != nil {
+															return
+														}
+														continue
+													}
+													snap := client.Snapshot()
+													authorized := false
+													for _, a := range snap.Accounts {
+														if isReauth {
+															if a.ID == reauthAccID && a.UpdatedAt.After(beforeUpdated) {
+																authorized = true
+																break
+															}
+															continue
+														}
+														if targetID != "" && a.ID == targetID {
+															authorized = true
+															break
+														}
+														if _, existed := beforeIDs[a.ID]; !existed {
+															authorized = true
+															break
+														}
+													}
+													if authorized {
+														c.Post(func() {
+															if !isCurrentDialog() {
+																return
+															}
+															stopPoll()
+															closeDialog()
+															vs.setInfo(tr("account_dialog.info_authorized"))
+														})
+														return
+													}
+												}
+											}()
+										}
+									})
+								}()
+							})
+						})
+
+						ui.Show(func() bool {
+							return oauthSession.Get() != nil
+						}, func() {
+							ui.Column().Style(subPanelStyle).Children(func() {
+								ui.Text(func() string { return tr("account_dialog.auth_url") }).Style(fieldLabelStyle)
+								ui.Text(func() string {
+									if sess := oauthSession.Get(); sess != nil {
+										return sess.AuthURL
+									}
+									return ""
+								}).Style(codeBoxStyle)
+								ui.Row().Style(rowCenterStyle).Children(func() {
+									ui.Button(func() string { return tr("account_dialog.open_browser") }).OnClick(func() {
+										if sess := oauthSession.Peek(); sess != nil {
+											vs.openURL(ui.Current(), sess.AuthURL)
+										}
+									})
+								})
+
+								ui.Show(func() bool {
+									sess := oauthSession.Get()
+									return sess != nil && strings.TrimSpace(sess.FallbackReason) != ""
+								}, func() {
+									ui.Row().Style(bannerWarnStyle).Children(func() {
+										ui.Text(func() string {
+											if sess := oauthSession.Get(); sess != nil {
+												return sess.FallbackReason
+											}
+											return ""
+										}).Style(mutedStyle, s.Grow(1), s.MinWidth(0))
+									})
+								})
+
+								ui.Column().Style(fieldGroupStyle).Children(func() {
+									ui.Text(func() string { return tr("account_dialog.callback_label") }).Style(fieldLabelStyle)
+									ui.TextInput(codeOrURL).Password(true).Label(func() string { return tr("account_dialog.callback_access_label") }).Placeholder(func() string { return tr("account_dialog.callback_placeholder") })
+								})
+
+								ui.Row().Style(rowCenterStyle, s.Justify(s.End)).Children(func() {
+									ui.PrimaryButton(func() string { return tr("account_dialog.complete_auth") }).Disabled(func() bool {
+										return vs.client == nil || working.Get()
+									}).OnClick(func() {
+										if vs.client == nil {
+											return
+										}
+										sess := oauthSession.Peek()
+										if sess == nil {
+											dialogErr.Set(tr("account_dialog.err_start_first"))
+											return
+										}
+										code := strings.TrimSpace(codeOrURL.Peek())
+										codeOrURL.Set("")
+										if code == "" {
+											dialogErr.Set(tr("account_dialog.err_code_required"))
+											return
+										}
+										c := ui.Current()
+										stopPoll()
+										dialogErr.Set("")
+										working.Set(true)
+										go func() {
+											_, err := vs.client.CompleteOAuth(context.Background(), ipc.CompleteOAuthParams{
+												SessionID:         sess.SessionID,
+												CodeOrCallbackURL: code,
+											})
+											c.Post(func() {
+												if !isCurrentDialog() {
+													if err != nil {
+														vs.setError(err.Error())
+													} else {
+														vs.setInfo(tr("account_dialog.info_authorized"))
+													}
+													return
+												}
+												working.Set(false)
+												if err != nil {
+													dialogErr.Set(err.Error())
+													return
+												}
+												closeDialog()
+												vs.setInfo(tr("account_dialog.info_authorized"))
+											})
+										}()
+									})
+								})
+							})
+						})
+					})
+				}, func() {
+					// WebDAV branch.
+					ui.Column().Style(sectionStyle).Children(func() {
+						ui.Row().Style(rowStyle).Children(func() {
+							ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Text(func() string { return tr("account_dialog.webdav_url") }).Style(fieldLabelStyle)
+								ui.TextInput(davURL).Label(func() string { return tr("account_dialog.webdav_url") }).Placeholder(func() string { return tr("account_dialog.webdav_url_placeholder") })
+							})
+							ui.Column().Style(fieldGroupStyle).Children(func() {
+								ui.Text(func() string { return tr("account_dialog.webdav_vendor") }).Style(fieldLabelStyle)
+								if req.reauth {
+									ui.SelectNamed(davVendor, webdavReauthVendors, friendlyWebDAVVendor).Label(func() string { return tr("account_dialog.webdav_vendor") })
+								} else {
+									ui.SelectNamed(davVendor, webdavVendors, friendlyWebDAVVendor).Label(func() string { return tr("account_dialog.webdav_vendor") })
+								}
+							})
+						})
+						ui.Row().Style(rowStyle).Children(func() {
+							ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Text(func() string { return tr("account_dialog.webdav_user") }).Style(fieldLabelStyle)
+								ui.TextInput(davUser).Label(func() string { return tr("account_dialog.webdav_user") }).Placeholder(func() string { return tr("account_dialog.webdav_user") })
+							})
+							ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Text(func() string { return tr("account_dialog.webdav_pass") }).Style(fieldLabelStyle)
+								ui.TextInput(davPass).Password(true).Label(func() string { return tr("account_dialog.webdav_pass") }).Placeholder(func() string { return tr("account_dialog.webdav_pass") })
+							})
+						})
+						ui.Column().Style(fieldGroupStyle).Children(func() {
+							ui.Text(func() string { return tr("account_dialog.webdav_bearer") }).Style(fieldLabelStyle)
+							ui.TextInput(davBearer).Password(true).Label(func() string { return tr("account_dialog.webdav_bearer_label") }).Placeholder(func() string { return tr("account_dialog.webdav_bearer_placeholder") })
+						})
+					})
+				})
+
+		ui.Row().Style(rowCenterStyle, s.Justify(s.End)).Children(func() {
+			ui.Button(func() string { return tr("action.cancel") }).OnClick(closeDialog)
+			ui.Show(func() bool {
+				return provider.Get() == "webdav"
+			}, func() {
+				submitKey := "account_dialog.save_account"
+				if req.reauth {
+					submitKey = "account_dialog.save_credentials"
+				}
+				ui.PrimaryButton(func() string { return tr(submitKey) }).Disabled(func() bool {
+					return vs.client == nil || working.Get()
+				}).OnClick(func() {
+					if vs.client == nil {
+						return
+					}
+					rawURL := strings.TrimSpace(davURL.Peek())
+					dn := strings.TrimSpace(displayName.Peek())
+					vendor := davVendor.Peek()
+					user := strings.TrimSpace(davUser.Peek())
+					pass := davPass.Peek()
+					bearer := davBearer.Peek()
+					davPass.Set("")
+					davBearer.Set("")
+
+					if rawURL != "" && !strings.HasPrefix(strings.ToLower(rawURL), "http://") && !strings.HasPrefix(strings.ToLower(rawURL), "https://") {
+						dialogErr.Set(tr("account_dialog.err_url_scheme"))
+						return
+					}
+					if !req.reauth && rawURL == "" {
+						dialogErr.Set(tr("account_dialog.err_url_required"))
+						return
+					}
+					proxyInput, ok := readProxyInput(true)
+					if !ok {
+						return
+					}
+
+					c := ui.Current()
+					dialogErr.Set("")
+					working.Set(true)
+					go func() {
+						var err error
+						if req.reauth {
+							_, err = vs.client.ReauthAccount(context.Background(), ipc.AccountReauthParams{
+								AccountID:   req.account.ID,
+								DisplayName: dn,
+								URL:         rawURL,
+								Vendor:      vendor,
+								User:        user,
+								Password:    pass,
+								BearerToken: bearer,
+								Proxy:       proxyInput,
+							})
+						} else {
+							_, err = vs.client.AddWebDAV(context.Background(), ipc.AddWebDAVParams{
+								DisplayName: dn,
+								URL:         rawURL,
+								Vendor:      vendor,
+								User:        user,
+								Password:    pass,
+								BearerToken: bearer,
+								Proxy:       proxyInput,
+							})
+						}
+						c.Post(func() {
+							if !isCurrentDialog() {
+								if err != nil {
+									vs.setError(err.Error())
+								} else {
+									vs.setInfo(tr("account_dialog.info_webdav_saved"))
+								}
+								return
+							}
+							working.Set(false)
+							if err != nil {
+								dialogErr.Set(err.Error())
+								return
+							}
+							closeDialog()
+							vs.setInfo(tr("account_dialog.info_webdav_saved"))
+						})
+					}()
+				})
+			})
+		})
+	})
+}
+
+func renderProxyDialog(vs *viewState, modal *ui.Signal[*proxyModalReq]) {
+	ui.DialogFor(modal, func(req *proxyModalReq, panel ui.Element) {
+		panel.Label(func() string { return tr("proxy_dialog.title") }).Style(dialogPanelStyle)
+
+		initMode := strings.ToLower(strings.TrimSpace(req.account.Proxy.Mode))
+		if initMode == "" {
+			initMode = "direct"
+		}
+
+		proxyMode := ui.NewSignal(initMode)
+		proxyAddr := ui.NewSignal(req.account.Proxy.Address)
+		proxyUser := ui.NewSignal(req.account.Proxy.Username)
+		proxyPass := ui.NewSignal("").OwnedWrite()
+		clearPass := ui.NewSignal(false)
+
+		dialogErr := ui.NewSignal("")
+		working := ui.NewSignal(false)
+
+		disposed := false
+		isCurrentDialog := func() bool {
+			return !disposed && modal.Peek() == req
+		}
+
+		ui.OnCleanup(func() {
+			disposed = true
+			proxyPass.Set("")
+		})
+
+		closeDialog := func() {
+			proxyPass.Set("")
+			if modal.Peek() == req {
+				modal.Set(nil)
+			}
+		}
+
+		acctName := strings.TrimSpace(req.account.DisplayName)
+		if acctName == "" {
+			acctName = req.account.ID
+		}
+
+		ui.Text(func() string { return tr("proxy_dialog.title") }).Style(sectionTitleStyle, s.FontSize(15))
+		ui.Text(acctName).Style(smallMutedStyle)
 
 		ui.Show(func() bool {
 			return dialogErr.Get() != ""
@@ -515,361 +1048,92 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 		})
 
 		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text("Provider").Style(fieldLabelStyle)
-			ui.Select(provider, oauthProviders).Label("Provider").Disabled(req.reauth)
-		})
-
-		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text("Display Name").Style(fieldLabelStyle)
-			ui.TextInput(displayName).Label("Display Name").Placeholder("My Account")
+			ui.Text(func() string { return tr("proxy_dialog.mode") }).Style(fieldLabelStyle)
+			ui.SelectNamed(proxyMode, proxyModes, friendlyProxyMode).Label(func() string { return tr("proxy_dialog.mode") })
 		})
 
 		ui.Show(func() bool {
-			return provider.Get() != "webdav"
+			return proxyMode.Get() != "direct"
 		}, func() {
 			ui.Column().Style(sectionStyle).Children(func() {
 				ui.Column().Style(fieldGroupStyle).Children(func() {
-					ui.Text("Client ID (optional)").Style(fieldLabelStyle)
-					ui.TextInput(clientID).Label("Client ID").Placeholder("BYOCID Client ID")
+					ui.Text(func() string { return tr("proxy_dialog.address") }).Style(fieldLabelStyle)
+					ui.TextInput(proxyAddr).Label(func() string { return tr("proxy_dialog.address") }).Placeholder(func() string { return tr("proxy_dialog.address_placeholder") })
 				})
 				ui.Column().Style(fieldGroupStyle).Children(func() {
-					ui.Text("Client Secret (optional)").Style(fieldLabelStyle)
-					ui.TextInput(clientSecret).Password(true).Label("Client Secret").Placeholder("BYOCID Client Secret")
+					ui.Text(func() string { return tr("proxy_dialog.username") }).Style(fieldLabelStyle)
+					ui.TextInput(proxyUser).Label(func() string { return tr("proxy_dialog.username_label") }).Placeholder(func() string { return tr("proxy_dialog.username_placeholder") })
 				})
-				ui.Checkbox(headless, "Headless / manual code")
-
-				ui.Row().Style(rowCenterStyle).Children(func() {
-					ui.Button("Start Authorization").Disabled(func() bool {
-						return vs.client == nil || working.Get()
-					}).OnClick(func() {
-						if vs.client == nil {
-							return
+				ui.Column().Style(fieldGroupStyle).Children(func() {
+					ui.Text(func() string { return tr("proxy_dialog.password") }).Style(fieldLabelStyle)
+					ui.TextInput(proxyPass).Password(true).Label(func() string { return tr("proxy_dialog.password_label") }).Placeholder(func() string {
+						if req.account.Proxy.HasPassword {
+							return tr("proxy_dialog.password_keep_placeholder")
 						}
-						c := ui.Current()
-						prov := provider.Peek()
-						dn := strings.TrimSpace(displayName.Peek())
-						cid := strings.TrimSpace(clientID.Peek())
-						sec := clientSecret.Peek()
-						hl := headless.Peek()
-						clientSecret.Set("")
-						stopPoll()
-						dialogErr.Set("")
-						working.Set(true)
-
-						beforeUpdated := req.account.UpdatedAt
-						beforeAccts := vs.client.Snapshot().Accounts
-						beforeIDs := make(map[string]struct{}, len(beforeAccts))
-						for _, a := range beforeAccts {
-							beforeIDs[a.ID] = struct{}{}
-						}
-
-						go func() {
-							var (
-								sess *ipc.StartOAuthResult
-								err  error
-							)
-							if req.reauth {
-								res, callErr := vs.client.ReauthAccount(context.Background(), ipc.AccountReauthParams{
-									AccountID:    req.account.ID,
-									DisplayName:  dn,
-									ClientID:     cid,
-									ClientSecret: sec,
-									Headless:     hl,
-								})
-								err = callErr
-								sess = res.OAuth
-							} else {
-								res, callErr := vs.client.StartOAuth(context.Background(), ipc.StartOAuthParams{
-									Provider:     prov,
-									DisplayName:  dn,
-									ClientID:     cid,
-									ClientSecret: sec,
-									Headless:     hl,
-								})
-								err = callErr
-								if callErr == nil {
-									cp := res
-									sess = &cp
-								}
-							}
-							c.Post(func() {
-								if !isCurrentDialog() {
-									if err != nil {
-										vs.setError(err.Error())
-									}
-									return
-								}
-								working.Set(false)
-								if err != nil {
-									dialogErr.Set(err.Error())
-									return
-								}
-								if sess == nil {
-									dialogErr.Set("Authorization session was not returned by syncd.")
-									return
-								}
-								oauthSession.Set(sess)
-								if sess.Mode == "loopback" {
-									stopPoll()
-									pollCtx, cancel := context.WithCancel(context.Background())
-									pollCancel = cancel
-									targetID := sess.AccountID
-									isReauth := req.reauth
-									reauthAccID := req.account.ID
-									client := vs.client
-									go func() {
-										ticker := time.NewTicker(500 * time.Millisecond)
-										defer ticker.Stop()
-										for {
-											select {
-											case <-pollCtx.Done():
-												return
-											case <-ticker.C:
-											}
-											if err := client.Refresh(pollCtx); err != nil {
-												if pollCtx.Err() != nil {
-													return
-												}
-												continue
-											}
-											snap := client.Snapshot()
-											authorized := false
-											for _, a := range snap.Accounts {
-												if isReauth {
-													if a.ID == reauthAccID && a.UpdatedAt.After(beforeUpdated) {
-														authorized = true
-														break
-													}
-													continue
-												}
-												if targetID != "" && a.ID == targetID {
-													authorized = true
-													break
-												}
-												if _, existed := beforeIDs[a.ID]; !existed {
-													authorized = true
-													break
-												}
-											}
-											if authorized {
-												c.Post(func() {
-													if !isCurrentDialog() {
-														return
-													}
-													stopPoll()
-													closeDialog()
-													vs.setInfo("Account authorized.")
-												})
-												return
-											}
-										}
-									}()
-								}
-							})
-						}()
+						return tr("proxy_dialog.password_placeholder")
 					})
 				})
-
-				ui.Show(func() bool {
-					return oauthSession.Get() != nil
-				}, func() {
-					ui.Column().Style(subPanelStyle).Children(func() {
-						ui.Text("Authorization URL").Style(fieldLabelStyle)
-						ui.Text(func() string {
-							if sess := oauthSession.Get(); sess != nil {
-								return sess.AuthURL
-							}
-							return ""
-						}).Style(codeBoxStyle)
-						ui.Row().Style(rowCenterStyle).Children(func() {
-							ui.Button("Open in Browser").OnClick(func() {
-								if sess := oauthSession.Peek(); sess != nil {
-									vs.openURL(ui.Current(), sess.AuthURL)
-								}
-							})
-						})
-
-						ui.Show(func() bool {
-							sess := oauthSession.Get()
-							return sess != nil && strings.TrimSpace(sess.FallbackReason) != ""
-						}, func() {
-							ui.Row().Style(bannerWarnStyle).Children(func() {
-								ui.Text(func() string {
-									if sess := oauthSession.Get(); sess != nil {
-										return sess.FallbackReason
-									}
-									return ""
-								}).Style(mutedStyle, s.Grow(1), s.MinWidth(0))
-							})
-						})
-
-						ui.Column().Style(fieldGroupStyle).Children(func() {
-							ui.Text("Callback URL / Authorization Code").Style(fieldLabelStyle)
-							ui.TextInput(codeOrURL).Password(true).Label("Callback URL or Code").Placeholder("Paste code or callback URL")
-						})
-
-						ui.Row().Style(rowCenterStyle, s.Justify(s.End)).Children(func() {
-							ui.PrimaryButton("Complete Authorization").Disabled(func() bool {
-								return vs.client == nil || working.Get()
-							}).OnClick(func() {
-								if vs.client == nil {
-									return
-								}
-								sess := oauthSession.Peek()
-								if sess == nil {
-									dialogErr.Set("Start authorization first.")
-									return
-								}
-								code := strings.TrimSpace(codeOrURL.Peek())
-								codeOrURL.Set("")
-								if code == "" {
-									dialogErr.Set("Authorization code or callback URL is required.")
-									return
-								}
-								c := ui.Current()
-								stopPoll()
-								dialogErr.Set("")
-								working.Set(true)
-								go func() {
-									_, err := vs.client.CompleteOAuth(context.Background(), ipc.CompleteOAuthParams{
-										SessionID:         sess.SessionID,
-										CodeOrCallbackURL: code,
-									})
-									c.Post(func() {
-										if !isCurrentDialog() {
-											if err != nil {
-												vs.setError(err.Error())
-											} else {
-												vs.setInfo("Account authorized.")
-											}
-											return
-										}
-										working.Set(false)
-										if err != nil {
-											dialogErr.Set(err.Error())
-											return
-										}
-										closeDialog()
-										vs.setInfo("Account authorized.")
-									})
-								}()
-							})
-						})
-					})
-				})
-
-				ui.Row().Style(rowCenterStyle, s.Justify(s.End)).Children(func() {
-					ui.Button("Cancel").OnClick(closeDialog)
-				})
+				if req.account.Proxy.HasPassword {
+					ui.Checkbox(clearPass, tr("proxy_dialog.clear_password"))
+				}
 			})
-		}, func() {
-			// WebDAV branch.
-			ui.Column().Style(sectionStyle).Children(func() {
-				ui.Column().Style(fieldGroupStyle).Children(func() {
-					ui.Text("Server URL").Style(fieldLabelStyle)
-					ui.TextInput(davURL).Label("Server URL").Placeholder("https://cloud.example.com/remote.php/dav/files/user/")
-				})
-				ui.Column().Style(fieldGroupStyle).Children(func() {
-					ui.Text("Vendor").Style(fieldLabelStyle)
-					if req.reauth {
-						ui.SelectNamed(davVendor, webdavReauthVendors, func(v string) string {
-							if v == "" {
-								return "Unchanged"
-							}
-							return v
-						}).Label("Vendor")
-					} else {
-						ui.Select(davVendor, webdavVendors).Label("Vendor")
-					}
-				})
-				ui.Column().Style(fieldGroupStyle).Children(func() {
-					ui.Text("Username").Style(fieldLabelStyle)
-					ui.TextInput(davUser).Label("Username").Placeholder("Username")
-				})
-				ui.Column().Style(fieldGroupStyle).Children(func() {
-					ui.Text("Password").Style(fieldLabelStyle)
-					ui.TextInput(davPass).Password(true).Label("Password").Placeholder("Password")
-				})
-				ui.Column().Style(fieldGroupStyle).Children(func() {
-					ui.Text("Bearer Token (optional)").Style(fieldLabelStyle)
-					ui.TextInput(davBearer).Password(true).Label("Bearer Token").Placeholder("Bearer token")
-				})
+		})
 
-				ui.Row().Style(rowCenterStyle, s.Justify(s.End)).Children(func() {
-					ui.Button("Cancel").OnClick(closeDialog)
-					submitLabel := "Save Account"
-					if req.reauth {
-						submitLabel = "Save Credentials"
-					}
-					ui.PrimaryButton(submitLabel).Disabled(func() bool {
-						return vs.client == nil || working.Get()
-					}).OnClick(func() {
-						if vs.client == nil {
-							return
-						}
-						rawURL := strings.TrimSpace(davURL.Peek())
-						dn := strings.TrimSpace(displayName.Peek())
-						vendor := davVendor.Peek()
-						user := strings.TrimSpace(davUser.Peek())
-						pass := davPass.Peek()
-						bearer := davBearer.Peek()
-						davPass.Set("")
-						davBearer.Set("")
+		ui.Row().Style(rowCenterStyle, s.Justify(s.End)).Children(func() {
+			ui.Button(func() string { return tr("action.cancel") }).OnClick(closeDialog)
+			ui.PrimaryButton(func() string { return tr("proxy_dialog.save") }).Disabled(func() bool {
+				return vs.client == nil || working.Get()
+			}).OnClick(func() {
+				if vs.client == nil {
+					return
+				}
+				mode := strings.ToLower(strings.TrimSpace(proxyMode.Peek()))
+				if mode == "" {
+					mode = "direct"
+				}
+				addr := strings.TrimSpace(proxyAddr.Peek())
+				user := strings.TrimSpace(proxyUser.Peek())
+				pass := proxyPass.Peek()
+				clearSaved := clearPass.Peek()
+				proxyPass.Set("")
 
-						if rawURL != "" && !strings.HasPrefix(strings.ToLower(rawURL), "http://") && !strings.HasPrefix(strings.ToLower(rawURL), "https://") {
-							dialogErr.Set("Server URL must start with http:// or https://.")
-							return
-						}
-						if !req.reauth && rawURL == "" {
-							dialogErr.Set("Server URL is required.")
-							return
-						}
+				if mode != "direct" && addr == "" {
+					dialogErr.Set(tr("proxy_dialog.err_address_required"))
+					return
+				}
 
-						c := ui.Current()
-						dialogErr.Set("")
-						working.Set(true)
-						go func() {
-							var err error
-							if req.reauth {
-								_, err = vs.client.ReauthAccount(context.Background(), ipc.AccountReauthParams{
-									AccountID:   req.account.ID,
-									DisplayName: dn,
-									URL:         rawURL,
-									Vendor:      vendor,
-									User:        user,
-									Password:    pass,
-									BearerToken: bearer,
-								})
-							} else {
-								_, err = vs.client.AddWebDAV(context.Background(), ipc.AddWebDAVParams{
-									DisplayName: dn,
-									URL:         rawURL,
-									Vendor:      vendor,
-									User:        user,
-									Password:    pass,
-									BearerToken: bearer,
-								})
-							}
-							c.Post(func() {
-								if !isCurrentDialog() {
-									if err != nil {
-										vs.setError(err.Error())
-									} else {
-										vs.setInfo("WebDAV account saved.")
-									}
-									return
-								}
-								working.Set(false)
-								if err != nil {
-									dialogErr.Set(err.Error())
-									return
-								}
-								closeDialog()
-								vs.setInfo("WebDAV account saved.")
-							})
-						}()
+				c := ui.Current()
+				dialogErr.Set("")
+				working.Set(true)
+				go func() {
+					_, err := vs.client.SetAccountProxy(context.Background(), ipc.AccountSetProxyParams{
+						AccountID: req.account.ID,
+						Proxy: &ipc.ProxyInput{
+							Mode:          mode,
+							Address:       addr,
+							Username:      user,
+							Password:      pass,
+							ClearPassword: clearSaved,
+						},
 					})
-				})
+					c.Post(func() {
+						if !isCurrentDialog() {
+							if err != nil {
+								vs.setError(err.Error())
+							} else {
+								vs.setInfo(tr("proxy_dialog.info_saved"))
+							}
+							return
+						}
+						working.Set(false)
+						if err != nil {
+							dialogErr.Set(err.Error())
+							return
+						}
+						closeDialog()
+						vs.setInfo(tr("proxy_dialog.info_saved"))
+					})
+				}()
 			})
 		})
 	})
@@ -877,7 +1141,7 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 
 func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 	ui.DialogFor(modal, func(req *mappingModalReq, panel ui.Element) {
-		title := "New Mapping"
+		titleKey := "mapping_dialog.new_title"
 		initSnap := vs.snapshot.Peek()
 		initAccID := ""
 		if len(initSnap.Accounts) > 0 {
@@ -890,7 +1154,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 		initPolicy := "inherit"
 		initPoll := "0"
 		if req.edit {
-			title = "Edit Mapping"
+			titleKey = "mapping_dialog.edit_title"
 			initAccID = req.mapping.AccountID
 			initLocal = req.mapping.LocalRoot
 			initRemote = req.mapping.RemoteRoot
@@ -904,7 +1168,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			initPoll = strconv.Itoa(req.mapping.PollIntervalSec)
 		}
 
-		panel.Label(title).Style(dialogPanelStyle)
+		panel.Label(func() string { return tr(titleKey) }).Style(dialogPanelStyle)
 
 		accountID := ui.NewSignal(initAccID)
 		localRoot := ui.NewSignal(initLocal)
@@ -938,7 +1202,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			}
 			accID := accountID.Peek()
 			if accID == "" {
-				browseErr.Set("Select an account first.")
+				browseErr.Set(tr("mapping_dialog.err_select_account"))
 				return
 			}
 			loadSeq++
@@ -982,7 +1246,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			}()
 		}
 
-		ui.Text(title).Style(sectionTitleStyle, s.FontSize(15))
+		ui.Text(func() string { return tr(titleKey) }).Style(sectionTitleStyle, s.FontSize(15))
 
 		ui.Show(func() bool {
 			return dialogErr.Get() != ""
@@ -993,7 +1257,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 		})
 
 		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text("Account").Style(fieldLabelStyle)
+			ui.Text(func() string { return tr("mapping_dialog.account") }).Style(fieldLabelStyle)
 			ui.SelectNamed(accountID, func() []string {
 				accs := vs.snapshot.Get().Accounts
 				ids := make([]string, 0, len(accs))
@@ -1003,15 +1267,15 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 				return ids
 			}, func(id string) string {
 				return accountDisplayName(vs.snapshot.Get(), id)
-			}).Label("Account").Disabled(req.edit)
+			}).Label(func() string { return tr("mapping_dialog.account") }).Disabled(req.edit)
 		})
 
 		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text("Local Directory").Style(fieldLabelStyle)
+			ui.Text(func() string { return tr("mapping_dialog.local_dir") }).Style(fieldLabelStyle)
 			ui.Row().Style(rowCenterStyle).Children(func() {
-				ui.TextInput(localRoot).Label("Local Directory").Placeholder("/path/to/local/folder").Style(s.Grow(1), s.MinWidth(0))
-				ui.Button("Browse…").OnClick(func() {
-					vs.pickDir(ui.Current(), "Select Local Folder", func(chosen string) {
+				ui.TextInput(localRoot).Label(func() string { return tr("mapping_dialog.local_dir") }).Placeholder(func() string { return tr("mapping_dialog.local_placeholder") }).Style(s.Grow(1), s.MinWidth(0))
+				ui.Button(func() string { return tr("action.browse") }).OnClick(func() {
+					vs.pickDir(ui.Current(), tr("mapping_dialog.select_local_title"), func(chosen string) {
 						if !isCurrentDialog() {
 							return
 						}
@@ -1022,10 +1286,10 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 		})
 
 		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text("Remote Directory").Style(fieldLabelStyle)
+			ui.Text(func() string { return tr("mapping_dialog.remote_dir") }).Style(fieldLabelStyle)
 			ui.Row().Style(rowCenterStyle).Children(func() {
-				ui.TextInput(remoteRoot).Label("Remote Directory").Placeholder("/ or Docs").Style(s.Grow(1), s.MinWidth(0))
-				ui.Button("Load Remote").OnClick(func() {
+				ui.TextInput(remoteRoot).Label(func() string { return tr("mapping_dialog.remote_dir") }).Placeholder(func() string { return tr("mapping_dialog.remote_placeholder") }).Style(s.Grow(1), s.MinWidth(0))
+				ui.Button(func() string { return tr("mapping_dialog.load_remote") }).OnClick(func() {
 					browserOpen.Set(true)
 					loadRemoteDirs(ui.Current(), remoteRoot.Peek())
 				})
@@ -1036,18 +1300,14 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 			ui.Column().Style(subPanelStyle).Children(func() {
 				ui.Row().Style(rowCenterStyle).Children(func() {
 					ui.Text(func() string {
-						p := browsePath.Get()
-						if p == "" {
-							return "Remote: /"
-						}
-						return "Remote: /" + p
+						return trf("mapping_dialog.remote_prefix", map[string]any{"path": browsePath.Get()})
 					}).Style(smallMutedStyle, s.Grow(1), s.MinWidth(0))
-					ui.Button("Up").Disabled(func() bool {
+					ui.Button(func() string { return tr("mapping_dialog.up") }).Disabled(func() bool {
 						return browsePath.Get() == "" || browseLoading.Get()
 					}).OnClick(func() {
 						loadRemoteDirs(ui.Current(), parentRemoteRelPath(browsePath.Peek()))
 					})
-					ui.Button("Use This Folder").OnClick(func() {
+					ui.Button(func() string { return tr("mapping_dialog.use_folder") }).OnClick(func() {
 						remoteRoot.Set(browsePath.Peek())
 						browserOpen.Set(false)
 					})
@@ -1060,7 +1320,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 				})
 
 				ui.Show(browseLoading.Get, func() {
-					ui.Text("Loading folders…").Style(smallMutedStyle)
+					ui.Text(func() string { return tr("mapping_dialog.loading_folders") }).Style(smallMutedStyle)
 				}, func() {
 					ui.Show(func() bool {
 						return len(browseEntries.Get()) > 0
@@ -1071,14 +1331,16 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 									return e.RelPath
 								}, func(e ipc.RemoteTreeEntry) {
 									name := path.Base(cleanRemoteRelPath(e.RelPath))
-									ui.Button(name).Label("Open folder " + e.RelPath).Style(s.Justify(s.Start)).OnClick(func() {
+									ui.Button(name).Label(func() string {
+										return trf("mapping_dialog.open_folder", map[string]any{"path": e.RelPath})
+									}).Style(s.Justify(s.Start)).OnClick(func() {
 										loadRemoteDirs(ui.Current(), e.RelPath)
 									})
 								})
 							})
 						})
 					}, func() {
-						ui.Text("No subfolders").Style(smallMutedStyle)
+						ui.Text(func() string { return tr("mapping_dialog.no_subfolders") }).Style(smallMutedStyle)
 					})
 				})
 			})
@@ -1086,35 +1348,35 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 
 		ui.Row().Style(rowStyle).Children(func() {
 			ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
-				ui.Text("Mode").Style(fieldLabelStyle)
-				ui.Select(mode, mappingModes).Label("Mode")
+				ui.Text(func() string { return tr("mapping_dialog.mode") }).Style(fieldLabelStyle)
+				ui.SelectNamed(mode, mappingModes, friendlyMode).Label(func() string { return tr("mapping_dialog.mode") })
 			})
 			ui.Column().Style(fieldGroupStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
-				ui.Text("Conflict Policy").Style(fieldLabelStyle)
-				ui.Select(conflictPolicy, conflictPolicies).Label("Conflict Policy")
+				ui.Text(func() string { return tr("mapping_dialog.conflict_policy") }).Style(fieldLabelStyle)
+				ui.SelectNamed(conflictPolicy, conflictPolicies, friendlyPolicy).Label(func() string { return tr("mapping_dialog.conflict_policy") })
 			})
 		})
 
 		ui.Show(func() bool {
 			return mode.Get() == "backup"
 		}, func() {
-			ui.Checkbox(backupDeleteRemote, "backup_delete_remote")
+			ui.Checkbox(backupDeleteRemote, tr("mappings.backup_delete_remote"))
 		})
 
 		ui.Column().Style(fieldGroupStyle).Children(func() {
-			ui.Text("Poll Interval (seconds)").Style(fieldLabelStyle)
-			ui.TextInput(pollIntervalStr).Label("Poll Interval (seconds)").Placeholder("0 (default)")
+			ui.Text(func() string { return tr("mapping_dialog.poll_interval") }).Style(fieldLabelStyle)
+			ui.TextInput(pollIntervalStr).Label(func() string { return tr("mapping_dialog.poll_interval") }).Placeholder(func() string { return tr("mapping_dialog.poll_placeholder") })
 		})
 
 		ui.Row().Style(rowCenterStyle, s.Justify(s.End)).Children(func() {
-			ui.Button("Cancel").OnClick(func() {
+			ui.Button(func() string { return tr("action.cancel") }).OnClick(func() {
 				modal.Set(nil)
 			})
-			submitLabel := "Create Mapping"
+			submitKey := "mapping_dialog.create"
 			if req.edit {
-				submitLabel = "Save Mapping"
+				submitKey = "mapping_dialog.save"
 			}
-			ui.PrimaryButton(submitLabel).Disabled(func() bool {
+			ui.PrimaryButton(func() string { return tr(submitKey) }).Disabled(func() bool {
 				return vs.client == nil || working.Get()
 			}).OnClick(func() {
 				if vs.client == nil {
@@ -1131,17 +1393,17 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 				if pollRaw != "" {
 					v, err := strconv.Atoi(pollRaw)
 					if err != nil || v < 0 {
-						dialogErr.Set("Poll Interval must be a non-negative integer.")
+						dialogErr.Set(tr("mapping_dialog.err_poll_invalid"))
 						return
 					}
 					pollSec = v
 				}
 				if accID == "" {
-					dialogErr.Set("Account is required.")
+					dialogErr.Set(tr("mapping_dialog.err_account_required"))
 					return
 				}
 				if local == "" {
-					dialogErr.Set("Local directory is required.")
+					dialogErr.Set(tr("mapping_dialog.err_local_required"))
 					return
 				}
 
@@ -1176,9 +1438,9 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 							if err != nil {
 								vs.setError(err.Error())
 							} else if req.edit {
-								vs.setInfo("Mapping updated.")
+								vs.setInfo(tr("mapping_dialog.info_updated"))
 							} else {
-								vs.setInfo("Mapping created.")
+								vs.setInfo(tr("mapping_dialog.info_created"))
 							}
 							return
 						}
@@ -1189,9 +1451,9 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 						}
 						modal.Set(nil)
 						if req.edit {
-							vs.setInfo("Mapping updated.")
+							vs.setInfo(tr("mapping_dialog.info_updated"))
 						} else {
-							vs.setInfo("Mapping created.")
+							vs.setInfo(tr("mapping_dialog.info_created"))
 						}
 					})
 				}()

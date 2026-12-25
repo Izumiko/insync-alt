@@ -2,7 +2,6 @@ package view
 
 import (
 	"context"
-	"fmt"
 	"runtime"
 
 	"github.com/egoist/mygo"
@@ -120,11 +119,11 @@ func newTrayMenu(
 	onQuit func(),
 ) *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{
-		{ID: "status", Label: "Disconnected", Disabled: true},
+		{ID: "status", Label: tr("state.disconnected"), Disabled: true},
 		mygo.Separator(),
 		{
 			ID:    "panel",
-			Label: "Show Quick Panel",
+			Label: tr("tray.show_panel"),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				if onShowPanel != nil {
 					onShowPanel()
@@ -133,7 +132,7 @@ func newTrayMenu(
 		},
 		{
 			ID:    "dashboard",
-			Label: "Open Dashboard",
+			Label: tr("tray.open_dashboard"),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				if onOpenDashboard != nil {
 					onOpenDashboard(TabOverview)
@@ -143,14 +142,14 @@ func newTrayMenu(
 		mygo.Separator(),
 		{
 			ID:    "toggle_pause",
-			Label: "Pause All",
+			Label: tr("action.pause_all"),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				tc.togglePauseAll()
 			},
 		},
 		{
 			ID:       "conflicts",
-			Label:    "Conflicts (0)",
+			Label:    trf("tray.conflicts", map[string]any{"count": 0}),
 			Disabled: true,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				if onOpenDashboard != nil {
@@ -160,7 +159,7 @@ func newTrayMenu(
 		},
 		{
 			ID:    "scan",
-			Label: "Scan Now",
+			Label: tr("action.scan_now"),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				tc.runClientAction(func(ctx context.Context) error {
 					return tc.vs.client.TriggerScan(ctx, "")
@@ -169,7 +168,7 @@ func newTrayMenu(
 		},
 		{
 			ID:       "retry",
-			Label:    "Retry Errors",
+			Label:    tr("action.retry_errors"),
 			Disabled: true,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				tc.runClientAction(tc.vs.client.RetryAll)
@@ -177,8 +176,17 @@ func newTrayMenu(
 		},
 		mygo.Separator(),
 		{
+			ID:    "language",
+			Label: tr("tray.switch_language"),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if tc.vs != nil {
+					tc.vs.switchLocale()
+				}
+			},
+		},
+		{
 			ID:    "quit",
-			Label: "Quit UI (syncd keeps running)",
+			Label: tr("tray.quit"),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				if onQuit != nil {
 					onQuit()
@@ -221,23 +229,37 @@ func (tc *trayController) syncMenu(snap ipcclient.Snapshot) {
 	if item := tc.menu.ItemByID("status"); item != nil {
 		item.SetLabel(friendly)
 	}
+	if item := tc.menu.ItemByID("panel"); item != nil {
+		item.SetLabel(tr("tray.show_panel"))
+	}
+	if item := tc.menu.ItemByID("dashboard"); item != nil {
+		item.SetLabel(tr("tray.open_dashboard"))
+	}
 	if item := tc.menu.ItemByID("toggle_pause"); item != nil {
 		if snap.Status.GlobalPaused {
-			item.SetLabel("Resume All")
+			item.SetLabel(tr("action.resume_all"))
 		} else {
-			item.SetLabel("Pause All")
+			item.SetLabel(tr("action.pause_all"))
 		}
 		item.SetEnabled(connected)
 	}
 	if item := tc.menu.ItemByID("conflicts"); item != nil {
-		item.SetLabel(fmt.Sprintf("Conflicts (%d)", pending))
+		item.SetLabel(trf("tray.conflicts", map[string]any{"count": pending}))
 		item.SetEnabled(pending > 0)
 	}
 	if item := tc.menu.ItemByID("scan"); item != nil {
+		item.SetLabel(tr("action.scan_now"))
 		item.SetEnabled(connected)
 	}
 	if item := tc.menu.ItemByID("retry"); item != nil {
+		item.SetLabel(tr("action.retry_errors"))
 		item.SetEnabled(connected && (state == "degraded" || state == "offline"))
+	}
+	if item := tc.menu.ItemByID("language"); item != nil {
+		item.SetLabel(tr("tray.switch_language"))
+	}
+	if item := tc.menu.ItemByID("quit"); item != nil {
+		item.SetLabel(tr("tray.quit"))
 	}
 }
 
@@ -251,7 +273,12 @@ func formatTrayToolTip(snap ipcclient.Snapshot) string {
 	friendly := friendlyState(snap)
 	pending := snap.PendingConflictCount()
 	if pending > 0 {
-		return fmt.Sprintf("insync-alt — %s (%s)", friendly, formatConflictsLabel(pending))
+		return trf("tray.tooltip_conflicts", map[string]any{
+			"state":     friendly,
+			"conflicts": formatConflictsLabel(pending),
+		})
 	}
-	return fmt.Sprintf("insync-alt — %s", friendly)
+	return trf("tray.tooltip", map[string]any{
+		"state": friendly,
+	})
 }

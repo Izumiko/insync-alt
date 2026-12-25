@@ -28,6 +28,7 @@ type Options struct {
 	OpenExternal    func(url string) error
 	OnQuit          func()
 	OnOpenDashboard func(tab int)
+	SetLocale       func(tag string)
 }
 
 type viewState struct {
@@ -175,6 +176,15 @@ func (vs *viewState) openDashboard(tab int) {
 	}
 }
 
+func (vs *viewState) switchLocale() {
+	next := nextUILocale()
+	if vs.opts.SetLocale != nil {
+		vs.opts.SetLocale(next)
+		return
+	}
+	mygo.App.SetLocale(next)
+}
+
 func effectiveState(snap ipcclient.Snapshot) string {
 	if !snap.Connected {
 		return "disconnected"
@@ -191,30 +201,30 @@ func effectiveState(snap ipcclient.Snapshot) string {
 func friendlyState(snap ipcclient.Snapshot) string {
 	if !snap.Connected {
 		if snap.Connecting {
-			return "Connecting..."
+			return tr("state.connecting")
 		}
-		return "Disconnected"
+		return tr("state.disconnected")
 	}
 	switch effectiveState(snap) {
 	case "idle":
-		return "Up to date"
+		return tr("state.up_to_date")
 	case "scanning":
-		return "Scanning..."
+		return tr("state.scanning")
 	case "syncing":
-		return "Syncing"
+		return tr("state.syncing")
 	case "paused":
-		return "Paused"
+		return tr("state.paused")
 	case "conflict":
-		return "Conflicts need attention"
+		return tr("state.conflict")
 	case "degraded":
-		return "Degraded (errors)"
+		return tr("state.degraded")
 	case "offline":
-		return "Offline"
+		return tr("state.offline")
 	default:
 		if st := strings.TrimSpace(snap.Status.State); st != "" {
 			return st
 		}
-		return "Up to date"
+		return tr("state.up_to_date")
 	}
 }
 
@@ -286,8 +296,5 @@ func transferKey(item ipc.TransferProgressItem) string {
 }
 
 func formatConflictsLabel(count int) string {
-	if count == 1 {
-		return "1 conflict"
-	}
-	return fmt.Sprintf("%d conflicts", count)
+	return trf("conflicts.badge", map[string]any{"count": count})
 }

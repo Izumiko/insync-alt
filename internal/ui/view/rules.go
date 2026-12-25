@@ -273,7 +273,7 @@ func renderRulesTab(vs *viewState) {
 			// Mapping selector bar.
 			ui.Column().Style(cardStyle).Children(func() {
 				ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
-					ui.Text("Mapping").Style(sectionTitleStyle)
+					ui.Text(func() string { return tr("rules.mapping") }).Style(sectionTitleStyle)
 					ui.SelectNamed(selectedMappingID, func() []string {
 						ms := vs.snapshot.Get().Mappings
 						ids := make([]string, 0, len(ms))
@@ -287,10 +287,10 @@ func renderRulesTab(vs *viewState) {
 							return mappingLabel(snap, m)
 						}
 						if id == "" {
-							return "No mappings"
+							return tr("rules.no_mappings")
 						}
 						return id
-					}).Label("Mapping").Disabled(func() bool {
+					}).Label(func() string { return tr("rules.mapping") }).Disabled(func() bool {
 						return len(vs.snapshot.Get().Mappings) == 0
 					})
 				})
@@ -299,17 +299,17 @@ func renderRulesTab(vs *viewState) {
 			// Selective Sync panel.
 			ui.Column().Style(cardStyle).Children(func() {
 				ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
-					ui.Text("Selective Sync").Style(sectionTitleStyle)
+					ui.Text(func() string { return tr("rules.selective.title") }).Style(sectionTitleStyle)
 					ui.Show(selectiveDirty.Get, func() {
-						ui.Text("Unsaved changes").Style(dirtyBadgeStyle)
+						ui.Text(func() string { return tr("rules.unsaved") }).Style(dirtyBadgeStyle)
 					})
 					ui.Spacer()
-					ui.Button("Reload").Label("Reload Selective Sync").Disabled(func() bool {
+					ui.Button(func() string { return tr("action.reload") }).Label(func() string { return tr("rules.selective.reload_label") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || selectedMappingID.Get() == "" || selectiveLoading.Get()
 					}).OnClick(func() {
 						loadSelective(ui.Current(), selectedMappingID.Peek())
 					})
-					ui.PrimaryButton("Save Selective Rules").Disabled(func() bool {
+					ui.PrimaryButton(func() string { return tr("rules.selective.save") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || selectedMappingID.Get() == "" || selectiveLoading.Get() || !selectiveRulesOK.Get() || vs.busy.Get()
 					}).OnClick(func() {
 						if vs.client == nil {
@@ -355,7 +355,7 @@ func renderRulesTab(vs *viewState) {
 							})
 							return nil
 						}, func() {
-							vs.setInfo("Selective sync rules saved.")
+							vs.setInfo(tr("rules.selective.saved"))
 						})
 					})
 				})
@@ -369,7 +369,7 @@ func renderRulesTab(vs *viewState) {
 				})
 
 				ui.Show(selectiveLoading.Get, func() {
-					ui.Text("Loading remote folder tree…").Style(mutedStyle)
+					ui.Text(func() string { return tr("rules.selective.loading") }).Style(mutedStyle)
 				}, func() {
 					ui.Show(func() bool {
 						return len(treeRoots.Get()) > 0
@@ -390,7 +390,9 @@ func renderRulesTab(vs *viewState) {
 								})
 
 								ui.Row().Style(rowCenterStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
-									ui.Checkbox(included, n.Name).Label("Include " + n.RelPath).OnChange(func() {
+									ui.Checkbox(included, n.Name).Label(func() string {
+										return trf("rules.selective.include_label", map[string]any{"path": n.RelPath})
+									}).OnChange(func() {
 										inc := included.Peek()
 										updateRule(n.RelPath, func(r *ipc.SelectiveRuleDTO) {
 											if inc {
@@ -402,9 +404,9 @@ func renderRulesTab(vs *viewState) {
 									})
 									ui.Text(func() string {
 										if included.Get() {
-											return "include"
+											return tr("rules.selective.rule_include")
 										}
-										return "exclude"
+										return tr("rules.selective.rule_exclude")
 									}).Style(s.Dynamic(func() s.Attr {
 										if included.Get() {
 											return badgePillStyle
@@ -412,7 +414,9 @@ func renderRulesTab(vs *viewState) {
 										return backupBadgeStyle
 									}))
 									ui.Spacer()
-									ui.Checkbox(autoChildren, "auto_sync_new_children").Label("auto_sync_new_children " + n.RelPath).OnChange(func() {
+									ui.Checkbox(autoChildren, tr("rules.selective.auto_sync_new_children")).Label(func() string {
+										return trf("rules.selective.auto_sync_label", map[string]any{"path": n.RelPath})
+									}).OnChange(func() {
 										val := autoChildren.Peek()
 										updateRule(n.RelPath, func(r *ipc.SelectiveRuleDTO) {
 											r.AutoSyncNewChildren = val
@@ -423,14 +427,14 @@ func renderRulesTab(vs *viewState) {
 						).Expanded(expandedDirs).
 							RowLabel(func(n *remoteDirNode) string { return n.Name }).
 							RowHeight(34).
-							Label("Remote Folders").
+							Label(func() string { return tr("rules.selective.tree_label") }).
 							Style(s.Height(220), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(6))
 					}, func() {
 						ui.Text(func() string {
 							if selectedMappingID.Get() == "" {
-								return "Create or select a mapping to edit selective sync rules."
+								return tr("rules.selective.empty_no_mapping")
 							}
-							return "No remote subfolders found."
+							return tr("rules.selective.empty_no_folders")
 						}).Style(mutedStyle)
 					})
 				})
@@ -439,16 +443,16 @@ func renderRulesTab(vs *viewState) {
 			// Ignore Rules panel.
 			ui.Column().Style(cardStyle).Children(func() {
 				ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
-					ui.Text("Ignore Rules").Style(sectionTitleStyle)
+					ui.Text(func() string { return tr("rules.ignore.title") }).Style(sectionTitleStyle)
 					ui.Show(ignoreDirty.Get, func() {
-						ui.Text("Unsaved changes").Style(dirtyBadgeStyle)
+						ui.Text(func() string { return tr("rules.unsaved") }).Style(dirtyBadgeStyle)
 					})
 					ui.Spacer()
-					seg := ui.Segmented(ignoreScopeIdx, "Global", "Selected Mapping")
+					seg := ui.Segmented(ignoreScopeIdx, tr("rules.ignore.scope_global"), tr("rules.ignore.scope_mapping"))
 					seg.Choice(1).Disabled(func() bool {
 						return selectedMappingID.Get() == ""
 					})
-					seg.Label("Ignore Scope").OnChange(func() {
+					seg.Label(func() string { return tr("rules.ignore.scope_label") }).OnChange(func() {
 						loadIgnore(ui.Current(), currentIgnoreScope())
 					})
 				})
@@ -462,7 +466,7 @@ func renderRulesTab(vs *viewState) {
 				})
 
 				ui.TextArea(ignoreText).
-					Label("Ignore Patterns").
+					Label(func() string { return tr("rules.ignore.patterns_label") }).
 					Placeholder("*.tmp\nnode_modules/\n!important.tmp").
 					Style(s.Width(s.Fill), s.MinHeight(120), s.MaxHeight(240)).
 					OnChange(func() {
@@ -471,18 +475,24 @@ func renderRulesTab(vs *viewState) {
 
 				ui.Row().Style(rowCenterStyle, s.Justify(s.End)).Children(func() {
 					ui.Text(func() string {
+						scope := "global"
 						if ignoreScopeIdx.Get() == 1 && selectedMappingID.Get() != "" {
-							return "Scope: " + selectedMappingID.Get()
+							scope = selectedMappingID.Get()
+						} else {
+							scope = tr("rules.ignore.scope_global")
+							if currentUILocale() == LocaleEn {
+								scope = "global"
+							}
 						}
-						return "Scope: global"
+						return trf("rules.ignore.scope_value", map[string]any{"scope": scope})
 					}).Style(smallMutedStyle)
 					ui.Spacer()
-					ui.Button("Reload").Label("Reload Ignore Rules").Disabled(func() bool {
+					ui.Button(func() string { return tr("action.reload") }).Label(func() string { return tr("rules.ignore.reload_label") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || ignoreLoading.Get()
 					}).OnClick(func() {
 						loadIgnore(ui.Current(), currentIgnoreScope())
 					})
-					ui.PrimaryButton("Save Ignore Rules").Disabled(func() bool {
+					ui.PrimaryButton(func() string { return tr("rules.ignore.save") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || ignoreLoading.Get() || !ignoreLoadOK.Get() || vs.busy.Get()
 					}).OnClick(func() {
 						if vs.client == nil {
@@ -515,7 +525,7 @@ func renderRulesTab(vs *viewState) {
 							})
 							return nil
 						}, func() {
-							vs.setInfo("Ignore rules saved.")
+							vs.setInfo(tr("rules.ignore.saved"))
 						})
 					})
 				})

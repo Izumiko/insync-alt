@@ -18,7 +18,7 @@ func mainView(vs *viewState) func() {
 				ui.Column().Style(statusDotBaseStyle, s.Background(func() s.Color {
 					return statusColor(effectiveState(vs.snapshot.Get()))
 				}))
-				ui.Text("insync-alt").Style(titleStyle)
+				ui.Text(tr("app.name")).Style(titleStyle)
 				if vs.opts.Version != "" {
 					ui.Text(vs.opts.Version).Style(smallMutedStyle)
 				}
@@ -37,11 +37,16 @@ func mainView(vs *viewState) func() {
 						vs.openDashboard(TabConflicts)
 					})
 				})
+				ui.Button(func() string {
+					return tr("header.lang_switch")
+				}).Label(func() string {
+					return tr("header.lang_switch_label")
+				}).OnClick(vs.switchLocale)
 			})
 
 			renderConnectionAndBanners(vs)
 
-			ui.Tabs(vs.activeTab, "Overview", "Accounts & Mappings", "Selective Sync & Ignore", "Conflicts")
+			ui.Tabs(vs.activeTab, tr("tab.overview"), tr("tab.accounts"), tr("tab.rules"), tr("tab.conflicts"))
 			ui.TabPanels(vs.activeTab,
 				func() { renderOverviewTab(vs) },
 				func() { renderAccountsMappingsTab(vs) },
@@ -58,7 +63,9 @@ func renderConnectionAndBanners(vs *viewState) {
 	}, func() {
 		ui.Row().Style(bannerWarnStyle).Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-				ui.Text("Disconnected from syncd").Style(bodyStrongStyle)
+				ui.Text(func() string {
+					return tr("banner.disconnected")
+				}).Style(bodyStrongStyle)
 				ui.Show(func() bool {
 					return vs.snapshot.Get().LastError != ""
 				}, func() {
@@ -67,7 +74,9 @@ func renderConnectionAndBanners(vs *viewState) {
 					}).Style(smallMutedStyle)
 				})
 			})
-			ui.Button("Reconnect").Disabled(func() bool {
+			ui.Button(func() string {
+				return tr("banner.reconnect")
+			}).Disabled(func() bool {
 				return vs.client == nil
 			}).OnClick(func() {
 				if vs.client != nil {
@@ -84,7 +93,9 @@ func renderConnectionAndBanners(vs *viewState) {
 			ui.Text(func() string {
 				return vs.bannerErr.Get()
 			}).Style(errorTextStyle, s.Grow(1), s.MinWidth(0))
-			ui.Button("Dismiss").OnClick(vs.clearBanners)
+			ui.Button(func() string {
+				return tr("banner.dismiss")
+			}).OnClick(vs.clearBanners)
 		})
 	})
 
@@ -95,7 +106,9 @@ func renderConnectionAndBanners(vs *viewState) {
 			ui.Text(func() string {
 				return vs.bannerInfo.Get()
 			}).Style(bodyStyle, s.Grow(1), s.MinWidth(0))
-			ui.Button("Dismiss").OnClick(vs.clearBanners)
+			ui.Button(func() string {
+				return tr("banner.dismiss")
+			}).OnClick(vs.clearBanners)
 		})
 	})
 }
@@ -105,9 +118,9 @@ func renderOverviewTab(vs *viewState) {
 	ui.Row().Style(toolbarRowStyle).Children(func() {
 		ui.Button(func() string {
 			if vs.snapshot.Get().Status.GlobalPaused {
-				return "Resume All"
+				return tr("action.resume_all")
 			}
-			return "Pause All"
+			return tr("action.pause_all")
 		}).Disabled(func() bool {
 			snap := vs.snapshot.Get()
 			return vs.client == nil || !snap.Connected || vs.busy.Get()
@@ -123,7 +136,9 @@ func renderOverviewTab(vs *viewState) {
 			vs.runAsync(c, vs.client.PauseAll, nil)
 		})
 
-		ui.Button("Scan Now").Disabled(func() bool {
+		ui.Button(func() string {
+			return tr("action.scan_now")
+		}).Disabled(func() bool {
 			snap := vs.snapshot.Get()
 			return vs.client == nil || !snap.Connected || vs.busy.Get()
 		}).OnClick(func() {
@@ -134,7 +149,7 @@ func renderOverviewTab(vs *viewState) {
 			vs.runAsync(c, func(ctx context.Context) error {
 				return vs.client.TriggerScan(ctx, "")
 			}, func() {
-				vs.setInfo("Scan requested.")
+				vs.setInfo(tr("overview.info.scan_requested"))
 			})
 		})
 
@@ -142,7 +157,9 @@ func renderOverviewTab(vs *viewState) {
 			st := effectiveState(vs.snapshot.Get())
 			return st == "degraded" || st == "offline"
 		}, func() {
-			ui.PrimaryButton("Retry Errors").Disabled(func() bool {
+			ui.PrimaryButton(func() string {
+				return tr("action.retry_errors")
+			}).Disabled(func() bool {
 				snap := vs.snapshot.Get()
 				return vs.client == nil || !snap.Connected || vs.busy.Get()
 			}).OnClick(func() {
@@ -150,14 +167,16 @@ func renderOverviewTab(vs *viewState) {
 					return
 				}
 				vs.runAsync(ui.Current(), vs.client.RetryAll, func() {
-					vs.setInfo("Retry queued for failed items.")
+					vs.setInfo(tr("overview.info.retry_queued"))
 				})
 			})
 		})
 
 		ui.Spacer()
 
-		ui.Button("Refresh").Disabled(func() bool {
+		ui.Button(func() string {
+			return tr("action.refresh")
+		}).Disabled(func() bool {
 			snap := vs.snapshot.Get()
 			return vs.client == nil || !snap.Connected || vs.busy.Get()
 		}).OnClick(func() {
@@ -170,16 +189,16 @@ func renderOverviewTab(vs *viewState) {
 
 	// Summary cards.
 	ui.Row().Style(rowStyle).Children(func() {
-		renderKPICard("Status", func() string {
+		renderKPICard("overview.kpi.status", func() string {
 			return friendlyState(vs.snapshot.Get())
 		})
-		renderKPICard("Accounts", func() string {
+		renderKPICard("overview.kpi.accounts", func() string {
 			return fmt.Sprintf("%d", len(vs.snapshot.Get().Accounts))
 		})
-		renderKPICard("Mappings", func() string {
+		renderKPICard("overview.kpi.mappings", func() string {
 			return fmt.Sprintf("%d", len(vs.snapshot.Get().Mappings))
 		})
-		renderKPICard("Conflicts", func() string {
+		renderKPICard("overview.kpi.conflicts", func() string {
 			return fmt.Sprintf("%d", vs.snapshot.Get().PendingConflictCount())
 		})
 	})
@@ -189,7 +208,9 @@ func renderOverviewTab(vs *viewState) {
 		ui.Column().Style(scrollContentStyle).Children(func() {
 			// Active transfers.
 			ui.Column().Style(cardStyle).Children(func() {
-				ui.Text("Active Transfers").Style(sectionTitleStyle)
+				ui.Text(func() string {
+					return tr("overview.section.active_transfers")
+				}).Style(sectionTitleStyle)
 				ui.Show(func() bool {
 					return len(vs.snapshot.Get().ActiveTransfers) > 0
 				}, func() {
@@ -201,13 +222,17 @@ func renderOverviewTab(vs *viewState) {
 						})
 					})
 				}, func() {
-					ui.Text("No active transfers").Style(mutedStyle)
+					ui.Text(func() string {
+						return tr("overview.empty.transfers")
+					}).Style(mutedStyle)
 				})
 			})
 
 			// Mappings overview.
 			ui.Column().Style(cardStyle).Children(func() {
-				ui.Text("Mappings").Style(sectionTitleStyle)
+				ui.Text(func() string {
+					return tr("overview.section.mappings")
+				}).Style(sectionTitleStyle)
 				ui.Show(func() bool {
 					return len(vs.snapshot.Get().Mappings) > 0
 				}, func() {
@@ -221,13 +246,17 @@ func renderOverviewTab(vs *viewState) {
 						})
 					})
 				}, func() {
-					ui.Text("No folder mappings configured").Style(mutedStyle)
+					ui.Text(func() string {
+						return tr("overview.empty.mappings")
+					}).Style(mutedStyle)
 				})
 			})
 
 			// Recent activity.
 			ui.Column().Style(cardStyle).Children(func() {
-				ui.Text("Recent Activity").Style(sectionTitleStyle)
+				ui.Text(func() string {
+					return tr("overview.section.recent_activity")
+				}).Style(sectionTitleStyle)
 				ui.Show(func() bool {
 					return len(vs.snapshot.Get().Activities) > 0
 				}, func() {
@@ -241,16 +270,20 @@ func renderOverviewTab(vs *viewState) {
 						})
 					})
 				}, func() {
-					ui.Text("No recent activity").Style(mutedStyle)
+					ui.Text(func() string {
+						return tr("overview.empty.activity")
+					}).Style(mutedStyle)
 				})
 			})
 		})
 	})
 }
 
-func renderKPICard(label string, value func() string) {
+func renderKPICard(labelKey string, value func() string) {
 	ui.Column().Style(kpiCardStyle).Children(func() {
-		ui.Text(label).Style(metricLabelStyle)
+		ui.Text(func() string {
+			return tr(labelKey)
+		}).Style(metricLabelStyle)
 		ui.Text(value).Style(metricValueStyle)
 	})
 }
@@ -267,7 +300,9 @@ func renderMappingSummaryRow(m ipc.MappingInfo) {
 		ui.Row().Style(rowCenterStyle).Children(func() {
 			ui.Column().Style(statusDotBaseStyle, s.Background(statusColor(status)))
 			ui.Text(fmt.Sprintf("%s → %s", m.LocalRoot, m.RemoteRoot)).Style(ellipsisTextStyle)
-			ui.Text(status).Style(smallMutedStyle)
+			ui.Text(func() string {
+				return friendlySyncStatus(status)
+			}).Style(smallMutedStyle)
 		})
 		if m.LastError != "" {
 			ui.Text(m.LastError).Style(errorTextStyle)

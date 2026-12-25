@@ -14,11 +14,13 @@ import (
 	"insync-alt/pkg/ipc"
 )
 
-const keepRemoteBackupHint = "Keep Remote is unavailable for backup mappings"
+func keepRemoteBackupHint() string {
+	return tr("conflicts.keep_remote_backup_hint")
+}
 
 var (
-	globalConflictPolicies  = []string{"queue", "auto_rename"}
-	conflictStatusFilters   = []string{"pending", "resolved", "all"}
+	globalConflictPolicies = []string{"queue", "auto_rename"}
+	conflictStatusFilters  = []string{"pending", "resolved", "all"}
 )
 
 func renderConflictsTab(vs *viewState) {
@@ -134,7 +136,7 @@ func renderConflictsTab(vs *viewState) {
 	}
 	mappingFilterName := func(id string) string {
 		if id == "" {
-			return "All Mappings"
+			return tr("conflicts.filter.all_mappings")
 		}
 		snap := vs.snapshot.Get()
 		if m, ok := findMapping(snap, id); ok {
@@ -168,10 +170,14 @@ func renderConflictsTab(vs *viewState) {
 					selectedConflicts.Delete(id)
 				}
 				if len(errs) > 0 {
-					vs.setError(fmt.Sprintf("Resolved %d conflict(s); %d failed: %s", succeeded, len(errs), strings.Join(errs, "; ")))
+					vs.setError(trf("conflicts.batch_partial", map[string]any{
+						"succeeded": succeeded,
+						"failed":    len(errs),
+						"errs":      strings.Join(errs, "; "),
+					}))
 					return
 				}
-				vs.setInfo(fmt.Sprintf("Resolved %d conflict(s).", succeeded))
+				vs.setInfo(trf("conflicts.batch_resolved", map[string]any{"count": succeeded}))
 			})
 		}()
 	}
@@ -181,10 +187,10 @@ func renderConflictsTab(vs *viewState) {
 			// Conflict Policy section.
 			ui.Column().Style(cardStyle).Children(func() {
 				ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
-					ui.Text("Conflict Policy").Style(sectionTitleStyle)
+					ui.Text(func() string { return tr("conflicts.policy.title") }).Style(sectionTitleStyle)
 					ui.Spacer()
-					ui.Text("Global Default").Style(fieldLabelStyle)
-					ui.Select(globalPolicy, globalConflictPolicies).Label("Global Conflict Policy").Disabled(func() bool {
+					ui.Text(func() string { return tr("conflicts.policy.global_default") }).Style(fieldLabelStyle)
+					ui.SelectNamed(globalPolicy, globalConflictPolicies, friendlyPolicy).Label(func() string { return tr("conflicts.policy.global_label") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 					}).OnChange(func() {
 						if vs.client == nil {
@@ -195,7 +201,7 @@ func renderConflictsTab(vs *viewState) {
 							_, err := vs.client.SetConflictPolicy(ctx, "", policy)
 							return err
 						}, func() {
-							vs.setInfo("Global conflict policy updated.")
+							vs.setInfo(tr("conflicts.policy.global_updated"))
 						})
 					})
 				})
@@ -233,13 +239,15 @@ func renderConflictsTab(vs *viewState) {
 								ui.Text(func() string {
 									return mappingLabel(vs.snapshot.Get(), m)
 								}).Style(ellipsisTextStyle)
-								ui.Text(mode).Style(func() s.Attr {
+								ui.Text(func() string { return friendlyMode(mode) }).Style(func() s.Attr {
 									if mode == "backup" {
 										return backupBadgeStyle
 									}
 									return badgePillStyle
 								}())
-								ui.Select(rowPolicy, conflictPolicies).Label("Policy for " + m.ID).Disabled(func() bool {
+								ui.SelectNamed(rowPolicy, conflictPolicies, friendlyPolicy).Label(func() string {
+									return trf("conflicts.policy.for_mapping", map[string]any{"id": m.ID})
+								}).Disabled(func() bool {
 									return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 								}).OnChange(func() {
 									if vs.client == nil {
@@ -250,7 +258,7 @@ func renderConflictsTab(vs *viewState) {
 										_, err := vs.client.SetConflictPolicy(ctx, m.ID, pol)
 										return err
 									}, func() {
-										vs.setInfo("Mapping conflict policy updated.")
+										vs.setInfo(tr("conflicts.policy.mapping_updated"))
 									})
 								})
 							})
@@ -262,38 +270,38 @@ func renderConflictsTab(vs *viewState) {
 			// Conflict Center section.
 			ui.Column().Style(cardStyle).Children(func() {
 				ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
-					ui.Text("Conflict Center").Style(sectionTitleStyle)
+					ui.Text(func() string { return tr("conflicts.center.title") }).Style(sectionTitleStyle)
 					ui.Spacer()
-					ui.SelectNamed(conflictMapFilter, mappingFilterIDs, mappingFilterName).Label("Filter Conflicts by Mapping")
-					ui.Select(conflictStatusFilter, conflictStatusFilters).Label("Filter Conflicts by Status")
+					ui.SelectNamed(conflictMapFilter, mappingFilterIDs, mappingFilterName).Label(func() string { return tr("conflicts.filter.by_mapping") })
+					ui.SelectNamed(conflictStatusFilter, conflictStatusFilters, friendlyConflictStatus).Label(func() string { return tr("conflicts.filter.by_status") })
 				})
 
 				ui.Row().Style(toolbarRowStyle).Children(func() {
-					ui.Button("Select All").OnClick(func() {
+					ui.Button(func() string { return tr("action.select_all") }).OnClick(func() {
 						for _, item := range filteredConflicts.Get() {
 							if item.Status == "pending" {
 								selectedConflicts.Add(item.ID)
 							}
 						}
 					})
-					ui.Button("Clear").OnClick(func() {
+					ui.Button(func() string { return tr("action.clear") }).OnClick(func() {
 						selectedConflicts.Clear()
 					})
 					ui.Text(func() string {
-						return fmt.Sprintf("%d selected", len(selectedPendingConflicts()))
+						return trf("conflicts.selected_count", map[string]any{"count": len(selectedPendingConflicts())})
 					}).Style(smallMutedStyle)
 					ui.Spacer()
-					ui.Button("Keep Local").Label("Batch Keep Local").Disabled(func() bool {
+					ui.Button(func() string { return tr("conflicts.keep_local") }).Label(func() string { return tr("conflicts.batch_keep_local") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get() || len(selectedPendingConflicts()) == 0
 					}).OnClick(func() {
 						runBatchResolve("keep_local")
 					})
-					ui.Button("Keep Remote").Label("Batch Keep Remote").Disabled(func() bool {
+					ui.Button(func() string { return tr("conflicts.keep_remote") }).Label(func() string { return tr("conflicts.batch_keep_remote") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get() || len(selectedPendingConflicts()) == 0 || hasSelectedBackup()
 					}).OnClick(func() {
 						runBatchResolve("keep_remote")
 					})
-					ui.Button("Keep Both").Label("Batch Keep Both").Disabled(func() bool {
+					ui.Button(func() string { return tr("conflicts.keep_both") }).Label(func() string { return tr("conflicts.batch_keep_both") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get() || len(selectedPendingConflicts()) == 0
 					}).OnClick(func() {
 						runBatchResolve("keep_both")
@@ -302,7 +310,7 @@ func renderConflictsTab(vs *viewState) {
 
 				ui.Show(hasSelectedBackup, func() {
 					ui.Row().Style(bannerWarnStyle).Children(func() {
-						ui.Text(keepRemoteBackupHint).Style(bodyStyle)
+						ui.Text(func() string { return keepRemoteBackupHint() }).Style(bodyStyle)
 					})
 				})
 
@@ -317,20 +325,20 @@ func renderConflictsTab(vs *viewState) {
 						})
 					})
 				}, func() {
-					ui.Text("No conflicts match the current filter.").Style(mutedStyle)
+					ui.Text(func() string { return tr("conflicts.empty") }).Style(mutedStyle)
 				})
 			})
 
 			// Activity Log section.
 			ui.Column().Style(cardStyle).Children(func() {
 				ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
-					ui.Text("Activity Log").Style(sectionTitleStyle)
+					ui.Text(func() string { return tr("activity.title") }).Style(sectionTitleStyle)
 					ui.Spacer()
-					ui.SelectNamed(activityMapFilter, mappingFilterIDs, mappingFilterName).Label("Filter Activity by Mapping").OnChange(func() {
+					ui.SelectNamed(activityMapFilter, mappingFilterIDs, mappingFilterName).Label(func() string { return tr("activity.filter_mapping") }).OnChange(func() {
 						refreshedActivities.Set(nil)
 					})
-					ui.TextInput(activitySearch).Placeholder("Search path, kind, or message…").Label("Search Activity").Style(s.Width(220))
-					ui.Button("Refresh").Label("Refresh Activity").Disabled(func() bool {
+					ui.TextInput(activitySearch).Placeholder(func() string { return tr("activity.search_placeholder") }).Label(func() string { return tr("activity.search_label") }).Style(s.Width(220))
+					ui.Button(func() string { return tr("action.refresh") }).Label(func() string { return tr("activity.refresh_label") }).Disabled(func() bool {
 						return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 					}).OnClick(func() {
 						if vs.client == nil {
@@ -365,7 +373,7 @@ func renderConflictsTab(vs *viewState) {
 						})
 					})
 				}, func() {
-					ui.Text("No matching activity.").Style(mutedStyle)
+					ui.Text(func() string { return tr("activity.empty") }).Style(mutedStyle)
 				})
 			})
 		})
@@ -383,7 +391,9 @@ func renderConflictRow(vs *viewState, item ipc.ConflictInfo, selected *ui.Set[st
 	ui.Column().Style(listItemStyle).Children(func() {
 		ui.Row().Style(rowCenterStyle, s.Wrap(true)).Children(func() {
 			if item.Status == "pending" {
-				ui.Checkbox(checked, "").Label("Select " + item.ID).OnChange(func() {
+				ui.Checkbox(checked, "").Label(func() string {
+					return trf("conflicts.select_row", map[string]any{"id": item.ID})
+				}).OnChange(func() {
 					selected.Set(item.ID, checked.Peek())
 				})
 			}
@@ -398,29 +408,29 @@ func renderConflictRow(vs *viewState, item ipc.ConflictInfo, selected *ui.Set[st
 			}).Style(smallMutedStyle)
 			ui.Text(func() string {
 				if isBackupMapping(vs.snapshot.Get(), item.MappingID) {
-					return "backup"
+					return friendlyMode("backup")
 				}
-				return "two_way"
+				return friendlyMode("two_way")
 			}).Style(s.Dynamic(func() s.Attr {
 				if isBackupMapping(vs.snapshot.Get(), item.MappingID) {
 					return backupBadgeStyle
 				}
 				return badgePillStyle
 			}))
-			ui.Text(item.Status).Style(smallMutedStyle)
+			ui.Text(func() string { return friendlyConflictStatus(item.Status) }).Style(smallMutedStyle)
 			if item.Resolution != "" {
-				ui.Text(item.Resolution).Style(badgePillStyle)
+				ui.Text(func() string { return friendlyConflictResolution(item.Resolution) }).Style(badgePillStyle)
 			}
 		})
 
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 			ui.Column().Style(subPanelStyle, s.Grow(1), s.MinWidth(180)).Children(func() {
-				ui.Text("Local").Style(fieldLabelStyle)
-				ui.Text(formatConflictMeta(item.LocalMetaJSON)).Style(smallMutedStyle)
+				ui.Text(func() string { return tr("conflicts.local") }).Style(fieldLabelStyle)
+				ui.Text(func() string { return formatConflictMeta(item.LocalMetaJSON) }).Style(smallMutedStyle)
 			})
 			ui.Column().Style(subPanelStyle, s.Grow(1), s.MinWidth(180)).Children(func() {
-				ui.Text("Remote").Style(fieldLabelStyle)
-				ui.Text(formatConflictMeta(item.RemoteMetaJSON)).Style(smallMutedStyle)
+				ui.Text(func() string { return tr("conflicts.remote") }).Style(fieldLabelStyle)
+				ui.Text(func() string { return formatConflictMeta(item.RemoteMetaJSON) }).Style(smallMutedStyle)
 			})
 		})
 
@@ -429,20 +439,26 @@ func renderConflictRow(vs *viewState, item ipc.ConflictInfo, selected *ui.Set[st
 				ui.Show(func() bool {
 					return isBackupMapping(vs.snapshot.Get(), item.MappingID)
 				}, func() {
-					ui.Text("Backup mapping (Keep Remote disabled)").Style(smallMutedStyle)
+					ui.Text(func() string { return tr("conflicts.backup_hint_row") }).Style(smallMutedStyle)
 				})
 				ui.Spacer()
-				ui.Button("Keep Local").Label("Keep Local " + item.ID).Disabled(func() bool {
+				ui.Button(func() string { return tr("conflicts.keep_local") }).Label(func() string {
+					return trf("conflicts.keep_local_row", map[string]any{"id": item.ID})
+				}).Disabled(func() bool {
 					return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 				}).OnClick(func() {
 					resolveSingleConflict(vs, item.ID, "keep_local", selected)
 				})
-				ui.Button("Keep Remote").Label("Keep Remote " + item.ID).Disabled(func() bool {
+				ui.Button(func() string { return tr("conflicts.keep_remote") }).Label(func() string {
+					return trf("conflicts.keep_remote_row", map[string]any{"id": item.ID})
+				}).Disabled(func() bool {
 					return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get() || isBackupMapping(vs.snapshot.Get(), item.MappingID)
 				}).OnClick(func() {
 					resolveSingleConflict(vs, item.ID, "keep_remote", selected)
 				})
-				ui.Button("Keep Both").Label("Keep Both " + item.ID).Disabled(func() bool {
+				ui.Button(func() string { return tr("conflicts.keep_both") }).Label(func() string {
+					return trf("conflicts.keep_both_row", map[string]any{"id": item.ID})
+				}).Disabled(func() bool {
 					return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
 				}).OnClick(func() {
 					resolveSingleConflict(vs, item.ID, "keep_both", selected)
@@ -460,7 +476,7 @@ func resolveSingleConflict(vs *viewState, conflictID, resolution string, selecte
 		snap := vs.snapshot.Peek()
 		for _, c := range snap.Conflicts {
 			if c.ID == conflictID && isBackupMapping(snap, c.MappingID) {
-				vs.setError(keepRemoteBackupHint)
+				vs.setError(keepRemoteBackupHint())
 				return
 			}
 		}
@@ -471,7 +487,7 @@ func resolveSingleConflict(vs *viewState, conflictID, resolution string, selecte
 		return err
 	}, func() {
 		selected.Delete(conflictID)
-		vs.setInfo("Conflict resolved.")
+		vs.setInfo(tr("conflicts.resolved_one"))
 	})
 }
 
@@ -484,7 +500,7 @@ func resolveConflictsBatch(
 ) (succeeded int, resolvedIDs []string, errs []string) {
 	for _, c := range conflicts {
 		if resolution == "keep_remote" && isBackupMapping(snap, c.MappingID) {
-			errs = append(errs, fmt.Sprintf("%s: %s", c.RelPath, keepRemoteBackupHint))
+			errs = append(errs, fmt.Sprintf("%s: %s", c.RelPath, keepRemoteBackupHint()))
 			continue
 		}
 		if c.Status != "pending" {
@@ -503,7 +519,7 @@ func resolveConflictsBatch(
 func formatConflictMeta(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "{}" {
-		return "Missing / none"
+		return tr("conflicts.meta.missing")
 	}
 	var obj struct {
 		Size        *int64 `json:"size"`
@@ -520,7 +536,7 @@ func formatConflictMeta(raw string) string {
 	}
 	var parts []string
 	if obj.IsDir || obj.IsDirAlt {
-		parts = append(parts, "folder")
+		parts = append(parts, tr("conflicts.meta.folder"))
 	} else if obj.Size != nil {
 		parts = append(parts, formatBytes(*obj.Size))
 	}
@@ -549,14 +565,14 @@ func formatConflictMeta(raw string) string {
 		if len(hash) > 12 {
 			hash = hash[:12]
 		}
-		parts = append(parts, "hash "+hash)
+		parts = append(parts, trf("conflicts.meta.hash", map[string]any{"hash": hash}))
 	}
 	if obj.ETag != "" {
 		etag := obj.ETag
 		if len(etag) > 16 {
 			etag = etag[:16]
 		}
-		parts = append(parts, "etag "+etag)
+		parts = append(parts, trf("conflicts.meta.etag", map[string]any{"etag": etag}))
 	}
 	if len(parts) == 0 {
 		return trimmed

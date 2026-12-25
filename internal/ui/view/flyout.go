@@ -1,8 +1,6 @@
 package view
 
 import (
-	"fmt"
-
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -18,7 +16,7 @@ func flyoutView(vs *viewState) func() {
 					return statusColor(effectiveState(vs.snapshot.Get()))
 				}))
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-					ui.Text("insync-alt").Style(flyoutTitleStyle)
+					ui.Text(tr("app.name")).Style(flyoutTitleStyle)
 					ui.Text(func() string {
 						return friendlyState(vs.snapshot.Get())
 					}).Style(mutedStyle)
@@ -38,7 +36,9 @@ func flyoutView(vs *viewState) func() {
 
 			renderConnectionAndBanners(vs)
 
-			ui.Text("Active Transfers").Style(sectionTitleStyle)
+			ui.Text(func() string {
+				return tr("overview.section.active_transfers")
+			}).Style(sectionTitleStyle)
 			ui.ScrollView().Style(scrollAreaStyle).Children(func() {
 				ui.Show(func() bool {
 					return len(vs.snapshot.Get().ActiveTransfers) > 0
@@ -53,9 +53,9 @@ func flyoutView(vs *viewState) func() {
 				}, func() {
 					ui.Text(func() string {
 						if !vs.snapshot.Get().Connected {
-							return "Waiting for syncd..."
+							return tr("flyout.waiting_syncd")
 						}
-						return "No active transfers"
+						return tr("overview.empty.transfers")
 					}).Style(mutedStyle)
 				})
 			})
@@ -65,9 +65,9 @@ func flyoutView(vs *viewState) func() {
 			ui.Row().Style(rowCenterStyle).Children(func() {
 				ui.Button(func() string {
 					if vs.snapshot.Get().Status.GlobalPaused {
-						return "Resume All"
+						return tr("action.resume_all")
 					}
-					return "Pause All"
+					return tr("action.pause_all")
 				}).Disabled(func() bool {
 					snap := vs.snapshot.Get()
 					return vs.client == nil || !snap.Connected || vs.busy.Get()
@@ -85,7 +85,9 @@ func flyoutView(vs *viewState) func() {
 
 				ui.Spacer()
 
-				ui.PrimaryButton("Open Dashboard").OnClick(func() {
+				ui.PrimaryButton(func() string {
+					return tr("flyout.open_dashboard")
+				}).OnClick(func() {
 					vs.openDashboard(TabOverview)
 				})
 			})
@@ -98,25 +100,27 @@ func renderTransferRow(item ipc.TransferProgressItem) {
 	if item.Direction == "upload" {
 		dir = "↑"
 	}
-	detail := fmt.Sprintf("%s · %s · ETA %s",
-		formatBytes(item.BytesTransferred),
-		formatRate(item.BytesPerSec),
-		formatETA(item.ETASeconds),
-	)
-	if item.TotalBytes > 0 {
-		detail = fmt.Sprintf("%s / %s · %s · ETA %s",
-			formatBytes(item.BytesTransferred),
-			formatBytes(item.TotalBytes),
-			formatRate(item.BytesPerSec),
-			formatETA(item.ETASeconds),
-		)
-	}
 	ui.Column().Style(listItemStyle).Children(func() {
 		ui.Row().Style(rowCenterStyle).Children(func() {
 			ui.Text(dir).Style(bodyStrongStyle)
 			ui.Text(item.RelPath).Style(ellipsisTextStyle)
 		})
 		ui.ProgressBar(transferProgress(item))
-		ui.Text(detail).Style(smallMutedStyle)
+		ui.Text(func() string {
+			eta := trf("transfer.eta", map[string]any{"eta": formatETA(item.ETASeconds)})
+			if item.TotalBytes > 0 {
+				return trf("transfer.detail_total", map[string]any{
+					"transferred": formatBytes(item.BytesTransferred),
+					"total":       formatBytes(item.TotalBytes),
+					"rate":        formatRate(item.BytesPerSec),
+					"eta":         eta,
+				})
+			}
+			return trf("transfer.detail", map[string]any{
+				"transferred": formatBytes(item.BytesTransferred),
+				"rate":        formatRate(item.BytesPerSec),
+				"eta":         eta,
+			})
+		}).Style(smallMutedStyle)
 	})
 }

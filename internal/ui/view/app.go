@@ -27,13 +27,17 @@ func Run(ctx context.Context, opts Options) error {
 
 	var readyErr error
 	mygo.App.WhenReady(func() {
+		if opts.SetLocale == nil {
+			opts.SetLocale = mygo.App.SetLocale
+		}
 		vs := newViewState(opts.Client, opts)
 
 		var (
-			mainWin *mygo.Window
-			flyout  *mygo.Window
-			tc      *trayController
-			unsub   func()
+			mainWin   *mygo.Window
+			flyout    *mygo.Window
+			tc        *trayController
+			unsub     func()
+			offLocale func()
 		)
 
 		showFlyout := func() {
@@ -119,6 +123,19 @@ func Run(ctx context.Context, opts Options) error {
 			})
 		}
 
+		offLocale = mygo.App.OnLocaleChanged(func(string) {
+			var snap ipcclient.Snapshot
+			if opts.Client != nil {
+				snap = opts.Client.Snapshot()
+			} else {
+				snap = vs.snapshot.Peek()
+			}
+			tc.sync(snap)
+			if flyout != nil {
+				flyout.Invalidate()
+			}
+		})
+
 		watchCtx, watchCancel := context.WithCancel(ctx)
 		go func() {
 			<-watchCtx.Done()
@@ -129,6 +146,9 @@ func Run(ctx context.Context, opts Options) error {
 
 		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 			watchCancel()
+			if offLocale != nil {
+				offLocale()
+			}
 			if unsub != nil {
 				unsub()
 			}

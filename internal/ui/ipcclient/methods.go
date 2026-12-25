@@ -71,6 +71,15 @@ func (c *Client) ReauthAccount(ctx context.Context, params ipc.AccountReauthPara
 	return res, nil
 }
 
+func (c *Client) SetAccountProxy(ctx context.Context, params ipc.AccountSetProxyParams) (ipc.AccountSetProxyResult, error) {
+	var res ipc.AccountSetProxyResult
+	if err := c.Call(ctx, ipc.MethodAccountSetProxy, params, &res); err != nil {
+		return res, err
+	}
+	c.bestEffortRefresh(ctx)
+	return res, nil
+}
+
 func (c *Client) ListMappings(ctx context.Context, accountID string) ([]ipc.MappingInfo, error) {
 	var res ipc.MappingListResult
 	if err := c.Call(ctx, ipc.MethodMappingList, mappingListParams{AccountID: accountID}, &res); err != nil {
