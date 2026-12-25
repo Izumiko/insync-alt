@@ -1682,6 +1682,8 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 				hasSearchedSites.Set(false)
 				activeSiteID.Set("")
 				activeSiteName.Set("")
+				drives.Set(nil)
+				drivesErr.Set("")
 				resetBrowserAndPinState()
 				browserOpen.Set(false)
 				applySpaceChange(remoteSpaceRef{})

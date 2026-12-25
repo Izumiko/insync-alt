@@ -2730,9 +2730,7 @@ func TestMappingsTab_SpacesSharePointSearchDownloadAndOptInBrowser(t *testing.T)
 	}
 	waitUntil(t, 2*time.Second, "onedrive drives loaded", func() bool {
 		h.tt.Frame()
-		mu.Lock()
-		defer mu.Unlock()
-		return len(driveCalls) >= 1
+		return h.tt.HasText("OneDrive · Personal") && !h.tt.HasText("Loading spaces…")
 	})
 
 	// Search SharePoint sites on OneDrive and load Finance Docs.
@@ -2759,14 +2757,7 @@ func TestMappingsTab_SpacesSharePointSearchDownloadAndOptInBrowser(t *testing.T)
 	h.selectOption("Account", "Personal Google")
 	waitUntil(t, 2*time.Second, "gdrive drives loaded", func() bool {
 		h.tt.Frame()
-		mu.Lock()
-		defer mu.Unlock()
-		for _, c := range driveCalls {
-			if c.AccountID == "acc-gd" {
-				return true
-			}
-		}
-		return false
+		return h.tt.HasText("My Drive") && !h.tt.HasText("Loading spaces…")
 	})
 	if h.tt.HasText("Search SharePoint Sites") {
 		t.Fatalf("SharePoint search must hide for gdrive; texts=%v", h.tt.Texts())
@@ -2815,8 +2806,9 @@ func TestMappingsTab_SpacesSharePointSearchDownloadAndOptInBrowser(t *testing.T)
 	waitUntil(t, 2*time.Second, "opt-in shared_with_me mapping created", func() bool {
 		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return len(createdParams) == 1 && len(h.client.Snapshot().Mappings) == 1
+		done := len(createdParams) == 1
+		mu.Unlock()
+		return done && !h.tt.HasText("Create Mapping") && len(h.vs.snapshot.Peek().Mappings) == 1
 	})
 
 	mu.Lock()
@@ -2842,7 +2834,7 @@ func TestMappingsTab_SpacesSharePointSearchDownloadAndOptInBrowser(t *testing.T)
 	h.selectOption("Account", "Personal Google")
 	waitUntil(t, 2*time.Second, "gdrive drives loaded for second mapping", func() bool {
 		h.tt.Frame()
-		return h.tt.HasText("Shared with me")
+		return h.tt.HasText("My Drive") && !h.tt.HasText("Loading spaces…")
 	})
 	h.selectOption("Remote Space", "Shared with me")
 	h.selectOption("Selective Sync Mode", "Include all by default")
@@ -2873,8 +2865,9 @@ func TestMappingsTab_SpacesSharePointSearchDownloadAndOptInBrowser(t *testing.T)
 	waitUntil(t, 2*time.Second, "pinned shared folder mapping created", func() bool {
 		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return len(createdParams) == 2 && len(h.client.Snapshot().Mappings) == 2
+		done := len(createdParams) == 2
+		mu.Unlock()
+		return done && !h.tt.HasText("Create Mapping") && len(h.vs.snapshot.Peek().Mappings) == 2
 	})
 
 	mu.Lock()
@@ -3057,8 +3050,9 @@ func TestRulesTab_LazyExpandFilesAndDraftSelectiveDefault(t *testing.T) {
 	waitUntil(t, 2*time.Second, "atomic mapping.update completed", func() bool {
 		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return len(mappingUpdates) == 1
+		done := len(mappingUpdates) == 1
+		mu.Unlock()
+		return done && !h.vs.busy.Peek()
 	})
 
 	mu.Lock()
@@ -3182,8 +3176,9 @@ func TestConflictsTab_DownloadKeepLocalGuardAndHint(t *testing.T) {
 	waitUntil(t, 2*time.Second, "conflict.resolve c-dl keep_remote", func() bool {
 		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return len(resolvedCalls) == 1
+		done := len(resolvedCalls) == 1
+		mu.Unlock()
+		return done && !h.vs.busy.Peek()
 	})
 
 	// Defensive batch check refuses keep_local on download mapping while allowing two_way item.
@@ -3283,8 +3278,9 @@ func TestMappingsTab_EditDownloadOptInMappingPreservesFieldsAndUseFolder(t *test
 	waitUntil(t, 2*time.Second, "ListRemoteDrives resolved in Edit dialog", func() bool {
 		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return driveCalls >= 1
+		done := driveCalls >= 1
+		mu.Unlock()
+		return done && !h.tt.HasText("Loading spaces…")
 	})
 
 	if !h.tt.Checked("download_delete_local") {
@@ -3333,8 +3329,9 @@ func TestMappingsTab_EditDownloadOptInMappingPreservesFieldsAndUseFolder(t *test
 	waitUntil(t, 2*time.Second, "mapping.update completed", func() bool {
 		h.tt.Frame()
 		mu.Lock()
-		defer mu.Unlock()
-		return gotUpdate != nil && !h.tt.HasText("Edit Mapping")
+		done := gotUpdate != nil
+		mu.Unlock()
+		return done && !h.tt.HasText("Edit Mapping")
 	})
 
 	mu.Lock()

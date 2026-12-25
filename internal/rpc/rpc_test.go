@@ -3404,6 +3404,22 @@ func TestRPC_MappingUpdateSelectiveAtomicAndRemoteRootReset(t *testing.T) {
 	}
 
 	// Subtest 4: Updating RemoteRootID resets snapshot state (entries, conflicts, sync_state).
+	// Pause first so ReloadMappingWithReset keeps the reloaded actor paused instead of
+	// racing an immediate background reconcile pass against the reset assertions.
+	if err := client.Call(context.Background(), ipc.MethodMappingPause, ipc.MappingIDParams{MappingID: mp.ID}, nil); err != nil {
+		t.Fatalf("mapping.pause before RemoteRootID reset: %v", err)
+	}
+	if _, err := store.CreateConflict(context.Background(), state.Conflict{
+		ID:        "cf-reset-1",
+		MappingID: mp.ID,
+		RelPath:   "stale.txt",
+		NormKey:   "stale.txt",
+		Kind:      "both_modified",
+		Status:    state.ConflictPending,
+	}); err != nil {
+		t.Fatalf("CreateConflict before RemoteRootID reset: %v", err)
+	}
+
 	newRoot := "good-root-2"
 	var resetInfo ipc.MappingInfo
 	if err := client.Call(context.Background(), ipc.MethodMappingUpdate, ipc.MappingUpdateParams{
@@ -3412,8 +3428,8 @@ func TestRPC_MappingUpdateSelectiveAtomicAndRemoteRootReset(t *testing.T) {
 	}, &resetInfo); err != nil {
 		t.Fatalf("mapping.update RemoteRootID: %v", err)
 	}
-	if resetInfo.RemoteRootID != "good-root-2" {
-		t.Fatalf("RemoteRootID = %q, want good-root-2", resetInfo.RemoteRootID)
+	if resetInfo.RemoteRootID != "good-root-2" || !resetInfo.Paused {
+		t.Fatalf("unexpected resetInfo: %+v, want RemoteRootID=good-root-2 Paused=true", resetInfo)
 	}
 	entriesAfterReset, err := store.ListEntries(context.Background(), mp.ID)
 	if err != nil {
@@ -3421,6 +3437,16 @@ func TestRPC_MappingUpdateSelectiveAtomicAndRemoteRootReset(t *testing.T) {
 	}
 	if len(entriesAfterReset) != 0 {
 		t.Fatalf("expected entries cleared after RemoteRootID change, got %d", len(entriesAfterReset))
+	}
+	conflictsAfterReset, err := store.ListConflicts(context.Background(), mp.ID, "")
+	if err != nil {
+		t.Fatalf("ListConflicts after RemoteRootID reset: %v", err)
+	}
+	if len(conflictsAfterReset) != 0 {
+		t.Fatalf("expected conflicts cleared after RemoteRootID change, got %d", len(conflictsAfterReset))
+	}
+	if syncSt, err := store.GetMappingSyncState(context.Background(), mp.ID); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected mapping_sync_state cleared after RemoteRootID change, got (%+v, %v)", syncSt, err)
 	}
 }
 
