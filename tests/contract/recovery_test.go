@@ -31,9 +31,13 @@ var (
 	builtBinDir string
 	syncdBin    string
 	syncctlBin  string
+	syncuiBin   string
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("INSYNC_ALT_UI_HELPER") == "1" {
+		os.Exit(m.Run())
+	}
 	tmpDir, err := os.MkdirTemp("", "insync-alt-contract-bins-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "contract TestMain: create temp dir: %v\n", err)
@@ -47,6 +51,7 @@ func TestMain(m *testing.M) {
 	}
 	syncdBin = filepath.Join(tmpDir, "syncd"+exe)
 	syncctlBin = filepath.Join(tmpDir, "syncctl"+exe)
+	syncuiBin = filepath.Join(tmpDir, "syncui"+exe)
 
 	repoRoot, err := findRepoRoot()
 	if err != nil {
@@ -62,6 +67,11 @@ func TestMain(m *testing.M) {
 	}
 	if err := buildBinary(repoRoot, "./cmd/syncctl", syncctlBin); err != nil {
 		fmt.Fprintf(os.Stderr, "contract TestMain: build syncctl: %v\n", err)
+		_ = os.RemoveAll(tmpDir)
+		os.Exit(1)
+	}
+	if err := buildBinary(repoRoot, "./cmd/syncui", syncuiBin); err != nil {
+		fmt.Fprintf(os.Stderr, "contract TestMain: build syncui: %v\n", err)
 		_ = os.RemoveAll(tmpDir)
 		os.Exit(1)
 	}
