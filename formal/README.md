@@ -8,21 +8,23 @@
 
 ### 1.1 [SyncCore.tla](SyncCore.tla) / [SyncCore.cfg](SyncCore.cfg)
 对三方对账规划器（`internal/planner`）与动作执行器（`internal/engine/executor.go`）建立统一状态机模型，涵盖：
-- 同步模式：`two_way`（双向）与 `backup`（单向备份，含 `backup_delete_remote` 开关）。
-- 冲突策略：`queue`（入库挂起待人工处理）与 `auto_rename`（自动重命名冲突副本），及人工解决动作（`keep_local` / `keep_remote` / `keep_both`）。
+- 同步模式：`two_way`（双向）、`backup`（单向备份，含 `backup_delete_remote` 开关）与 `download`（单向下载，含 `download_delete_local` 开关；关闭时远端删除仅清理 `Base` 跟踪行并保留本地文件，开启时仅删除未修改的本地副本或对已改本地文件触发冲突）。
+- 冲突策略：`queue`（入库挂起待人工处理）与 `auto_rename`（自动重命名冲突副本；`download` 模式下 `auto_rename_local` 不向远端回传冲突副本），及人工解决动作（`keep_local` / `keep_remote` / `keep_both`；`backup` 禁用 `keep_remote`，`download` 禁用 `keep_local` 且 `keep_both` 仅保留本地冲突副本）。
 - 互换重命名与回滚：`swap` 三步临时暂存、`swapJournal`、延迟删除 `deferredBaseDel` 及 `rollbackSwap`。
 - 选择性取消同步保护：被取消同步目录中包含本地忽略文件/未同步变更/挂起冲突时的本地数据保护（`SkipUnsyncProtected`）。
 - 外部并发与崩溃：外部本地/远端新建、修改、删除、移动、互换（`ExtRemoteSwap`），以及执行中崩溃重启（`CrashAndRecover`，保留 `.insync-alt.tmp.swap-*`）。
 
 验证性质：
-- **安全不变式（7 项）**：
+- **安全不变式（9 项）**：
   - `TypeOK`：状态类型不变量。
   - `NoSilentLocalDataLoss`：任何尚未同步或未显式解决的用户本地新建/修改版本不会被静默覆盖或删除（必存于本地、远端、冲突副本、pending 队列或暂存恢复区）。
   - `BackupNeverMutatesLocal`：`backup` 模式下绝不规划下载、本地重命名或本地删除动作。
   - `BackupNeverDeletesRemoteWhenDisabled`：`backup_delete_remote=false` 时绝不删除远端文件。
   - `UnsyncProtectionHolds`：含受保护本地文件的取消同步目录绝不会被本地删除。
   - `NoOrphanSwapLoss`：崩溃或冲突中止后遗留的 swap 暂存版本绝不被静默丢弃。
-  - `ConflictResolutionValid`：`backup` 模式不触发下载或 `keep_remote` 覆写本地。
+  - `ConflictResolutionValid`：`backup` 模式不触发下载或 `keep_remote` 覆写本地；`download` 模式不触发远端写/删/改或 `keep_local` 上传。
+  - `DownloadNeverMutatesRemote`：`download` 模式下绝不规划上传（`upload`）、创建远端目录（`mkdir_remote`）、远端重命名（`move_remote`）、远端删除（`delete_remote`）或远端冲突重命名（`auto_rename_remote`）。
+  - `DownloadNeverDeletesLocalWhenDisabled`：`download_delete_local=false` 时，除选择性取消同步（`unsyncExcluded`）外，绝不规划 `delete_local` 删除本地文件。
 - **活性质（1 项）**：
   - `EventualConvergence`：系统在外部变更停止且冲突处理完成后最终收敛（`<>[] Converged`）。
 
@@ -84,6 +86,6 @@ java -XX:+UseParallelGC -cp <path-to-tla2tools.jar> tlc2.TLC -noGenerateSpecTE -
 ```
 
 最新实测（TLC2 Version 2026.12.24.201134, Windows 11, OpenJDK 25.0.5.1）：
-- **`SyncCore.tla`（`SyncCore.cfg`, `GuardLocalMutations = TRUE`）**：生成 **50,000** 个状态（**21,678** 个不同状态），搜索深度 **16**，耗时 **03s**，全部 7 项不变式与 `EventualConvergence` **0 错误通过**。
-- **`CoordinatorLifecycle.tla`（`CoordinatorLifecycle.cfg`, `ReenqueueOnRescanCap = TRUE`）**：生成 **3,233,937** 个状态（**1,635,349** 个不同状态），搜索深度 **65**，耗时 **04min 03s**，全部 5 项不变式与 `NoLostTriggerOnIdle` **0 错误通过**。
-- 回归基准校验（临时关闭开关）：`ReenqueueOnRescanCap = FALSE` 以 11 个状态反例路径复现 `NoLostTriggerOnIdle` 违例；`GuardLocalMutations = FALSE` 以 5 个状态反例路径复现 `NoSilentLocalDataLoss` 违例。
+- **`SyncCore.tla`（`SyncCore.cfg`, `GuardLocalMutations = TRUE`）**：生成 **69,837** 个状态（**30,823** 个不同状态），搜索深度 **16**，耗时 **04s**，全部 9 项不变式与 `EventualConvergence` **0 错误通过**。
+- **`CoordinatorLifecycle.tla`（`CoordinatorLifecycle.cfg`, `ReenqueueOnRescanCap = TRUE`）**：生成 **3,233,937** 个状态（**1,635,349** 个不同状态），搜索深度 **65**，耗时 **02min 44s**，全部 5 项不变式与 `NoLostTriggerOnIdle` **0 错误通过**。
+- 回归基准校验（临时关闭开关）：`ReenqueueOnRescanCap = FALSE` 以 11 个状态反例路径复现 `NoLostTriggerOnIdle` 违例；`GuardLocalMutations = FALSE` 以 5 个状态反例路径复现 `NoSilentLocalDataLoss` 违例（含 `download` 模式并发本地创建与下载覆盖竞争）。
