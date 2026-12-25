@@ -41,7 +41,13 @@ func mainView(vs *viewState) func() {
 
 			renderConnectionAndBanners(vs)
 
-			renderOverviewTab(vs)
+			ui.Tabs(vs.activeTab, "Overview", "Accounts & Mappings", "Selective Sync & Ignore", "Conflicts")
+			ui.TabPanels(vs.activeTab,
+				func() { renderOverviewTab(vs) },
+				func() { renderAccountsMappingsTab(vs) },
+				func() { renderRulesTab(vs) },
+				func() { renderConflictsTab(vs) },
+			)
 		})
 	}
 }
