@@ -185,5 +185,7 @@ CGO_ENABLED=1 go test -mod=readonly -race ./...
 ```
 
 更多架构设计与实现细节请参考：
+- [产品需求文档（PRD）](docs/PRD.md)
+- [协作与开发规约](AGENTS.md)
 - [架构设计文档](docs/superpowers/specs/2026-12-23-insync-alt-design.md)
 - [后台托管部署说明](deploy/README.md)
