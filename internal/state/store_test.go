@@ -1079,3 +1079,448 @@ func TestIgnoreOptions_DefaultsValidationResolveConfigAndCleanup(t *testing.T) {
 		t.Fatalf("m2 ignore_options rows after DeleteAccount = (%d, %v), want 0", count, err)
 	}
 }
+
+func TestMappingDownloadAndSelectiveDefaultFields(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	acc, err := s.CreateAccount(ctx, state.Account{
+		ID:            "acc-dl",
+		Provider:      "onedrive",
+		DisplayName:   "Download Account",
+		CredentialKey: "cred-dl",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	// Defaults: Mode -> two_way, SelectiveDefault -> include, DownloadDeleteLocal -> false, RemoteRootID -> "".
+	defMap, err := s.CreateMapping(ctx, state.Mapping{
+		ID:         "map-default",
+		AccountID:  acc.ID,
+		LocalRoot:  `D:\Sync\DefaultFields`,
+		RemoteRoot: "/Default",
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping(default): %v", err)
+	}
+	if defMap.Mode != state.ModeTwoWay {
+		t.Fatalf("default Mode = %q, want %q", defMap.Mode, state.ModeTwoWay)
+	}
+	if defMap.SelectiveDefault != state.SelectiveDefaultInclude {
+		t.Fatalf("default SelectiveDefault = %q, want %q", defMap.SelectiveDefault, state.SelectiveDefaultInclude)
+	}
+	if defMap.DownloadDeleteLocal {
+		t.Fatalf("default DownloadDeleteLocal = true, want false")
+	}
+	if defMap.RemoteRootID != "" {
+		t.Fatalf("default RemoteRootID = %q, want empty", defMap.RemoteRootID)
+	}
+
+	gotDef, err := s.GetMapping(ctx, defMap.ID)
+	if err != nil {
+		t.Fatalf("GetMapping(default): %v", err)
+	}
+	if gotDef.SelectiveDefault != state.SelectiveDefaultInclude || gotDef.DownloadDeleteLocal || gotDef.RemoteRootID != "" {
+		t.Fatalf("GetMapping(default) mismatch: %+v", gotDef)
+	}
+
+	// Explicit download mode + new fields persisted across Create/Get/List.
+	dlMap, err := s.CreateMapping(ctx, state.Mapping{
+		ID:                  "map-download",
+		AccountID:           acc.ID,
+		RemoteDriveID:       "drv-sharer-1",
+		RemoteDriveType:     "business",
+		RemoteRootID:        "item-root-123",
+		LocalRoot:           `D:\Sync\DownloadFields`,
+		RemoteRoot:          "/SharedFolder",
+		Mode:                state.ModeDownload,
+		DownloadDeleteLocal: true,
+		SelectiveDefault:    state.SelectiveDefaultExclude,
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping(download): %v", err)
+	}
+	if dlMap.Mode != state.ModeDownload || dlMap.RemoteRootID != "item-root-123" ||
+		!dlMap.DownloadDeleteLocal || dlMap.SelectiveDefault != state.SelectiveDefaultExclude {
+		t.Fatalf("CreateMapping(download) returned mismatch: %+v", dlMap)
+	}
+
+	gotDL, err := s.GetMapping(ctx, dlMap.ID)
+	if err != nil {
+		t.Fatalf("GetMapping(download): %v", err)
+	}
+	if gotDL.Mode != state.ModeDownload || gotDL.RemoteRootID != "item-root-123" ||
+		!gotDL.DownloadDeleteLocal || gotDL.SelectiveDefault != state.SelectiveDefaultExclude {
+		t.Fatalf("GetMapping(download) mismatch: %+v", gotDL)
+	}
+
+	listed, err := s.ListMappings(ctx)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("ListMappings = (%d, %v), want 2", len(listed), err)
+	}
+	if listed[1].ID != dlMap.ID || listed[1].Mode != state.ModeDownload ||
+		listed[1].RemoteRootID != "item-root-123" || !listed[1].DownloadDeleteLocal ||
+		listed[1].SelectiveDefault != state.SelectiveDefaultExclude {
+		t.Fatalf("ListMappings[1] mismatch: %+v", listed[1])
+	}
+
+	// UpdateMapping persists changes to new fields.
+	gotDL.RemoteRootID = "item-root-456"
+	gotDL.DownloadDeleteLocal = false
+	gotDL.SelectiveDefault = state.SelectiveDefaultInclude
+	updated, err := s.UpdateMapping(ctx, gotDL)
+	if err != nil {
+		t.Fatalf("UpdateMapping: %v", err)
+	}
+	if updated.RemoteRootID != "item-root-456" || updated.DownloadDeleteLocal ||
+		updated.SelectiveDefault != state.SelectiveDefaultInclude {
+		t.Fatalf("UpdateMapping mismatch: %+v", updated)
+	}
+
+	// Validation errors for unsupported Mode or SelectiveDefault.
+	if _, err := s.CreateMapping(ctx, state.Mapping{
+		AccountID: acc.ID,
+		LocalRoot: `D:\Sync\BadMode`,
+		Mode:      "mirror",
+	}); !errors.Is(err, state.ErrInvalidArgument) {
+		t.Fatalf("CreateMapping(bad mode) err = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := s.CreateMapping(ctx, state.Mapping{
+		AccountID:        acc.ID,
+		LocalRoot:        `D:\Sync\BadSelDefault`,
+		SelectiveDefault: "only_dirs",
+	}); !errors.Is(err, state.ErrInvalidArgument) {
+		t.Fatalf("CreateMapping(bad selective_default) err = %v, want ErrInvalidArgument", err)
+	}
+
+	gotDL.SelectiveDefault = "bogus"
+	if _, err := s.UpdateMapping(ctx, gotDL); !errors.Is(err, state.ErrInvalidArgument) {
+		t.Fatalf("UpdateMapping(bad selective_default) err = %v, want ErrInvalidArgument", err)
+	}
+}
+
+func TestMappingAtomicCreateAndUpdateWithRules(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	acc, err := s.CreateAccount(ctx, state.Account{
+		ID:            "acc-atomic",
+		Provider:      "gdrive",
+		DisplayName:   "Atomic Account",
+		CredentialKey: "cred-atomic",
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	// 1. Atomic CreateMappingWithRules succeeds and persists normalized rules.
+	created, err := s.CreateMappingWithRules(ctx, state.Mapping{
+		AccountID:           acc.ID,
+		RemoteDriveType:     "shared_with_me",
+		RemoteRootID:        "root-atomic-1",
+		LocalRoot:           `D:\Sync\Atomic1`,
+		RemoteRoot:          "",
+		Mode:                state.ModeDownload,
+		DownloadDeleteLocal: true,
+		SelectiveDefault:    state.SelectiveDefaultExclude,
+	}, []state.SelectiveRule{
+		{RelPath: `Docs\Report.pdf`, Rule: state.SelectiveInclude, AutoSyncNewChildren: false},
+		{RelPath: "TeamA", Rule: state.SelectiveInclude, AutoSyncNewChildren: true},
+	})
+	if err != nil {
+		t.Fatalf("CreateMappingWithRules: %v", err)
+	}
+	if created.ID == "" {
+		t.Fatalf("expected generated mapping ID")
+	}
+	rules, err := s.ListSelectiveRules(ctx, created.ID)
+	if err != nil || len(rules) != 2 {
+		t.Fatalf("ListSelectiveRules after create = (%+v, %v), want 2", rules, err)
+	}
+	if rules[0].RelPath != "Docs/Report.pdf" || rules[0].MappingID != created.ID || rules[0].Rule != state.SelectiveInclude ||
+		rules[1].RelPath != "TeamA" || !rules[1].AutoSyncNewChildren {
+		t.Fatalf("unexpected created rules: %+v", rules)
+	}
+
+	// 2. CreateMappingWithRules rolls back mapping insert on invalid rule path, invalid rule type, and duplicate path.
+	invalidRuleCases := []struct {
+		name      string
+		mappingID string
+		localRoot string
+		rules     []state.SelectiveRule
+		wantIsErr error
+	}{
+		{
+			name:      "invalid path",
+			mappingID: "map-rollback-path",
+			localRoot: `D:\Sync\RollbackPath`,
+			rules:     []state.SelectiveRule{{RelPath: "../escape", Rule: state.SelectiveInclude}},
+			wantIsErr: state.ErrInvalidArgument,
+		},
+		{
+			name:      "invalid rule type",
+			mappingID: "map-rollback-type",
+			localRoot: `D:\Sync\RollbackType`,
+			rules:     []state.SelectiveRule{{RelPath: "Docs", Rule: "allow"}},
+			wantIsErr: state.ErrInvalidArgument,
+		},
+		{
+			name:      "duplicate normalized path",
+			mappingID: "map-rollback-dup",
+			localRoot: `D:\Sync\RollbackDup`,
+			rules: []state.SelectiveRule{
+				{RelPath: "Docs", Rule: state.SelectiveInclude},
+				{RelPath: "Docs/", Rule: state.SelectiveExclude},
+			},
+		},
+	}
+	for _, tc := range invalidRuleCases {
+		_, err := s.CreateMappingWithRules(ctx, state.Mapping{
+			ID:               tc.mappingID,
+			AccountID:        acc.ID,
+			LocalRoot:        tc.localRoot,
+			Mode:             state.ModeDownload,
+			SelectiveDefault: state.SelectiveDefaultExclude,
+		}, tc.rules)
+		if err == nil {
+			t.Fatalf("%s: expected CreateMappingWithRules error, got nil", tc.name)
+		}
+		if tc.wantIsErr != nil && !errors.Is(err, tc.wantIsErr) {
+			t.Fatalf("%s: err = %v, want %v", tc.name, err, tc.wantIsErr)
+		}
+		if _, getErr := s.GetMapping(ctx, tc.mappingID); !errors.Is(getErr, state.ErrNotFound) {
+			t.Fatalf("%s: expected rolled back mapping %q (ErrNotFound), got %v", tc.name, tc.mappingID, getErr)
+		}
+	}
+	if allMaps, err := s.ListMappings(ctx); err != nil || len(allMaps) != 1 {
+		t.Fatalf("ListMappings after failed creates = (%d, %v), want 1", len(allMaps), err)
+	}
+
+	// 3. UpdateMappingWithRules with rules == nil preserves existing rules.
+	created.RemoteRootID = "root-atomic-2"
+	created.DownloadDeleteLocal = false
+	updatedNil, err := s.UpdateMappingWithRules(ctx, created, nil)
+	if err != nil {
+		t.Fatalf("UpdateMappingWithRules(nil): %v", err)
+	}
+	if updatedNil.RemoteRootID != "root-atomic-2" || updatedNil.DownloadDeleteLocal {
+		t.Fatalf("UpdateMappingWithRules(nil) mismatch: %+v", updatedNil)
+	}
+	rulesAfterNil, err := s.ListSelectiveRules(ctx, created.ID)
+	if err != nil || len(rulesAfterNil) != 2 {
+		t.Fatalf("ListSelectiveRules after nil update = (%+v, %v), want 2 preserved", rulesAfterNil, err)
+	}
+
+	// 4. UpdateMappingWithRules rolls back mapping changes if rule validation or insert fails.
+	for _, tc := range []struct {
+		name      string
+		rules     []state.SelectiveRule
+		wantIsErr error
+	}{
+		{
+			name:      "invalid path",
+			rules:     []state.SelectiveRule{{RelPath: "", Rule: state.SelectiveInclude}},
+			wantIsErr: state.ErrInvalidArgument,
+		},
+		{
+			name:      "invalid rule type",
+			rules:     []state.SelectiveRule{{RelPath: "TeamA", Rule: "deny"}},
+			wantIsErr: state.ErrInvalidArgument,
+		},
+		{
+			name: "duplicate normalized path",
+			rules: []state.SelectiveRule{
+				{RelPath: "NewDir", Rule: state.SelectiveInclude},
+				{RelPath: `NewDir\`, Rule: state.SelectiveExclude},
+			},
+		},
+	} {
+		attempt := updatedNil
+		attempt.SelectiveDefault = state.SelectiveDefaultInclude
+		attempt.RemoteRoot = "/ShouldRollback"
+		_, err := s.UpdateMappingWithRules(ctx, attempt, &tc.rules)
+		if err == nil {
+			t.Fatalf("update %s: expected error, got nil", tc.name)
+		}
+		if tc.wantIsErr != nil && !errors.Is(err, tc.wantIsErr) {
+			t.Fatalf("update %s: err = %v, want %v", tc.name, err, tc.wantIsErr)
+		}
+		reloaded, getErr := s.GetMapping(ctx, created.ID)
+		if getErr != nil {
+			t.Fatalf("update %s GetMapping: %v", tc.name, getErr)
+		}
+		if reloaded.SelectiveDefault != state.SelectiveDefaultExclude || reloaded.RemoteRoot != "" {
+			t.Fatalf("update %s mutated mapping on rollback: %+v", tc.name, reloaded)
+		}
+		keptRules, listErr := s.ListSelectiveRules(ctx, created.ID)
+		if listErr != nil || len(keptRules) != 2 || keptRules[0].RelPath != "Docs/Report.pdf" || keptRules[1].RelPath != "TeamA" {
+			t.Fatalf("update %s mutated rules on rollback: (%+v, %v)", tc.name, keptRules, listErr)
+		}
+	}
+
+	// 5. UpdateMappingWithRules replaces rules atomically when rules != nil.
+	updatedNil.SelectiveDefault = state.SelectiveDefaultInclude
+	newRules := []state.SelectiveRule{
+		{RelPath: "Private", Rule: state.SelectiveExclude},
+	}
+	if _, err := s.UpdateMappingWithRules(ctx, updatedNil, &newRules); err != nil {
+		t.Fatalf("UpdateMappingWithRules(replace): %v", err)
+	}
+	reloaded, err := s.GetMapping(ctx, created.ID)
+	if err != nil || reloaded.SelectiveDefault != state.SelectiveDefaultInclude {
+		t.Fatalf("GetMapping after replace = (%+v, %v)", reloaded, err)
+	}
+	rulesAfterReplace, err := s.ListSelectiveRules(ctx, created.ID)
+	if err != nil || len(rulesAfterReplace) != 1 || rulesAfterReplace[0].RelPath != "Private" || rulesAfterReplace[0].Rule != state.SelectiveExclude {
+		t.Fatalf("ListSelectiveRules after replace = (%+v, %v)", rulesAfterReplace, err)
+	}
+
+	// 6. UpdateMappingWithRules with &[]SelectiveRule{} clears all rules atomically.
+	reloaded.DownloadDeleteLocal = true
+	emptyRules := []state.SelectiveRule{}
+	if _, err := s.UpdateMappingWithRules(ctx, reloaded, &emptyRules); err != nil {
+		t.Fatalf("UpdateMappingWithRules(clear): %v", err)
+	}
+	reloaded, err = s.GetMapping(ctx, created.ID)
+	if err != nil || !reloaded.DownloadDeleteLocal {
+		t.Fatalf("GetMapping after clear = (%+v, %v)", reloaded, err)
+	}
+	rulesAfterClear, err := s.ListSelectiveRules(ctx, created.ID)
+	if err != nil || len(rulesAfterClear) != 0 {
+		t.Fatalf("ListSelectiveRules after clear = (%+v, %v), want 0", rulesAfterClear, err)
+	}
+}
+
+func TestOpenLegacySchemaAddsMappingColumns(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-state.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+	legacyDDL := `
+	PRAGMA foreign_keys = ON;
+	CREATE TABLE accounts (
+		id TEXT PRIMARY KEY,
+		provider TEXT NOT NULL,
+		display_name TEXT NOT NULL,
+		credential_key TEXT NOT NULL,
+		status TEXT NOT NULL DEFAULT 'active',
+		created_at_ns INTEGER NOT NULL,
+		updated_at_ns INTEGER NOT NULL
+	);
+	CREATE TABLE mappings (
+		id TEXT PRIMARY KEY,
+		account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		remote_drive_id TEXT NOT NULL DEFAULT '',
+		remote_drive_type TEXT NOT NULL DEFAULT '',
+		local_root TEXT NOT NULL,
+		remote_root TEXT NOT NULL DEFAULT '',
+		mode TEXT NOT NULL DEFAULT 'two_way',
+		backup_delete_remote INTEGER NOT NULL DEFAULT 0,
+		conflict_policy TEXT NOT NULL DEFAULT 'inherit',
+		poll_interval_sec INTEGER NOT NULL DEFAULT 0,
+		paused INTEGER NOT NULL DEFAULT 0,
+		status TEXT NOT NULL DEFAULT 'idle',
+		created_at_ns INTEGER NOT NULL,
+		updated_at_ns INTEGER NOT NULL
+	);
+	INSERT INTO accounts (id, provider, display_name, credential_key, status, created_at_ns, updated_at_ns)
+	VALUES ('acc-legacy', 'gdrive', 'Legacy User', 'cred-legacy', 'active', 1700000000000000000, 1700000000000000000);
+	INSERT INTO mappings (id, account_id, remote_drive_id, remote_drive_type, local_root, remote_root, mode, backup_delete_remote, conflict_policy, poll_interval_sec, paused, status, created_at_ns, updated_at_ns)
+	VALUES ('map-legacy', 'acc-legacy', '', '', 'D:\Sync\Legacy', '/Legacy', 'two_way', 0, 'inherit', 60, 0, 'idle', 1700000000000000000, 1700000000000000000);`
+	if _, err := rawDB.ExecContext(ctx, legacyDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw legacy db: %v", err)
+	}
+
+	res, err := state.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("state.Open on legacy DB: %v", err)
+	}
+	if res.RecoveredFromCorruption {
+		_ = res.Store.Close()
+		t.Fatalf("unexpected corruption recovery on legacy DB")
+	}
+
+	// Verify all three columns exist on mappings.
+	rows, err := res.Store.ReaderDB().QueryContext(ctx, `PRAGMA table_info(mappings);`)
+	if err != nil {
+		_ = res.Store.Close()
+		t.Fatalf("PRAGMA table_info(mappings): %v", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			_ = res.Store.Close()
+			t.Fatalf("scan table_info: %v", err)
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		_ = res.Store.Close()
+		t.Fatalf("rows.Err: %v", err)
+	}
+	_ = rows.Close()
+	for _, col := range []string{"remote_root_id", "download_delete_local", "selective_default"} {
+		if !cols[col] {
+			_ = res.Store.Close()
+			t.Fatalf("expected upgraded mappings table to have column %q, got %v", col, cols)
+		}
+	}
+
+	// Verify legacy row reads cleanly with defaults and new CreateMapping works.
+	listed, err := res.Store.ListMappings(ctx)
+	if err != nil || len(listed) != 1 {
+		_ = res.Store.Close()
+		t.Fatalf("ListMappings on upgraded DB = (%+v, %v), want 1", listed, err)
+	}
+	if listed[0].ID != "map-legacy" || listed[0].RemoteRootID != "" || listed[0].DownloadDeleteLocal || listed[0].SelectiveDefault != state.SelectiveDefaultInclude {
+		_ = res.Store.Close()
+		t.Fatalf("legacy mapping defaults mismatch: %+v", listed[0])
+	}
+
+	if _, err := res.Store.CreateMapping(ctx, state.Mapping{
+		ID:                  "map-upgraded-new",
+		AccountID:           "acc-legacy",
+		RemoteDriveType:     "shared_with_me",
+		RemoteRootID:        "root-upg-1",
+		LocalRoot:           `D:\Sync\UpgradedNew`,
+		Mode:                state.ModeDownload,
+		DownloadDeleteLocal: true,
+		SelectiveDefault:    state.SelectiveDefaultExclude,
+	}); err != nil {
+		_ = res.Store.Close()
+		t.Fatalf("CreateMapping on upgraded DB: %v", err)
+	}
+	if err := res.Store.Close(); err != nil {
+		t.Fatalf("Close upgraded DB: %v", err)
+	}
+
+	// Reopening the already-upgraded DB must remain idempotent.
+	res2, err := state.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("second state.Open on upgraded DB: %v", err)
+	}
+	defer res2.Store.Close()
+	if res2.RecoveredFromCorruption {
+		t.Fatalf("unexpected corruption recovery on second open")
+	}
+	listed2, err := res2.Store.ListMappings(ctx)
+	if err != nil || len(listed2) != 2 {
+		t.Fatalf("ListMappings after second open = (%d, %v), want 2", len(listed2), err)
+	}
+	if listed2[1].RemoteRootID != "root-upg-1" || !listed2[1].DownloadDeleteLocal || listed2[1].SelectiveDefault != state.SelectiveDefaultExclude {
+		t.Fatalf("upgraded new mapping mismatch after reopen: %+v", listed2[1])
+	}
+}

@@ -8,8 +8,9 @@ import (
 
 const (
 	// Sync modes.
-	ModeTwoWay = "two_way"
-	ModeBackup = "backup"
+	ModeTwoWay   = "two_way"
+	ModeBackup   = "backup"
+	ModeDownload = "download"
 
 	// Conflict resolution policies.
 	PolicyInherit    = "inherit"
@@ -27,6 +28,10 @@ const (
 	// Selective sync rule types.
 	SelectiveInclude = "include"
 	SelectiveExclude = "exclude"
+
+	// Selective sync default behaviors.
+	SelectiveDefaultInclude = "include"
+	SelectiveDefaultExclude = "exclude"
 
 	// Ignore rule scope for global rules.
 	ScopeGlobal = "global"
@@ -71,20 +76,23 @@ type Account struct {
 
 // Mapping binds a local directory root to a remote drive/directory under an account.
 type Mapping struct {
-	ID                 string
-	AccountID          string
-	RemoteDriveID      string
-	RemoteDriveType    string
-	LocalRoot          string
-	RemoteRoot         string
-	Mode               string
-	BackupDeleteRemote bool
-	ConflictPolicy     string
-	PollIntervalSec    int
-	Paused             bool
-	Status             string
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	ID                  string
+	AccountID           string
+	RemoteDriveID       string
+	RemoteDriveType     string
+	RemoteRootID        string
+	LocalRoot           string
+	RemoteRoot          string
+	Mode                string
+	BackupDeleteRemote  bool
+	DownloadDeleteLocal bool
+	SelectiveDefault    string
+	ConflictPolicy      string
+	PollIntervalSec     int
+	Paused              bool
+	Status              string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
 }
 
 // SelectiveRule represents an include/exclude rule for a relative path within a mapping.
