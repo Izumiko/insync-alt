@@ -16,8 +16,9 @@ import (
 )
 
 var (
-	oauthProviders  = []string{"onedrive", "gdrive", "dropbox", "webdav"}
-	webdavVendors   = []string{"other", "nextcloud", "owncloud", "sharepoint"}
+	oauthProviders      = []string{"onedrive", "gdrive", "dropbox", "webdav"}
+	webdavVendors       = []string{"other", "nextcloud", "owncloud", "sharepoint"}
+	webdavReauthVendors = []string{"", "other", "nextcloud", "owncloud", "sharepoint"}
 	mappingModes    = []string{"two_way", "backup"}
 	conflictPolicies = []string{"inherit", "queue", "auto_rename"}
 
@@ -457,7 +458,11 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 
 		// WebDAV fields (secret signals explicitly cleared on submit, cancel, and close).
 		davURL := ui.NewSignal("")
-		davVendor := ui.NewSignal("other")
+		initVendor := "other"
+		if req.reauth {
+			initVendor = ""
+		}
+		davVendor := ui.NewSignal(initVendor)
 		davUser := ui.NewSignal("")
 		davPass := ui.NewSignal("").OwnedWrite()
 		davBearer := ui.NewSignal("").OwnedWrite()
@@ -465,17 +470,27 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 		dialogErr := ui.NewSignal("")
 		working := ui.NewSignal(false)
 
+		disposed := false
+		isCurrentDialog := func() bool {
+			return !disposed && modal.Peek() == req
+		}
+
 		clearSecrets := func() {
 			clientSecret.Set("")
 			codeOrURL.Set("")
 			davPass.Set("")
 			davBearer.Set("")
 		}
-		ui.OnCleanup(clearSecrets)
+		ui.OnCleanup(func() {
+			disposed = true
+			clearSecrets()
+		})
 
 		closeDialog := func() {
 			clearSecrets()
-			modal.Set(nil)
+			if modal.Peek() == req {
+				modal.Set(nil)
+			}
 		}
 
 		ui.Text(title).Style(sectionTitleStyle, s.FontSize(15))
@@ -559,6 +574,9 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 								}
 							}
 							c.Post(func() {
+								if !isCurrentDialog() {
+									return
+								}
 								working.Set(false)
 								if err != nil {
 									dialogErr.Set(err.Error())
@@ -639,6 +657,12 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 										CodeOrCallbackURL: code,
 									})
 									c.Post(func() {
+										if !isCurrentDialog() {
+											if err == nil {
+												vs.setInfo("Account authorized.")
+											}
+											return
+										}
 										working.Set(false)
 										if err != nil {
 											dialogErr.Set(err.Error())
@@ -666,7 +690,16 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 				})
 				ui.Column().Style(fieldGroupStyle).Children(func() {
 					ui.Text("Vendor").Style(fieldLabelStyle)
-					ui.Select(davVendor, webdavVendors).Label("Vendor")
+					if req.reauth {
+						ui.SelectNamed(davVendor, webdavReauthVendors, func(v string) string {
+							if v == "" {
+								return "Unchanged"
+							}
+							return v
+						}).Label("Vendor")
+					} else {
+						ui.Select(davVendor, webdavVendors).Label("Vendor")
+					}
 				})
 				ui.Column().Style(fieldGroupStyle).Children(func() {
 					ui.Text("Username").Style(fieldLabelStyle)
@@ -737,6 +770,12 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 								})
 							}
 							c.Post(func() {
+								if !isCurrentDialog() {
+									if err == nil {
+										vs.setInfo("WebDAV account saved.")
+									}
+									return
+								}
 								working.Set(false)
 								if err != nil {
 									dialogErr.Set(err.Error())
@@ -801,6 +840,14 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 		dialogErr := ui.NewSignal("")
 		working := ui.NewSignal(false)
 
+		disposed := false
+		isCurrentDialog := func() bool {
+			return !disposed && modal.Peek() == req
+		}
+		ui.OnCleanup(func() {
+			disposed = true
+		})
+
 		loadSeq := 0
 		loadRemoteDirs := func(c *ui.Context, targetPath string) {
 			if vs.client == nil {
@@ -829,7 +876,7 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 					Recursive:     false,
 				})
 				c.Post(func() {
-					if seq != loadSeq {
+					if !isCurrentDialog() || seq != loadSeq {
 						return
 					}
 					browseLoading.Set(false)
@@ -882,6 +929,9 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 				ui.TextInput(localRoot).Label("Local Directory").Placeholder("/path/to/local/folder").Style(s.Grow(1), s.MinWidth(0))
 				ui.Button("Browse…").OnClick(func() {
 					vs.pickDir(ui.Current(), "Select Local Folder", func(chosen string) {
+						if !isCurrentDialog() {
+							return
+						}
 						localRoot.Set(chosen)
 					})
 				})
@@ -1039,6 +1089,16 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 						})
 					}
 					c.Post(func() {
+						if !isCurrentDialog() {
+							if err == nil {
+								if req.edit {
+									vs.setInfo("Mapping updated.")
+								} else {
+									vs.setInfo("Mapping created.")
+								}
+							}
+							return
+						}
 						working.Set(false)
 						if err != nil {
 							dialogErr.Set(err.Error())

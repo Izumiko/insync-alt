@@ -33,6 +33,7 @@ func renderRulesTab(vs *viewState) {
 	selectiveRules := ui.NewSignalFunc(map[string]ipc.SelectiveRuleDTO{}, nil)
 	selectiveDirty := ui.NewSignal(false)
 	selectiveLoading := ui.NewSignal(false)
+	selectiveRulesOK := ui.NewSignal(false)
 	selectiveErr := ui.NewSignal("")
 
 	// Ignore rules state.
@@ -40,10 +41,12 @@ func renderRulesTab(vs *viewState) {
 	ignoreText := ui.NewSignal("")
 	ignoreDirty := ui.NewSignal(false)
 	ignoreLoading := ui.NewSignal(false)
+	ignoreLoadOK := ui.NewSignal(false)
 	ignoreErr := ui.NewSignal("")
 
 	selLoadSeq := 0
 	ignLoadSeq := 0
+	globalIgnoreLoaded := false
 
 	currentIgnoreScope := func() string {
 		if ignoreScopeIdx.Peek() == 1 {
@@ -56,31 +59,39 @@ func renderRulesTab(vs *viewState) {
 
 	loadSelective := func(c *ui.Context, mapID string) {
 		if vs.client == nil || mapID == "" || !vs.snapshot.Peek().Connected {
+			selLoadSeq++
 			treeRoots.Set(nil)
 			selectiveRules.Set(map[string]ipc.SelectiveRuleDTO{})
 			selectiveDirty.Set(false)
+			selectiveLoading.Set(false)
+			selectiveRulesOK.Set(false)
 			return
 		}
 		m, ok := findMapping(vs.snapshot.Peek(), mapID)
 		if !ok {
+			selLoadSeq++
 			treeRoots.Set(nil)
+			selectiveLoading.Set(false)
+			selectiveRulesOK.Set(false)
 			return
 		}
+		rootPrefix := cleanRemoteRelPath(m.RemoteRoot)
 		selLoadSeq++
 		seq := selLoadSeq
 		selectiveLoading.Set(true)
 		selectiveErr.Set("")
+		selectiveRulesOK.Set(false)
 
 		go func() {
 			entries, treeErr := vs.client.ListRemoteTree(context.Background(), ipc.RemoteListTreeParams{
 				AccountID:     m.AccountID,
 				RemoteDriveID: m.RemoteDriveID,
-				Path:          "",
+				Path:          rootPrefix,
 				Recursive:     true,
 			})
 			rules, rulesErr := vs.client.GetSelectiveSync(context.Background(), mapID)
 			c.Post(func() {
-				if seq != selLoadSeq {
+				if seq != selLoadSeq || selectedMappingID.Peek() != mapID {
 					return
 				}
 				selectiveLoading.Set(false)
@@ -90,43 +101,63 @@ func renderRulesTab(vs *viewState) {
 					selectiveErr.Set(rulesErr.Error())
 				}
 
-				ruleMap := make(map[string]ipc.SelectiveRuleDTO, len(rules))
-				extraPaths := make([]string, 0, len(rules))
-				for _, r := range rules {
-					rel := cleanRemoteRelPath(r.RelPath)
-					if rel == "" {
-						continue
+				var extraPaths []string
+				if rulesErr == nil {
+					ruleMap := make(map[string]ipc.SelectiveRuleDTO, len(rules))
+					extraPaths = make([]string, 0, len(rules))
+					for _, r := range rules {
+						rel := cleanRemoteRelPath(r.RelPath)
+						if rel == "" {
+							continue
+						}
+						r.RelPath = rel
+						if r.Rule == "" {
+							r.Rule = "include"
+						}
+						ruleMap[rel] = r
+						extraPaths = append(extraPaths, rel)
 					}
-					r.RelPath = rel
-					if r.Rule == "" {
-						r.Rule = "include"
+					selectiveRules.Set(ruleMap)
+					selectiveDirty.Set(false)
+					selectiveRulesOK.Set(true)
+				}
+
+				if treeErr == nil {
+					mappedEntries := make([]ipc.RemoteTreeEntry, 0, len(entries))
+					for _, e := range entries {
+						rel, ok := stripRemoteRootPrefix(e.RelPath, rootPrefix)
+						if !ok {
+							continue
+						}
+						e.RelPath = rel
+						mappedEntries = append(mappedEntries, e)
 					}
-					ruleMap[rel] = r
-					extraPaths = append(extraPaths, rel)
+					roots := buildRemoteDirTree(mappedEntries, extraPaths)
+					treeRoots.Set(roots)
+					for _, root := range roots {
+						expandedDirs.Add(root.RelPath)
+					}
 				}
-				roots := buildRemoteDirTree(entries, extraPaths)
-				treeRoots.Set(roots)
-				for _, root := range roots {
-					expandedDirs.Add(root.RelPath)
-				}
-				selectiveRules.Set(ruleMap)
-				selectiveDirty.Set(false)
 			})
 		}()
 	}
 
 	loadIgnore := func(c *ui.Context, scope string) {
 		if vs.client == nil || !vs.snapshot.Peek().Connected {
+			ignLoadSeq++
+			ignoreLoading.Set(false)
+			ignoreLoadOK.Set(false)
 			return
 		}
 		ignLoadSeq++
 		seq := ignLoadSeq
 		ignoreLoading.Set(true)
 		ignoreErr.Set("")
+		ignoreLoadOK.Set(false)
 		go func() {
 			patterns, err := vs.client.GetIgnoreRules(context.Background(), scope)
 			c.Post(func() {
-				if seq != ignLoadSeq {
+				if seq != ignLoadSeq || currentIgnoreScope() != scope {
 					return
 				}
 				ignoreLoading.Set(false)
@@ -137,6 +168,7 @@ func renderRulesTab(vs *viewState) {
 				}
 				ignoreText.Set(strings.Join(patterns, "\n"))
 				ignoreDirty.Set(false)
+				ignoreLoadOK.Set(true)
 			})
 		}()
 	}
@@ -164,25 +196,49 @@ func renderRulesTab(vs *viewState) {
 	}) {
 		snap := vs.snapshot.Peek()
 		mapID := curState.mapID
-		if mapID == "" && len(snap.Mappings) > 0 {
+		c := ui.Current()
+		if !curState.connected {
+			globalIgnoreLoaded = false
+		}
+		if curState.connected && !globalIgnoreLoaded && ignoreScopeIdx.Peek() == 0 {
+			globalIgnoreLoaded = true
+			loadIgnore(c, "global")
+		}
+		if len(snap.Mappings) == 0 {
+			if mapID != "" {
+				selectedMappingID.Set("")
+				return
+			}
+			if len(treeRoots.Peek()) > 0 || len(selectiveRules.Peek()) > 0 || selectiveDirty.Peek() || selectiveRulesOK.Peek() || selectiveErr.Peek() != "" {
+				selLoadSeq++
+				treeRoots.Set(nil)
+				selectiveRules.Set(map[string]ipc.SelectiveRuleDTO{})
+				selectiveDirty.Set(false)
+				selectiveLoading.Set(false)
+				selectiveRulesOK.Set(false)
+				selectiveErr.Set("")
+			}
+			if ignoreScopeIdx.Peek() == 1 {
+				ignoreScopeIdx.Set(0)
+				if curState.connected {
+					globalIgnoreLoaded = true
+					loadIgnore(c, "global")
+				}
+			}
+			return
+		}
+		if mapID == "" {
 			selectedMappingID.Set(snap.Mappings[0].ID)
 			return
 		}
-		if mapID != "" && len(snap.Mappings) > 0 {
-			if _, ok := findMapping(snap, mapID); !ok {
-				selectedMappingID.Set(snap.Mappings[0].ID)
-				return
-			}
+		if _, ok := findMapping(snap, mapID); !ok {
+			selectedMappingID.Set(snap.Mappings[0].ID)
+			return
 		}
 		if curState.connected && (curState.mapID != prevState.mapID || curState.connected != prevState.connected) {
-			c := ui.Current()
-			if mapID != "" {
-				loadSelective(c, mapID)
-			}
-			if ignoreScopeIdx.Peek() == 1 && mapID != "" {
+			loadSelective(c, mapID)
+			if ignoreScopeIdx.Peek() == 1 {
 				loadIgnore(c, mapID)
-			} else if ignoreScopeIdx.Peek() == 0 && curState.connected != prevState.connected {
-				loadIgnore(c, "global")
 			}
 		}
 	}, nil)
@@ -247,7 +303,7 @@ func renderRulesTab(vs *viewState) {
 						loadSelective(ui.Current(), selectedMappingID.Peek())
 					})
 					ui.PrimaryButton("Save Selective Rules").Disabled(func() bool {
-						return vs.client == nil || !vs.snapshot.Get().Connected || selectedMappingID.Get() == "" || vs.busy.Get()
+						return vs.client == nil || !vs.snapshot.Get().Connected || selectedMappingID.Get() == "" || selectiveLoading.Get() || !selectiveRulesOK.Get() || vs.busy.Get()
 					}).OnClick(func() {
 						if vs.client == nil {
 							return
@@ -258,16 +314,24 @@ func renderRulesTab(vs *viewState) {
 						}
 						rules := sortedSelectiveRules(selectiveRules.Peek())
 						c := ui.Current()
+						selLoadSeq++
+						saveSeq := selLoadSeq
 						selectiveErr.Set("")
 						vs.runAsync(c, func(ctx context.Context) error {
 							saved, err := vs.client.SetSelectiveSync(ctx, mapID, rules)
 							if err != nil {
 								c.Post(func() {
+									if saveSeq != selLoadSeq || selectedMappingID.Peek() != mapID {
+										return
+									}
 									selectiveErr.Set(err.Error())
 								})
 								return err
 							}
 							c.Post(func() {
+								if saveSeq != selLoadSeq || selectedMappingID.Peek() != mapID {
+									return
+								}
 								next := make(map[string]ipc.SelectiveRuleDTO, len(saved))
 								for _, r := range saved {
 									rel := cleanRemoteRelPath(r.RelPath)
@@ -279,6 +343,7 @@ func renderRulesTab(vs *viewState) {
 								}
 								selectiveRules.Set(next)
 								selectiveDirty.Set(false)
+								selectiveRulesOK.Set(true)
 							})
 							return nil
 						}, func() {
@@ -410,7 +475,7 @@ func renderRulesTab(vs *viewState) {
 						loadIgnore(ui.Current(), currentIgnoreScope())
 					})
 					ui.PrimaryButton("Save Ignore Rules").Disabled(func() bool {
-						return vs.client == nil || !vs.snapshot.Get().Connected || vs.busy.Get()
+						return vs.client == nil || !vs.snapshot.Get().Connected || ignoreLoading.Get() || !ignoreLoadOK.Get() || vs.busy.Get()
 					}).OnClick(func() {
 						if vs.client == nil {
 							return
@@ -418,18 +483,27 @@ func renderRulesTab(vs *viewState) {
 						scope := currentIgnoreScope()
 						patterns := parseIgnoreLines(ignoreText.Peek())
 						c := ui.Current()
+						ignLoadSeq++
+						saveSeq := ignLoadSeq
 						ignoreErr.Set("")
 						vs.runAsync(c, func(ctx context.Context) error {
 							saved, err := vs.client.SetIgnoreRules(ctx, scope, patterns)
 							if err != nil {
 								c.Post(func() {
+									if saveSeq != ignLoadSeq || currentIgnoreScope() != scope {
+										return
+									}
 									ignoreErr.Set(err.Error())
 								})
 								return err
 							}
 							c.Post(func() {
+								if saveSeq != ignLoadSeq || currentIgnoreScope() != scope {
+									return
+								}
 								ignoreText.Set(strings.Join(saved, "\n"))
 								ignoreDirty.Set(false)
+								ignoreLoadOK.Set(true)
 							})
 							return nil
 						}, func() {
@@ -440,6 +514,25 @@ func renderRulesTab(vs *viewState) {
 			})
 		})
 	})
+}
+
+func stripRemoteRootPrefix(raw, root string) (string, bool) {
+	rel := cleanRemoteRelPath(raw)
+	if rel == "" {
+		return "", false
+	}
+	root = cleanRemoteRelPath(root)
+	if root == "" {
+		return rel, true
+	}
+	if rel == root {
+		return "", false
+	}
+	prefix := root + "/"
+	if !strings.HasPrefix(rel, prefix) {
+		return "", false
+	}
+	return strings.TrimPrefix(rel, prefix), true
 }
 
 func buildRemoteDirTree(entries []ipc.RemoteTreeEntry, extraPaths []string) []*remoteDirNode {

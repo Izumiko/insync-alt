@@ -575,9 +575,19 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 		case ipc.MethodActivityList:
 			return ipc.ActivityListResult{}, nil
 		case ipc.MethodRemoteListTree:
+			var p ipc.RemoteListTreeParams
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: err.Error()}
+			}
+			if p.Path != "Work" {
+				return nil, &ipc.RPCError{Code: ipc.CodeInvalidParams, Message: "expected remote.list_tree path Work, got " + p.Path}
+			}
 			return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
-				{RelPath: "Projects", IsDir: true},
-				{RelPath: "Projects/Archive", IsDir: true},
+				{RelPath: "Work", IsDir: true},
+				{RelPath: "Work/Projects", IsDir: true},
+				{RelPath: "Work/Projects/Archive", IsDir: true},
+				{RelPath: "Other", IsDir: true},
+				{RelPath: "WorkOther/ShouldSkip", IsDir: true},
 			}}, nil
 		case ipc.MethodSelectiveSyncGet:
 			return ipc.SelectiveSyncGetResult{
@@ -614,6 +624,9 @@ func TestRulesTab_SelectiveSyncAndIgnoreEditor(t *testing.T) {
 		h.tt.Frame()
 		return h.tt.HasText("Projects") && h.tt.HasText("Archive") && h.tt.HasText("*.tmp")
 	})
+	if h.tt.HasText("Other") || h.tt.HasText("ShouldSkip") {
+		t.Fatalf("out-of-root remote entries leaked into selective sync tree; texts=%v", h.tt.Texts())
+	}
 
 	// Toggle Projects to exclude and enable auto_sync_new_children on Projects.
 	if err := h.tt.Click("Include Projects"); err != nil {
@@ -883,7 +896,15 @@ func TestConflictsTab_BackupKeepRemoteGuardBatchAndPolicies(t *testing.T) {
 func TestActivityLogDisplaysStreamedEventsAndFilters(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 
+	var (
+		mu                sync.Mutex
+		activityListCalls int
+		includeRefreshed  bool
+	)
+
 	h := newViewTestHarness(t, TabConflicts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		mu.Lock()
+		defer mu.Unlock()
 		switch req.Method {
 		case ipc.MethodDaemonSubscribe:
 			return ipc.SubscribeResult{Subscribed: true}, nil
@@ -901,11 +922,18 @@ func TestActivityLogDisplaysStreamedEventsAndFilters(t *testing.T) {
 		case ipc.MethodConflictList:
 			return ipc.ConflictListResult{}, nil
 		case ipc.MethodActivityList:
+			activityListCalls++
 			var p ipc.ActivityListParams
 			_ = json.Unmarshal(req.Params, &p)
-			return ipc.ActivityListResult{Activities: []ipc.ActivityInfo{
+			items := []ipc.ActivityInfo{
 				{ID: 1, MappingID: "map-1", RelPath: "alpha/doc.txt", Kind: "upload", Message: "Uploaded alpha doc", CreatedAt: now},
-			}}, nil
+			}
+			if includeRefreshed {
+				items = append(items, ipc.ActivityInfo{
+					ID: 3, MappingID: "map-1", RelPath: "alpha/refreshed.txt", Kind: "download", Message: "Refreshed server activity", CreatedAt: now,
+				})
+			}
+			return ipc.ActivityListResult{Activities: items}, nil
 		default:
 			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
 		}
@@ -955,12 +983,512 @@ func TestActivityLogDisplaysStreamedEventsAndFilters(t *testing.T) {
 		t.Fatalf("expected only alpha/doc activity after search; texts=%v", h.tt.Texts())
 	}
 
-	// Refresh button calls activity.list.
+	// Refresh button must issue a new activity.list RPC and display the refreshed entry.
+	h.fillInput("Search Activity", "")
+	mu.Lock()
+	beforeCalls := activityListCalls
+	includeRefreshed = true
+	mu.Unlock()
 	if err := h.tt.Click("Refresh Activity"); err != nil {
 		t.Fatalf("click Refresh Activity: %v", err)
 	}
-	waitUntil(t, 2*time.Second, "activity.list called", func() bool {
-		return h.srv.hasMethod(ipc.MethodActivityList)
+	waitUntil(t, 2*time.Second, "activity.list refresh completed", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		delta := activityListCalls - beforeCalls
+		mu.Unlock()
+		return delta > 0 && h.tt.HasText("Refreshed server activity")
+	})
+
+	h.assertCleanGraph()
+}
+
+func TestAccountsTab_WebDAVReauthPreservesVendor(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var (
+		mu        sync.Mutex
+		gotReauth *ipc.AccountReauthParams
+	)
+
+	h := newViewTestHarness(t, TabAccounts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 1}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-dav", Provider: "webdav", DisplayName: "Nextcloud NAS", Status: "reauth_required", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodAccountReauth:
+			var p ipc.AccountReauthParams
+			_ = json.Unmarshal(req.Params, &p)
+			cp := p
+			gotReauth = &cp
+			return ipc.AccountReauthResult{Account: ipc.AccountInfo{
+				ID: "acc-dav", Provider: "webdav", DisplayName: "Nextcloud NAS", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+
+	if err := h.tt.Click("Reauth"); err != nil {
+		t.Fatalf("click Reauth: %v", err)
+	}
+	if !h.tt.HasText("Unchanged") {
+		t.Fatalf("expected Vendor to default to Unchanged on WebDAV reauth; texts=%v", h.tt.Texts())
+	}
+	h.fillInput("Password", "rotated-secret")
+	if err := h.tt.Click("Save Credentials"); err != nil {
+		t.Fatalf("click Save Credentials: %v", err)
+	}
+
+	waitUntil(t, 2*time.Second, "account.reauth completed", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return gotReauth != nil
+	})
+	mu.Lock()
+	r := gotReauth
+	mu.Unlock()
+	if r.AccountID != "acc-dav" || r.Vendor != "" || r.Password != "rotated-secret" {
+		t.Fatalf("unexpected AccountReauthParams: %+v", r)
+	}
+	if h.tt.HasText("rotated-secret") {
+		t.Fatalf("plaintext password leaked in UI texts: %v", h.tt.Texts())
+	}
+
+	h.assertCleanGraph()
+}
+
+func TestDialogs_InFlightRPCClosedAndReopenedDoesNotCloseNewDialog(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	davEntered := make(chan struct{}, 1)
+	davRelease := make(chan struct{})
+	mapEntered := make(chan struct{}, 1)
+	mapRelease := make(chan struct{})
+	pickEntered := make(chan struct{}, 1)
+	pickRelease := make(chan string, 1)
+
+	h := newViewTestHarness(t, TabAccounts, Options{
+		PickDirectory: func(parent *mygo.Window, title string) (string, error) {
+			select {
+			case pickEntered <- struct{}{}:
+			default:
+			}
+			return <-pickRelease, nil
+		},
+	}, func(req ipc.Request) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 1}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-1", Provider: "onedrive", DisplayName: "OD", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodAccountAddWebDAV:
+			select {
+			case davEntered <- struct{}{}:
+			default:
+			}
+			<-davRelease
+			return ipc.AddWebDAVResult{Account: ipc.AccountInfo{
+				ID: "acc-dav", Provider: "webdav", DisplayName: "Slow DAV", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}, nil
+		case ipc.MethodMappingCreate:
+			select {
+			case mapEntered <- struct{}{}:
+			default:
+			}
+			<-mapRelease
+			return ipc.MappingInfo{
+				ID: "map-slow", AccountID: "acc-1", LocalRoot: "/slow", RemoteRoot: "Slow", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now,
+			}, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+
+	// 1. Account dialog: close and reopen while AddWebDAV is in flight.
+	if err := h.tt.Click("Add Account"); err != nil {
+		t.Fatalf("open Add Account: %v", err)
+	}
+	h.selectOption("Provider", "webdav")
+	h.fillInput("Server URL", "https://dav.example.com")
+	if err := h.tt.Click("Save Account"); err != nil {
+		t.Fatalf("click Save Account: %v", err)
+	}
+	waitSignal(t, davEntered, "AddWebDAV entered")
+	if err := h.tt.Click("Cancel"); err != nil {
+		t.Fatalf("cancel first account dialog: %v", err)
+	}
+	if err := h.tt.Click("Add Account"); err != nil {
+		t.Fatalf("reopen Add Account: %v", err)
+	}
+	h.fillInput("Display Name", "New Draft")
+	close(davRelease)
+	h.tt.Frame()
+	waitUntil(t, 2*time.Second, "stale AddWebDAV info posted", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("WebDAV account saved.")
+	})
+	dnNode, ok := h.tt.AccessByRole(ui.RoleTextField, "Display Name")
+	if !ok || dnNode.Value != "New Draft" {
+		t.Fatalf("stale AddWebDAV affected reopened dialog: node=%+v ok=%v", dnNode, ok)
+	}
+	if err := h.tt.Click("Cancel"); err != nil {
+		t.Fatalf("close reopened account dialog: %v", err)
+	}
+
+	// 2. Mapping dialog: close and reopen while PickDirectory and CreateMapping are in flight.
+	if err := h.tt.Click("New Mapping"); err != nil {
+		t.Fatalf("open New Mapping: %v", err)
+	}
+	if err := h.tt.Click("Browse…"); err != nil {
+		t.Fatalf("click Browse…: %v", err)
+	}
+	waitSignal(t, pickEntered, "PickDirectory entered")
+	h.fillInput("Local Directory", "/slow")
+	if err := h.tt.Click("Create Mapping"); err != nil {
+		t.Fatalf("click Create Mapping: %v", err)
+	}
+	waitSignal(t, mapEntered, "CreateMapping entered")
+	if err := h.tt.Click("Cancel"); err != nil {
+		t.Fatalf("cancel first mapping dialog: %v", err)
+	}
+	if err := h.tt.Click("New Mapping"); err != nil {
+		t.Fatalf("reopen New Mapping: %v", err)
+	}
+	h.fillInput("Local Directory", "/keep-me")
+	pickRelease <- "/stale-pick"
+	close(mapRelease)
+	waitUntil(t, 2*time.Second, "stale CreateMapping info posted", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Mapping created.")
+	})
+	localNode, ok := h.tt.AccessByRole(ui.RoleTextField, "Local Directory")
+	if !ok || localNode.Value != "/keep-me" {
+		t.Fatalf("stale mapping callbacks affected reopened dialog: node=%+v ok=%v", localNode, ok)
+	}
+
+	h.assertCleanGraph()
+}
+
+func TestRulesTab_ConnectLoadsGlobalIgnoreAndClearsDeletedMapping(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var (
+		mu             sync.Mutex
+		allowDial      bool
+		mappings       = []ipc.MappingInfo{{ID: "map-1", AccountID: "acc-1", LocalRoot: "/work", RemoteRoot: "Work", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now}}
+		ignoreScopes   []string
+		selectiveGets  []string
+		srv            *mockIPCServer
+		srvStarted     = make(chan struct{}, 1)
+	)
+
+	client := ipcclient.New(ipcclient.Options{
+		Endpoint:      "pipe://test-rules-connect",
+		NoAutostart:   true,
+		ReconnectBase: 5 * time.Second,
+		ReconnectMax:  5 * time.Second,
+		Dial: func(ctx context.Context, endpoint string) (*ipc.Client, error) {
+			mu.Lock()
+			ok := allowDial
+			mu.Unlock()
+			if !ok {
+				return nil, ipcclient.ErrDisconnected
+			}
+			clientConn, serverConn := net.Pipe()
+			s := startMockIPCServer(serverConn, func(req ipc.Request) (any, *ipc.RPCError) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch req.Method {
+				case ipc.MethodDaemonSubscribe:
+					return ipc.SubscribeResult{Subscribed: true}, nil
+				case ipc.MethodDaemonStatus:
+					return ipc.DaemonStatusResult{State: "idle", AccountCount: 1, MappingCount: len(mappings)}, nil
+				case ipc.MethodAccountList:
+					return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+						ID: "acc-1", Provider: "dropbox", DisplayName: "DB", Status: "active", CreatedAt: now, UpdatedAt: now,
+					}}}, nil
+				case ipc.MethodMappingList:
+					return ipc.MappingListResult{Mappings: slices.Clone(mappings)}, nil
+				case ipc.MethodConflictList:
+					return ipc.ConflictListResult{}, nil
+				case ipc.MethodActivityList:
+					return ipc.ActivityListResult{}, nil
+				case ipc.MethodRemoteListTree:
+					return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{
+						{RelPath: "Work/Alpha", IsDir: true},
+					}}, nil
+				case ipc.MethodSelectiveSyncGet:
+					var p ipc.SelectiveSyncGetParams
+					_ = json.Unmarshal(req.Params, &p)
+					selectiveGets = append(selectiveGets, p.MappingID)
+					return ipc.SelectiveSyncGetResult{MappingID: p.MappingID}, nil
+				case ipc.MethodIgnoreGet:
+					var p ipc.IgnoreGetParams
+					_ = json.Unmarshal(req.Params, &p)
+					ignoreScopes = append(ignoreScopes, p.Scope)
+					return ipc.IgnoreGetResult{Scope: p.Scope, Patterns: []string{"*.bak"}}, nil
+				default:
+					return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+				}
+			})
+			mu.Lock()
+			srv = s
+			mu.Unlock()
+			select {
+			case srvStarted <- struct{}{}:
+			default:
+			}
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	if err := client.Start(context.Background()); err != nil {
+		t.Fatalf("client.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		s := srv
+		mu.Unlock()
+		if s != nil {
+			s.close()
+		}
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	vs := newViewState(client, Options{Version: "0.1.0"})
+	vs.activeTab.Set(TabRules)
+	var uiCtx *ui.Context
+	root := mainView(vs)
+	tt := ui.NewTester(func() {
+		uiCtx = ui.Current()
+		root()
+	}, 1080, 760)
+	t.Cleanup(tt.Close)
+	unsub := client.Subscribe(func(snap ipcclient.Snapshot) {
+		uiCtx.Post(func() { vs.applySnapshot(snap) })
+	})
+	t.Cleanup(unsub)
+
+	// Connect while already on TabRules with 1 mapping on server.
+	mu.Lock()
+	allowDial = true
+	mu.Unlock()
+	if err := tt.Click("Reconnect"); err != nil {
+		t.Fatalf("click Reconnect: %v", err)
+	}
+	waitSignal(t, srvStarted, "rules mock server connected")
+	waitUntil(t, 2*time.Second, "global ignore and selective sync both loaded", func() bool {
+		tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(ignoreScopes, "global") && slices.Contains(selectiveGets, "map-1") && tt.HasText("*.bak")
+	})
+
+	// Delete the last mapping and refresh snapshot; selectedMappingID and selective tree must clear.
+	mu.Lock()
+	mappings = nil
+	mu.Unlock()
+	if err := client.Refresh(context.Background()); err != nil {
+		t.Fatalf("client.Refresh: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "deleted last mapping cleared UI state", func() bool {
+		tt.Frame()
+		return tt.HasText("Create or select a mapping to edit selective sync rules.") && !tt.HasText("Alpha")
+	})
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("owned writes detected: %v", ow)
+	}
+}
+
+func TestRulesTab_LoadingAndRulesErrorGuardAndStaleSaveIgnored(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var (
+		mu             sync.Mutex
+		failRulesGet   bool
+		blockRulesGet  bool
+		rulesGetIn     = make(chan struct{}, 4)
+		rulesGetRel    = make(chan struct{})
+		blockSelSave   bool
+		selSaveIn      = make(chan struct{}, 4)
+		selSaveRel     = make(chan struct{})
+		rulesByMapping = map[string][]ipc.SelectiveRuleDTO{
+			"map-1": {{RelPath: "Docs", Rule: "include"}},
+			"map-2": {{RelPath: "Photos", Rule: "exclude"}},
+		}
+	)
+
+	h := newViewTestHarness(t, TabRules, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		mu.Lock()
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			mu.Unlock()
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			mu.Unlock()
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 1, MappingCount: 2}, nil
+		case ipc.MethodAccountList:
+			mu.Unlock()
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-1", Provider: "dropbox", DisplayName: "DB", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			mu.Unlock()
+			return ipc.MappingListResult{Mappings: []ipc.MappingInfo{
+				{ID: "map-1", AccountID: "acc-1", LocalRoot: "/one", RemoteRoot: "One", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now},
+				{ID: "map-2", AccountID: "acc-1", LocalRoot: "/two", RemoteRoot: "Two", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now},
+			}}, nil
+		case ipc.MethodConflictList:
+			mu.Unlock()
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			mu.Unlock()
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodRemoteListTree:
+			var p ipc.RemoteListTreeParams
+			_ = json.Unmarshal(req.Params, &p)
+			mu.Unlock()
+			if p.Path == "One" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{{RelPath: "One/Docs", IsDir: true}}}, nil
+			}
+			return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{{RelPath: "Two/Photos", IsDir: true}}}, nil
+		case ipc.MethodSelectiveSyncGet:
+			var p ipc.SelectiveSyncGetParams
+			_ = json.Unmarshal(req.Params, &p)
+			shouldFail := failRulesGet
+			shouldBlock := blockRulesGet
+			rules := slices.Clone(rulesByMapping[p.MappingID])
+			mu.Unlock()
+			if shouldBlock {
+				select {
+				case rulesGetIn <- struct{}{}:
+				default:
+				}
+				<-rulesGetRel
+			}
+			if shouldFail {
+				return nil, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "rules load failed"}
+			}
+			return ipc.SelectiveSyncGetResult{MappingID: p.MappingID, Rules: rules}, nil
+		case ipc.MethodSelectiveSyncSet:
+			var p ipc.SelectiveSyncSetParams
+			_ = json.Unmarshal(req.Params, &p)
+			shouldBlock := blockSelSave
+			mu.Unlock()
+			if shouldBlock {
+				select {
+				case selSaveIn <- struct{}{}:
+				default:
+				}
+				<-selSaveRel
+			}
+			return ipc.SelectiveSyncGetResult{MappingID: p.MappingID, Rules: p.Rules}, nil
+		case ipc.MethodIgnoreGet:
+			var p ipc.IgnoreGetParams
+			_ = json.Unmarshal(req.Params, &p)
+			mu.Unlock()
+			return ipc.IgnoreGetResult{Scope: p.Scope, Patterns: []string{"*.tmp"}}, nil
+		default:
+			mu.Unlock()
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+
+	waitUntil(t, 2*time.Second, "initial map-1 selective rules loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Docs") && h.tt.HasText("*.tmp")
+	})
+
+	// 1. Toggle Docs dirty, then fail Reload Selective Sync: existing exclude state & dirty flag must stay, Save must be disabled.
+	if !h.tt.Checked("Include Docs") {
+		t.Fatalf("expected Docs initially checked; texts=%v", h.tt.Texts())
+	}
+	if err := h.tt.Click("Include Docs"); err != nil {
+		t.Fatalf("toggle Include Docs: %v", err)
+	}
+	if h.tt.Checked("Include Docs") {
+		t.Fatalf("expected Docs unchecked after toggle; texts=%v", h.tt.Texts())
+	}
+	mu.Lock()
+	failRulesGet = true
+	blockRulesGet = true
+	mu.Unlock()
+	if err := h.tt.Click("Reload Selective Sync"); err != nil {
+		t.Fatalf("click Reload Selective Sync: %v", err)
+	}
+	waitSignal(t, rulesGetIn, "Reload Selective Sync entered")
+	h.tt.Frame()
+	saveBtn, ok := h.tt.AccessByRole(ui.RoleButton, "Save Selective Rules")
+	if !ok || !saveBtn.Disabled {
+		t.Fatalf("Save Selective Rules must be disabled while loading; ok=%v disabled=%v", ok, saveBtn.Disabled)
+	}
+	close(rulesGetRel)
+	waitUntil(t, 2*time.Second, "rules load failed shown", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("rules load failed")
+	})
+	h.tt.Frame()
+	saveBtn, ok = h.tt.AccessByRole(ui.RoleButton, "Save Selective Rules")
+	if !ok || !saveBtn.Disabled {
+		t.Fatalf("Save Selective Rules must stay disabled after rulesErr; ok=%v disabled=%v", ok, saveBtn.Disabled)
+	}
+	if !h.tt.HasText("Unsaved changes") {
+		t.Fatalf("expected dirty indicator preserved after rulesErr; texts=%v", h.tt.Texts())
+	}
+	if h.tt.Checked("Include Docs") {
+		t.Fatalf("expected Docs exclude preserved after rulesErr; texts=%v", h.tt.Texts())
+	}
+
+	// 2. Recover rules load, start a slow Save on map-1, switch to map-2, release stale save -> map-2 must load Photos (excluded), untouched by map-1 save.
+	mu.Lock()
+	failRulesGet = false
+	blockRulesGet = false
+	blockSelSave = true
+	mu.Unlock()
+	if err := h.tt.Click("Reload Selective Sync"); err != nil {
+		t.Fatalf("reload selective sync recovery: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "Save Selective Rules re-enabled", func() bool {
+		h.tt.Frame()
+		b, ok := h.tt.AccessByRole(ui.RoleButton, "Save Selective Rules")
+		return ok && !b.Disabled
+	})
+	if err := h.tt.Click("Save Selective Rules"); err != nil {
+		t.Fatalf("start slow Save Selective Rules: %v", err)
+	}
+	waitSignal(t, selSaveIn, "SelectiveSyncSet blocked")
+	h.selectOption("Mapping", "DB (/two → Two)")
+	close(selSaveRel)
+	waitUntil(t, 2*time.Second, "map-2 Photos excluded loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Photos") && !h.tt.Checked("Include Photos") && h.tt.HasText("exclude") && !h.tt.HasText("Docs")
 	})
 
 	h.assertCleanGraph()
