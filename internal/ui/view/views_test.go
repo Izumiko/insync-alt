@@ -1493,3 +1493,205 @@ func TestRulesTab_LoadingAndRulesErrorGuardAndStaleSaveIgnored(t *testing.T) {
 
 	h.assertCleanGraph()
 }
+
+func TestRulesTab_SwitchMappingTreeErrorAndDeleteDuringInitialLoad(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Part 1: switching from map-1 (loaded with Docs) to map-2 where ListRemoteTree errors
+	// while GetSelectiveSync succeeds must NOT keep map-1's Docs rendered or savable under map-2.
+	var (
+		mu       sync.Mutex
+		savedSet *ipc.SelectiveSyncSetParams
+	)
+	h := newViewTestHarness(t, TabRules, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 1, MappingCount: 2}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-1", Provider: "dropbox", DisplayName: "DB", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{Mappings: []ipc.MappingInfo{
+				{ID: "map-1", AccountID: "acc-1", LocalRoot: "/one", RemoteRoot: "One", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now},
+				{ID: "map-2", AccountID: "acc-1", LocalRoot: "/two", RemoteRoot: "Two", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now},
+			}}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodRemoteListTree:
+			var p ipc.RemoteListTreeParams
+			_ = json.Unmarshal(req.Params, &p)
+			if p.Path == "One" {
+				return ipc.RemoteListTreeResult{Entries: []ipc.RemoteTreeEntry{{RelPath: "One/Docs", IsDir: true}}}, nil
+			}
+			return nil, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "remote tree failed for map-2"}
+		case ipc.MethodSelectiveSyncGet:
+			var p ipc.SelectiveSyncGetParams
+			_ = json.Unmarshal(req.Params, &p)
+			if p.MappingID == "map-1" {
+				return ipc.SelectiveSyncGetResult{MappingID: "map-1", Rules: []ipc.SelectiveRuleDTO{{RelPath: "Docs", Rule: "include"}}}, nil
+			}
+			return ipc.SelectiveSyncGetResult{MappingID: "map-2", Rules: []ipc.SelectiveRuleDTO{{RelPath: "OnlyMap2", Rule: "exclude"}}}, nil
+		case ipc.MethodSelectiveSyncSet:
+			var p ipc.SelectiveSyncSetParams
+			_ = json.Unmarshal(req.Params, &p)
+			cp := p
+			savedSet = &cp
+			return ipc.SelectiveSyncGetResult{MappingID: p.MappingID, Rules: p.Rules}, nil
+		case ipc.MethodIgnoreGet:
+			var p ipc.IgnoreGetParams
+			_ = json.Unmarshal(req.Params, &p)
+			return ipc.IgnoreGetResult{Scope: p.Scope, Patterns: []string{"*.tmp"}}, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+
+	waitUntil(t, 2*time.Second, "map-1 Docs loaded", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Docs")
+	})
+
+	h.selectOption("Mapping", "DB (/two → Two)")
+	waitUntil(t, 2*time.Second, "map-2 tree error shown", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("remote tree failed for map-2")
+	})
+	h.tt.Frame()
+	if h.tt.HasText("Docs") {
+		t.Fatalf("stale map-1 Docs leaked under map-2 after ListRemoteTree error; texts=%v", h.tt.Texts())
+	}
+	if err := h.tt.Click("Save Selective Rules"); err != nil {
+		t.Fatalf("click Save Selective Rules on map-2: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "map-2 selective_sync.set completed", func() bool {
+		h.tt.Frame()
+		mu.Lock()
+		defer mu.Unlock()
+		return savedSet != nil
+	})
+	mu.Lock()
+	got := savedSet
+	mu.Unlock()
+	if got.MappingID != "map-2" || len(got.Rules) != 1 || got.Rules[0].RelPath != "OnlyMap2" {
+		t.Fatalf("unexpected SelectiveSyncSetParams for map-2: %+v", got)
+	}
+	h.assertCleanGraph()
+
+	// Part 2: deleting the last mapping while initial loadSelective is still in flight
+	// must clear selectiveLoading so the UI is not stuck on "Loading remote folder tree…".
+	var (
+		mu2         sync.Mutex
+		mappings2   = []ipc.MappingInfo{{ID: "map-only", AccountID: "acc-1", LocalRoot: "/only", RemoteRoot: "Only", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now}}
+		treeEntered = make(chan struct{}, 1)
+		treeRelease = make(chan struct{})
+	)
+	clientConn, serverConn := net.Pipe()
+	srv2 := startMockIPCServer(serverConn, func(req ipc.Request) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			mu2.Lock()
+			cnt := len(mappings2)
+			mu2.Unlock()
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 1, MappingCount: cnt}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-1", Provider: "dropbox", DisplayName: "DB", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			mu2.Lock()
+			ms := slices.Clone(mappings2)
+			mu2.Unlock()
+			return ipc.MappingListResult{Mappings: ms}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodRemoteListTree:
+			select {
+			case treeEntered <- struct{}{}:
+			default:
+			}
+			<-treeRelease
+			return ipc.RemoteListTreeResult{}, nil
+		case ipc.MethodSelectiveSyncGet:
+			return ipc.SelectiveSyncGetResult{MappingID: "map-only"}, nil
+		case ipc.MethodIgnoreGet:
+			return ipc.IgnoreGetResult{Scope: "global"}, nil
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+	client2 := ipcclient.New(ipcclient.Options{
+		Endpoint:    "pipe://test-rules-del-inflight",
+		NoAutostart: true,
+		Dial: func(ctx context.Context, endpoint string) (*ipc.Client, error) {
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	if err := client2.Start(context.Background()); err != nil {
+		srv2.close()
+		t.Fatalf("client2.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-treeRelease:
+		default:
+			close(treeRelease)
+		}
+		srv2.close()
+	})
+	t.Cleanup(func() { _ = client2.Close() })
+
+	vs2 := newViewState(client2, Options{Client: client2, Version: "0.1.0"})
+	vs2.activeTab.Set(TabRules)
+	var uiCtx2 *ui.Context
+	root2 := mainView(vs2)
+	tt2 := ui.NewTester(func() {
+		uiCtx2 = ui.Current()
+		root2()
+	}, 1080, 760)
+	t.Cleanup(tt2.Close)
+	unsub2 := client2.Subscribe(func(snap ipcclient.Snapshot) {
+		uiCtx2.Post(func() { vs2.applySnapshot(snap) })
+	})
+	t.Cleanup(unsub2)
+
+	waitSignal(t, treeEntered, "initial loadSelective blocked in remote.list_tree")
+	tt2.Frame()
+	if !tt2.HasText("Loading remote folder tree…") {
+		t.Fatalf("expected loading indicator while initial loadSelective is in flight; texts=%v", tt2.Texts())
+	}
+
+	// Simulate deleting the last mapping directly via snapshot update while loadSelective is blocked.
+	snapEmpty := client2.Snapshot()
+	snapEmpty.Mappings = nil
+	snapEmpty.Status.Mappings = nil
+	snapEmpty.Status.MappingCount = 0
+	uiCtx2.Post(func() {
+		vs2.applySnapshot(snapEmpty)
+	})
+	waitUntil(t, 2*time.Second, "selectiveLoading cleared after deleting last mapping", func() bool {
+		tt2.Frame()
+		return !tt2.HasText("Loading remote folder tree…") && tt2.HasText("Create or select a mapping to edit selective sync rules.")
+	})
+	close(treeRelease)
+	tt2.Frame()
+	if tt2.HasText("Loading remote folder tree…") {
+		t.Fatalf("loading indicator returned after stale response; texts=%v", tt2.Texts())
+	}
+	if u := tt2.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+	if ow := tt2.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("owned writes detected: %v", ow)
+	}
+}

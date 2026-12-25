@@ -47,6 +47,18 @@ func renderRulesTab(vs *viewState) {
 	selLoadSeq := 0
 	ignLoadSeq := 0
 	globalIgnoreLoaded := false
+	loadedSelectiveMapID := ""
+
+	clearSelectiveState := func() {
+		selLoadSeq++
+		loadedSelectiveMapID = ""
+		treeRoots.Set(nil)
+		selectiveRules.Set(map[string]ipc.SelectiveRuleDTO{})
+		selectiveDirty.Set(false)
+		selectiveLoading.Set(false)
+		selectiveRulesOK.Set(false)
+		selectiveErr.Set("")
+	}
 
 	currentIgnoreScope := func() string {
 		if ignoreScopeIdx.Peek() == 1 {
@@ -59,21 +71,19 @@ func renderRulesTab(vs *viewState) {
 
 	loadSelective := func(c *ui.Context, mapID string) {
 		if vs.client == nil || mapID == "" || !vs.snapshot.Peek().Connected {
-			selLoadSeq++
-			treeRoots.Set(nil)
-			selectiveRules.Set(map[string]ipc.SelectiveRuleDTO{})
-			selectiveDirty.Set(false)
-			selectiveLoading.Set(false)
-			selectiveRulesOK.Set(false)
+			clearSelectiveState()
 			return
 		}
 		m, ok := findMapping(vs.snapshot.Peek(), mapID)
 		if !ok {
-			selLoadSeq++
-			treeRoots.Set(nil)
-			selectiveLoading.Set(false)
-			selectiveRulesOK.Set(false)
+			clearSelectiveState()
 			return
+		}
+		if loadedSelectiveMapID != mapID {
+			loadedSelectiveMapID = ""
+			treeRoots.Set(nil)
+			selectiveRules.Set(map[string]ipc.SelectiveRuleDTO{})
+			selectiveDirty.Set(false)
 		}
 		rootPrefix := cleanRemoteRelPath(m.RemoteRoot)
 		selLoadSeq++
@@ -120,6 +130,7 @@ func renderRulesTab(vs *viewState) {
 					selectiveRules.Set(ruleMap)
 					selectiveDirty.Set(false)
 					selectiveRulesOK.Set(true)
+					loadedSelectiveMapID = mapID
 				}
 
 				if treeErr == nil {
@@ -137,6 +148,7 @@ func renderRulesTab(vs *viewState) {
 					for _, root := range roots {
 						expandedDirs.Add(root.RelPath)
 					}
+					loadedSelectiveMapID = mapID
 				}
 			})
 		}()
@@ -209,14 +221,8 @@ func renderRulesTab(vs *viewState) {
 				selectedMappingID.Set("")
 				return
 			}
-			if len(treeRoots.Peek()) > 0 || len(selectiveRules.Peek()) > 0 || selectiveDirty.Peek() || selectiveRulesOK.Peek() || selectiveErr.Peek() != "" {
-				selLoadSeq++
-				treeRoots.Set(nil)
-				selectiveRules.Set(map[string]ipc.SelectiveRuleDTO{})
-				selectiveDirty.Set(false)
-				selectiveLoading.Set(false)
-				selectiveRulesOK.Set(false)
-				selectiveErr.Set("")
+			if len(treeRoots.Peek()) > 0 || len(selectiveRules.Peek()) > 0 || selectiveDirty.Peek() || selectiveLoading.Peek() || selectiveRulesOK.Peek() || selectiveErr.Peek() != "" {
+				clearSelectiveState()
 			}
 			if ignoreScopeIdx.Peek() == 1 {
 				ignoreScopeIdx.Set(0)
@@ -344,6 +350,7 @@ func renderRulesTab(vs *viewState) {
 								selectiveRules.Set(next)
 								selectiveDirty.Set(false)
 								selectiveRulesOK.Set(true)
+								loadedSelectiveMapID = mapID
 							})
 							return nil
 						}, func() {
