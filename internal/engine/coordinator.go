@@ -1328,6 +1328,7 @@ func (a *mappingActor) handleCmd(runCtx context.Context, cmd mappingCmd) {
 }
 
 func (a *mappingActor) runReconcile(runCtx context.Context, triggerMode string) error {
+	lastNeedsRescan := false
 	for pass := 0; pass < maxFollowupRescans; pass++ {
 		if a.paused.Load() || runCtx.Err() != nil {
 			return runCtx.Err()
@@ -1339,6 +1340,10 @@ func (a *mappingActor) runReconcile(runCtx context.Context, triggerMode string) 
 		if !needsRescan {
 			return nil
 		}
+		lastNeedsRescan = true
+	}
+	if lastNeedsRescan && !a.paused.Load() && runCtx.Err() == nil {
+		a.enqueueTrigger()
 	}
 	return nil
 }

@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -708,5 +713,712 @@ func TestActor_WatchDedupAndDirModifySelfEvent(t *testing.T) {
 	actor.triggerMu.Unlock()
 	if !forcedAfterCap {
 		t.Fatal("expected exceeding maxPendingWatchEvents to set pendingForceTrigger")
+	}
+}
+
+func scanSingleLocalEntry(t *testing.T, localRoot, relPath string) watcher.LocalEntry {
+	t.Helper()
+	diskPath := localAbsPath(localRoot, relPath)
+	info, err := os.Lstat(diskPath)
+	if err != nil {
+		t.Fatalf("Lstat(%s): %v", relPath, err)
+	}
+	fid, err := watcher.FileID(diskPath)
+	if err != nil {
+		t.Fatalf("FileID(%s): %v", relPath, err)
+	}
+	sum, err := watcher.ComputeSHA256(diskPath)
+	if err != nil {
+		t.Fatalf("ComputeSHA256(%s): %v", relPath, err)
+	}
+	return watcher.LocalEntry{
+		RelPath:     relPath,
+		LocalFileID: fid,
+		Size:        info.Size(),
+		ModTime:     info.ModTime(),
+		ContentHash: sum,
+	}
+}
+
+func TestExecuteDeleteLocal_AbortsOnConcurrentLocalEdit(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = res.Store.Close() }()
+
+	localRoot := filepath.Join(dir, "sync")
+	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	target := filepath.Join(localRoot, "note.txt")
+	if err := os.WriteFile(target, []byte("v1"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	localSnap := scanSingleLocalEntry(t, localRoot, "note.txt")
+
+	acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-del", Provider: "mockdrive", CredentialKey: "k"})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+		ID:        "m-del",
+		AccountID: acct.ID,
+		LocalRoot: localRoot,
+		Mode:      state.ModeTwoWay,
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	baseEntry := state.Entry{
+		MappingID:    mp.ID,
+		RelPath:      "note.txt",
+		Kind:         state.EntryKindFile,
+		LocalFileID:  localSnap.LocalFileID,
+		RemoteID:     "r-note",
+		Size:         localSnap.Size,
+		LocalMtimeNS: toUnixNano(localSnap.ModTime),
+		ContentHash:  localSnap.ContentHash,
+		SyncState:    "synced",
+	}
+	if err := res.Store.UpsertEntry(ctx, baseEntry); err != nil {
+		t.Fatalf("UpsertEntry: %v", err)
+	}
+
+	// Simulate user editing note.txt concurrently after ScanLocalTree returned localSnap.
+	if err := os.WriteFile(target, []byte("v2-user-concurrent-edit"), 0o644); err != nil {
+		t.Fatalf("WriteFile edit: %v", err)
+	}
+
+	bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+	defer func() { _ = bw.Close() }()
+
+	sess := newExecutionSession(executorDeps{
+		store:   res.Store,
+		batch:   bw,
+		bus:     NewProgressBus(),
+		backoff: DefaultBackoffPolicy(),
+		now:     time.Now,
+	}, mp, mockdrive.New(backend.Capabilities{}), []state.Entry{baseEntry}, nil)
+
+	needsRescan, execErr := sess.execute(ctx, []planner.Action{{
+		Kind:    planner.DeleteLocal,
+		RelPath: "note.txt",
+		Local:   &localSnap,
+		Base:    &baseEntry,
+	}})
+	if execErr != nil {
+		t.Fatalf("sess.execute: %v", execErr)
+	}
+	if !needsRescan {
+		t.Fatal("expected needsRescan=true when local file changed before DeleteLocal")
+	}
+
+	gotBytes, err := os.ReadFile(target)
+	if err != nil || string(gotBytes) != "v2-user-concurrent-edit" {
+		t.Fatalf("local file lost or modified: got %q (err=%v)", string(gotBytes), err)
+	}
+	if _, err := res.Store.GetEntry(ctx, mp.ID, "note.txt"); err != nil {
+		t.Fatalf("expected Base entry retained for next-pass conflict detection, err=%v", err)
+	}
+}
+
+func TestExecuteDownloadGuarded_AbortsOnConcurrentLocalCreateAndEdit(t *testing.T) {
+	t.Run("aborts overwrite when local file created concurrently", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatalf("state.Open: %v", err)
+		}
+		defer func() { _ = res.Store.Close() }()
+
+		localRoot := filepath.Join(dir, "sync")
+		if err := os.MkdirAll(localRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-dl1", Provider: "mockdrive", CredentialKey: "k"})
+		if err != nil {
+			t.Fatalf("CreateAccount: %v", err)
+		}
+		mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+			ID:        "m-dl1",
+			AccountID: acct.ID,
+			LocalRoot: localRoot,
+			Mode:      state.ModeTwoWay,
+		})
+		if err != nil {
+			t.Fatalf("CreateMapping: %v", err)
+		}
+
+		drv := mockdrive.New(backend.Capabilities{SupportsHash: true})
+		remEntry, err := drv.Upload(ctx, "fresh.txt", strings.NewReader("remote-v1"), int64(len("remote-v1")), time.Now(), nil)
+		if err != nil {
+			t.Fatalf("mockdrive Upload: %v", err)
+		}
+
+		// User creates fresh.txt locally after planning saw Local==nil.
+		localTarget := filepath.Join(localRoot, "fresh.txt")
+		if err := os.WriteFile(localTarget, []byte("local-created"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+		defer func() { _ = bw.Close() }()
+
+		sess := newExecutionSession(executorDeps{
+			store:   res.Store,
+			batch:   bw,
+			bus:     NewProgressBus(),
+			backoff: DefaultBackoffPolicy(),
+			now:     time.Now,
+		}, mp, drv, nil, nil)
+
+		needsRescan, execErr := sess.execute(ctx, []planner.Action{{
+			Kind:    planner.Download,
+			RelPath: "fresh.txt",
+			Remote:  &remEntry,
+			Local:   nil,
+		}})
+		if execErr != nil {
+			t.Fatalf("sess.execute: %v", execErr)
+		}
+		if !needsRescan {
+			t.Fatal("expected needsRescan=true on concurrent local create before download commit")
+		}
+		got, err := os.ReadFile(localTarget)
+		if err != nil || string(got) != "local-created" {
+			t.Fatalf("local file overwritten: got %q (err=%v)", string(got), err)
+		}
+		entries, err := os.ReadDir(localRoot)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		for _, de := range entries {
+			if strings.HasPrefix(de.Name(), ".insync-alt.tmp.") {
+				t.Fatalf("leftover staging temp file not cleaned: %s", de.Name())
+			}
+		}
+	})
+
+	t.Run("aborts overwrite when existing local file modified concurrently", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatalf("state.Open: %v", err)
+		}
+		defer func() { _ = res.Store.Close() }()
+
+		localRoot := filepath.Join(dir, "sync")
+		if err := os.MkdirAll(localRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		localTarget := filepath.Join(localRoot, "shared.txt")
+		if err := os.WriteFile(localTarget, []byte("v1"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		localSnap := scanSingleLocalEntry(t, localRoot, "shared.txt")
+
+		acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-dl2", Provider: "mockdrive", CredentialKey: "k"})
+		if err != nil {
+			t.Fatalf("CreateAccount: %v", err)
+		}
+		mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+			ID:        "m-dl2",
+			AccountID: acct.ID,
+			LocalRoot: localRoot,
+			Mode:      state.ModeTwoWay,
+		})
+		if err != nil {
+			t.Fatalf("CreateMapping: %v", err)
+		}
+		baseEntry := state.Entry{
+			MappingID:    mp.ID,
+			RelPath:      "shared.txt",
+			Kind:         state.EntryKindFile,
+			LocalFileID:  localSnap.LocalFileID,
+			Size:         localSnap.Size,
+			LocalMtimeNS: toUnixNano(localSnap.ModTime),
+			ContentHash:  localSnap.ContentHash,
+			SyncState:    "synced",
+		}
+		if err := res.Store.UpsertEntry(ctx, baseEntry); err != nil {
+			t.Fatalf("UpsertEntry: %v", err)
+		}
+
+		drv := mockdrive.New(backend.Capabilities{SupportsHash: true})
+		remV2, err := drv.Upload(ctx, "shared.txt", strings.NewReader("remote-v2-body"), int64(len("remote-v2-body")), time.Now(), nil)
+		if err != nil {
+			t.Fatalf("mockdrive Upload: %v", err)
+		}
+
+		// User edits shared.txt locally concurrently while Download of remote-v2 is planned/running.
+		if err := os.WriteFile(localTarget, []byte("local-v2-precious-edit"), 0o644); err != nil {
+			t.Fatalf("WriteFile concurrent edit: %v", err)
+		}
+
+		bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+		defer func() { _ = bw.Close() }()
+
+		sess := newExecutionSession(executorDeps{
+			store:   res.Store,
+			batch:   bw,
+			bus:     NewProgressBus(),
+			backoff: DefaultBackoffPolicy(),
+			now:     time.Now,
+		}, mp, drv, []state.Entry{baseEntry}, nil)
+
+		needsRescan, execErr := sess.execute(ctx, []planner.Action{{
+			Kind:    planner.Download,
+			RelPath: "shared.txt",
+			Remote:  &remV2,
+			Local:   &localSnap,
+			Base:    &baseEntry,
+		}})
+		if execErr != nil {
+			t.Fatalf("sess.execute: %v", execErr)
+		}
+		if !needsRescan {
+			t.Fatal("expected needsRescan=true on concurrent local edit before download commit")
+		}
+		got, err := os.ReadFile(localTarget)
+		if err != nil || string(got) != "local-v2-precious-edit" {
+			t.Fatalf("local edit overwritten: got %q (err=%v)", string(got), err)
+		}
+		gotBase, err := res.Store.GetEntry(ctx, mp.ID, "shared.txt")
+		if err != nil {
+			t.Fatalf("GetEntry: %v", err)
+		}
+		if gotBase.Size != baseEntry.Size {
+			t.Fatalf("Base size unexpectedly updated to %d (want %d)", gotBase.Size, baseEntry.Size)
+		}
+	})
+}
+
+func TestExecuteMoveLocal_AbortsOnDestCollisionAndPreservesCaseOnlyRename(t *testing.T) {
+	t.Run("aborts move when unrelated file occupies destination", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatalf("state.Open: %v", err)
+		}
+		defer func() { _ = res.Store.Close() }()
+
+		localRoot := filepath.Join(dir, "sync")
+		if err := os.MkdirAll(localRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		srcPath := filepath.Join(localRoot, "src.txt")
+		dstPath := filepath.Join(localRoot, "dst.txt")
+		if err := os.WriteFile(srcPath, []byte("from-src"), 0o644); err != nil {
+			t.Fatalf("WriteFile src: %v", err)
+		}
+		srcSnap := scanSingleLocalEntry(t, localRoot, "src.txt")
+		// Concurrent user creation at dst.txt after planning.
+		if err := os.WriteFile(dstPath, []byte("user-dst"), 0o644); err != nil {
+			t.Fatalf("WriteFile dst: %v", err)
+		}
+
+		acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-mv1", Provider: "mockdrive", CredentialKey: "k"})
+		if err != nil {
+			t.Fatalf("CreateAccount: %v", err)
+		}
+		mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+			ID:        "m-mv1",
+			AccountID: acct.ID,
+			LocalRoot: localRoot,
+			Mode:      state.ModeTwoWay,
+		})
+		if err != nil {
+			t.Fatalf("CreateMapping: %v", err)
+		}
+		baseEntry := state.Entry{MappingID: mp.ID, RelPath: "src.txt", Kind: state.EntryKindFile, LocalFileID: srcSnap.LocalFileID, Size: srcSnap.Size, LocalMtimeNS: toUnixNano(srcSnap.ModTime), ContentHash: srcSnap.ContentHash, SyncState: "synced"}
+		if err := res.Store.UpsertEntry(ctx, baseEntry); err != nil {
+			t.Fatalf("UpsertEntry: %v", err)
+		}
+
+		bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+		defer func() { _ = bw.Close() }()
+
+		sess := newExecutionSession(executorDeps{
+			store:   res.Store,
+			batch:   bw,
+			bus:     NewProgressBus(),
+			backoff: DefaultBackoffPolicy(),
+			now:     time.Now,
+		}, mp, mockdrive.New(backend.Capabilities{}), []state.Entry{baseEntry}, nil)
+
+		needsRescan, execErr := sess.execute(ctx, []planner.Action{{
+			Kind:          planner.MoveLocal,
+			RelPath:       "src.txt",
+			TargetRelPath: "dst.txt",
+			Local:         &srcSnap,
+			Base:          &baseEntry,
+		}})
+		if execErr != nil {
+			t.Fatalf("sess.execute: %v", execErr)
+		}
+		if !needsRescan {
+			t.Fatal("expected needsRescan=true on destination collision")
+		}
+		if gotDst, err := os.ReadFile(dstPath); err != nil || string(gotDst) != "user-dst" {
+			t.Fatalf("destination overwritten: got %q (err=%v)", string(gotDst), err)
+		}
+		if gotSrc, err := os.ReadFile(srcPath); err != nil || string(gotSrc) != "from-src" {
+			t.Fatalf("source unexpectedly changed: got %q (err=%v)", string(gotSrc), err)
+		}
+	})
+
+	t.Run("preserves case-only rename on same file", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatalf("state.Open: %v", err)
+		}
+		defer func() { _ = res.Store.Close() }()
+
+		localRoot := filepath.Join(dir, "sync")
+		if err := os.MkdirAll(localRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(localRoot, "note.txt"), []byte("case-body"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		srcSnap := scanSingleLocalEntry(t, localRoot, "note.txt")
+
+		acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-mv2", Provider: "mockdrive", CredentialKey: "k"})
+		if err != nil {
+			t.Fatalf("CreateAccount: %v", err)
+		}
+		mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+			ID:        "m-mv2",
+			AccountID: acct.ID,
+			LocalRoot: localRoot,
+			Mode:      state.ModeTwoWay,
+		})
+		if err != nil {
+			t.Fatalf("CreateMapping: %v", err)
+		}
+		baseEntry := state.Entry{MappingID: mp.ID, RelPath: "note.txt", Kind: state.EntryKindFile, LocalFileID: srcSnap.LocalFileID, RemoteID: "r-note", Size: srcSnap.Size, LocalMtimeNS: toUnixNano(srcSnap.ModTime), ContentHash: srcSnap.ContentHash, SyncState: "synced"}
+		if err := res.Store.UpsertEntry(ctx, baseEntry); err != nil {
+			t.Fatalf("UpsertEntry: %v", err)
+		}
+
+		bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+		defer func() { _ = bw.Close() }()
+
+		sess := newExecutionSession(executorDeps{
+			store:   res.Store,
+			batch:   bw,
+			bus:     NewProgressBus(),
+			backoff: DefaultBackoffPolicy(),
+			now:     time.Now,
+		}, mp, mockdrive.New(backend.Capabilities{}), []state.Entry{baseEntry}, nil)
+
+		needsRescan, execErr := sess.execute(ctx, []planner.Action{{
+			Kind:          planner.MoveLocal,
+			RelPath:       "note.txt",
+			TargetRelPath: "NOTE.txt",
+			Local:         &srcSnap,
+			Base:          &baseEntry,
+			Remote:        &backend.RemoteEntry{RelPath: "NOTE.txt", RemoteID: "r-note", Size: srcSnap.Size, ContentHash: srcSnap.ContentHash},
+		}})
+		if execErr != nil {
+			t.Fatalf("sess.execute: %v", execErr)
+		}
+		if needsRescan {
+			t.Fatal("expected case-only rename not to abort")
+		}
+		entries, err := os.ReadDir(localRoot)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "NOTE.txt" {
+			t.Fatalf("expected renamed entry NOTE.txt, got %+v (err=%v)", entries, err)
+		}
+	})
+}
+
+func TestExecuteMoveLocal_PreservesBaseOnConcurrentLocalEditBeforeCrash(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = res.Store.Close() }()
+
+	localRoot := filepath.Join(dir, "sync")
+	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	oldPath := filepath.Join(localRoot, "old.txt")
+	if err := os.WriteFile(oldPath, []byte("v1"), 0o644); err != nil {
+		t.Fatalf("WriteFile v1: %v", err)
+	}
+	snapV1 := scanSingleLocalEntry(t, localRoot, "old.txt")
+	remTime := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+
+	acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-bmv", Provider: "mockdrive", CredentialKey: "k"})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+		ID:        "m-bmv",
+		AccountID: acct.ID,
+		LocalRoot: localRoot,
+		Mode:      state.ModeTwoWay,
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	oldBase := state.Entry{
+		MappingID:     mp.ID,
+		RelPath:       "old.txt",
+		Kind:          state.EntryKindFile,
+		LocalFileID:   snapV1.LocalFileID,
+		RemoteID:      "r-1",
+		Size:          snapV1.Size,
+		LocalMtimeNS:  toUnixNano(snapV1.ModTime),
+		RemoteMtimeNS: toUnixNano(remTime),
+		RemoteETag:    "etag-v1",
+		ContentHash:   snapV1.ContentHash,
+		SyncState:     "synced",
+	}
+	if err := res.Store.UpsertEntry(ctx, oldBase); err != nil {
+		t.Fatalf("UpsertEntry: %v", err)
+	}
+
+	// Local edit occurred on old.txt before remote moved old.txt -> new.txt.
+	if err := os.WriteFile(oldPath, []byte("v2-unsynced-local-edit"), 0o644); err != nil {
+		t.Fatalf("WriteFile v2: %v", err)
+	}
+	snapV2 := scanSingleLocalEntry(t, localRoot, "old.txt")
+
+	bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+	defer func() { _ = bw.Close() }()
+
+	sess := newExecutionSession(executorDeps{
+		store:   res.Store,
+		batch:   bw,
+		bus:     NewProgressBus(),
+		backoff: DefaultBackoffPolicy(),
+		now:     time.Now,
+	}, mp, mockdrive.New(backend.Capabilities{}), []state.Entry{oldBase}, nil)
+
+	// Execute MoveLocal alone (models daemon crash before follow-up Upload runs).
+	moveAct := planner.Action{
+		Kind:          planner.MoveLocal,
+		RelPath:       "old.txt",
+		TargetRelPath: "new.txt",
+		Local:         &snapV2,
+		Base:          &oldBase,
+		Remote: &backend.RemoteEntry{
+			RelPath:     "new.txt",
+			RemoteID:    "r-1",
+			Size:        oldBase.Size,
+			ModTime:     remTime,
+			ETag:        "etag-v1",
+			ContentHash: oldBase.ContentHash,
+		},
+	}
+	if _, err := sess.execute(ctx, []planner.Action{moveAct}); err != nil {
+		t.Fatalf("sess.execute: %v", err)
+	}
+
+	got, err := res.Store.GetEntry(ctx, mp.ID, "new.txt")
+	if err != nil {
+		t.Fatalf("GetEntry(new.txt): %v", err)
+	}
+	if got.Size != oldBase.Size || got.LocalMtimeNS != oldBase.LocalMtimeNS || got.ContentHash != oldBase.ContentHash {
+		t.Fatalf("Base clobbered dirty local metadata on MoveLocal: got size=%d mtime=%d hash=%s, want size=%d mtime=%d hash=%s",
+			got.Size, got.LocalMtimeNS, got.ContentHash, oldBase.Size, oldBase.LocalMtimeNS, oldBase.ContentHash)
+	}
+	if _, err := res.Store.GetEntry(ctx, mp.ID, "old.txt"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected old Base path removed, err=%v", err)
+	}
+	if body, err := os.ReadFile(filepath.Join(localRoot, "new.txt")); err != nil || string(body) != "v2-unsynced-local-edit" {
+		t.Fatalf("moved file content mismatch: got %q (err=%v)", string(body), err)
+	}
+}
+
+func TestRollbackSwap_AbortsWithoutOverwritingConcurrentLocalFile(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = res.Store.Close() }()
+
+	localRoot := filepath.Join(dir, "sync")
+	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localRoot, "a.txt"), []byte("orig-a"), 0o644); err != nil {
+		t.Fatalf("WriteFile a: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localRoot, "b.txt"), []byte("orig-b"), 0o644); err != nil {
+		t.Fatalf("WriteFile b: %v", err)
+	}
+	snapA := scanSingleLocalEntry(t, localRoot, "a.txt")
+	snapB := scanSingleLocalEntry(t, localRoot, "b.txt")
+
+	acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-swp", Provider: "mockdrive", CredentialKey: "k"})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+		ID:        "m-swp",
+		AccountID: acct.ID,
+		LocalRoot: localRoot,
+		Mode:      state.ModeTwoWay,
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+	baseA := state.Entry{MappingID: mp.ID, RelPath: "a.txt", Kind: state.EntryKindFile, LocalFileID: snapA.LocalFileID, RemoteID: "r-a", Size: snapA.Size, LocalMtimeNS: toUnixNano(snapA.ModTime), ContentHash: snapA.ContentHash, SyncState: "synced"}
+	baseB := state.Entry{MappingID: mp.ID, RelPath: "b.txt", Kind: state.EntryKindFile, LocalFileID: snapB.LocalFileID, RemoteID: "r-b", Size: snapB.Size, LocalMtimeNS: toUnixNano(snapB.ModTime), ContentHash: snapB.ContentHash, SyncState: "synced"}
+	for _, e := range []state.Entry{baseA, baseB} {
+		if err := res.Store.UpsertEntry(ctx, e); err != nil {
+			t.Fatalf("UpsertEntry: %v", err)
+		}
+	}
+
+	bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+	defer func() { _ = bw.Close() }()
+
+	sess := newExecutionSession(executorDeps{
+		store:   res.Store,
+		batch:   bw,
+		bus:     NewProgressBus(),
+		backoff: DefaultBackoffPolicy(),
+		now:     time.Now,
+	}, mp, mockdrive.New(backend.Capabilities{}), []state.Entry{baseA, baseB}, nil)
+
+	step1 := planner.Action{Kind: planner.MoveLocal, RelPath: "a.txt", TargetRelPath: ".insync-alt.tmp.swap-1", Local: &snapA, Base: &baseA}
+	step2 := planner.Action{Kind: planner.MoveLocal, RelPath: "b.txt", TargetRelPath: "a.txt", Local: &snapB, Base: &baseB}
+	step3 := planner.Action{Kind: planner.MoveLocal, RelPath: ".insync-alt.tmp.swap-1", TargetRelPath: "b.txt", Local: &snapA, Base: &baseA}
+
+	if err := sess.executeMoveLocal(ctx, step1); err != nil {
+		t.Fatalf("step1: %v", err)
+	}
+	if err := sess.executeMoveLocal(ctx, step2); err != nil {
+		t.Fatalf("step2: %v", err)
+	}
+
+	// User creates a brand-new b.txt before step3 finishes; both step3 and rollbackSwap must abort without overwriting it.
+	if err := os.WriteFile(filepath.Join(localRoot, "b.txt"), []byte("concurrent-user-b"), 0o644); err != nil {
+		t.Fatalf("WriteFile concurrent b: %v", err)
+	}
+
+	if _, execErr := sess.execute(ctx, []planner.Action{step3}); execErr == nil {
+		t.Fatal("expected step3 + rollback to report collision error")
+	}
+	if gotB, err := os.ReadFile(filepath.Join(localRoot, "b.txt")); err != nil || string(gotB) != "concurrent-user-b" {
+		t.Fatalf("concurrent b.txt was overwritten during swap rollback: got %q (err=%v)", string(gotB), err)
+	}
+	if gotA, err := os.ReadFile(filepath.Join(localRoot, "a.txt")); err != nil || string(gotA) != "orig-b" {
+		t.Fatalf("expected a.txt to retain orig-b, got %q (err=%v)", string(gotA), err)
+	}
+	if gotSwap, err := os.ReadFile(filepath.Join(localRoot, ".insync-alt.tmp.swap-1")); err != nil || string(gotSwap) != "orig-a" {
+		t.Fatalf("expected swap staging file to remain intact, got %q (err=%v)", string(gotSwap), err)
+	}
+}
+
+type rescanCapRaceStore struct {
+	*mockdrive.MockDrive
+	localRoot string
+	pass      atomic.Int32
+}
+
+func (s *rescanCapRaceStore) List(ctx context.Context, rootRel string) ([]backend.RemoteEntry, error) {
+	k := s.pass.Add(1)
+	if int(k) <= maxFollowupRescans {
+		name := fmt.Sprintf("item-%d.txt", k)
+		_, _ = s.MockDrive.Upload(ctx, name, strings.NewReader("remote-"+name), int64(len("remote-"+name)), time.Now(), nil)
+	}
+	return s.MockDrive.List(ctx, rootRel)
+}
+
+func (s *rescanCapRaceStore) Download(ctx context.Context, remPath string, dst io.Writer, onProgress backend.ProgressFunc) (backend.RemoteEntry, error) {
+	// Write a colliding local file right before returning so guarded Download commit triggers errLocalVanished.
+	localPath := filepath.Join(s.localRoot, filepath.FromSlash(path.Base(remPath)))
+	_ = os.WriteFile(localPath, []byte("concurrent-local-"+remPath), 0o644)
+	return s.MockDrive.Download(ctx, remPath, dst, onProgress)
+}
+
+func TestActor_RunReconcile_ReenqueuesTriggerWhenRescanCapReached(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	res, err := state.Open(ctx, filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	defer func() { _ = res.Store.Close() }()
+
+	localRoot := filepath.Join(dir, "sync")
+	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	acct, err := res.Store.CreateAccount(ctx, state.Account{ID: "a-cap", Provider: "mockdrive", CredentialKey: "k"})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	mp, err := res.Store.CreateMapping(ctx, state.Mapping{
+		ID:             "m-cap",
+		AccountID:      acct.ID,
+		LocalRoot:      localRoot,
+		Mode:           state.ModeTwoWay,
+		ConflictPolicy: state.PolicyQueue,
+	})
+	if err != nil {
+		t.Fatalf("CreateMapping: %v", err)
+	}
+
+	bw := state.NewBatchWriter(res.Store, 100, 10*time.Millisecond)
+	defer func() { _ = bw.Close() }()
+
+	raceStore := &rescanCapRaceStore{
+		MockDrive: mockdrive.New(backend.Capabilities{SupportsHash: true}),
+		localRoot: localRoot,
+	}
+	coord := &Coordinator{
+		store:       res.Store,
+		batchWriter: bw,
+		bus:         NewProgressBus(),
+		backoff:     DefaultBackoffPolicy(),
+		workerCount: 1,
+		now:         time.Now,
+		states:      make(map[string]string),
+	}
+	actor := &mappingActor{
+		coord:          coord,
+		mappingID:      mp.ID,
+		localRoot:      localRoot,
+		remote:         raceStore,
+		triggerCh:      make(chan struct{}, 1),
+		unsyncWarnings: make(map[string]string),
+		actorCtx:       ctx,
+	}
+
+	if err := actor.runReconcile(ctx, "full_reconcile"); err != nil {
+		t.Fatalf("runReconcile: %v", err)
+	}
+	if got := int(raceStore.pass.Load()); got != maxFollowupRescans {
+		t.Fatalf("expected %d followup passes, got %d", maxFollowupRescans, got)
+	}
+	select {
+	case <-actor.triggerCh:
+	default:
+		t.Fatal("expected runReconcile to re-enqueue triggerCh when maxFollowupRescans exits with needsRescan=true")
+	}
+	actor.triggerMu.Lock()
+	forced := actor.pendingForceTrigger
+	actor.triggerMu.Unlock()
+	if !forced {
+		t.Fatal("expected pendingForceTrigger=true when trigger re-enqueued after rescan cap")
 	}
 }

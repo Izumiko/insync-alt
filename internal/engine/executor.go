@@ -209,7 +209,12 @@ func (s *executionSession) runTransfer(ctx context.Context, act planner.Action) 
 		}
 		return err
 	case planner.Download:
-		return s.executeDownload(ctx, act.RelPath, act.RelPath, act.Remote)
+		err := s.executeDownloadWithGuard(ctx, act.RelPath, act.RelPath, act.Remote, true, act.Local)
+		if errors.Is(err, errLocalVanished) {
+			s.markNeedsRescan()
+			return nil
+		}
+		return err
 	default:
 		return fmt.Errorf("engine: unexpected transfer action %q", act.Kind)
 	}
@@ -222,7 +227,12 @@ func (s *executionSession) runSequentialAction(ctx context.Context, act planner.
 	case planner.MkdirRemote:
 		return s.executeMkdirRemote(ctx, act)
 	case planner.MoveLocal:
-		return s.executeMoveLocal(ctx, act)
+		err := s.executeMoveLocal(ctx, act)
+		if errors.Is(err, errLocalVanished) && !s.hasActiveSwap() {
+			s.markNeedsRescan()
+			return nil
+		}
+		return err
 	case planner.MoveRemote:
 		return s.executeMoveRemote(ctx, act)
 	case planner.AutoRenameLocalConflict:
@@ -236,7 +246,12 @@ func (s *executionSession) runSequentialAction(ctx context.Context, act planner.
 	case planner.SkipUnsyncProtected:
 		return s.executeSkipUnsyncProtected(ctx, act)
 	case planner.DeleteLocal:
-		return s.executeDeleteLocal(ctx, act)
+		err := s.executeDeleteLocal(ctx, act)
+		if errors.Is(err, errLocalVanished) {
+			s.markNeedsRescan()
+			return nil
+		}
+		return err
 	case planner.DeleteRemote:
 		return s.executeDeleteRemote(ctx, act)
 	default:
@@ -457,6 +472,16 @@ func (s *executionSession) executeUpload(ctx context.Context, relPath string) er
 }
 
 func (s *executionSession) executeDownload(ctx context.Context, remoteRelPath, localRelPath string, hint *backend.RemoteEntry) error {
+	return s.executeDownloadWithGuard(ctx, remoteRelPath, localRelPath, hint, false, nil)
+}
+
+func (s *executionSession) executeDownloadWithGuard(
+	ctx context.Context,
+	remoteRelPath, localRelPath string,
+	hint *backend.RemoteEntry,
+	guard bool,
+	expectedLocal *watcher.LocalEntry,
+) error {
 	dstPath := localAbsPath(s.mapping.LocalRoot, localRelPath)
 	if remoteRelPath == localRelPath {
 		s.mu.Lock()
@@ -479,6 +504,15 @@ func (s *executionSession) executeDownload(ctx context.Context, remoteRelPath, l
 			_ = os.Remove(tmpPath)
 		}
 	}()
+
+	if guard && (expectedLocal == nil || !expectedLocal.IsDir) {
+		if err := s.verifyLocalMatchesExpected(localRelPath, expectedLocal); err != nil {
+			if errors.Is(err, errLocalVanished) {
+				return errLocalVanished
+			}
+			return fmt.Errorf("verify local state before download commit %q: %w", localRelPath, err)
+		}
+	}
 
 	if err := s.commitDownloadedTemp(tmpPath, dstPath, localRelPath); err != nil {
 		return fmt.Errorf("download %q -> %q: %w", remoteRelPath, localRelPath, err)
@@ -679,7 +713,22 @@ func (s *executionSession) executeMoveLocal(ctx context.Context, act planner.Act
 
 	srcAbs, err := resolveExistingLocalPath(s.mapping.LocalRoot, act.RelPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !fromStaging && !s.hasActiveStagedSwap() {
+			return errLocalVanished
+		}
 		return fmt.Errorf("resolve local move source %q: %w", act.RelPath, err)
+	}
+	if !fromStaging && act.Local != nil && !act.IsDir {
+		if err := s.verifyLocalMatchesExpected(act.RelPath, act.Local); err != nil {
+			if errors.Is(err, errLocalVanished) {
+				if s.hasActiveStagedSwap() {
+					s.markNeedsRescan()
+					return fmt.Errorf("local move %q -> %q aborted: source changed during swap", act.RelPath, act.TargetRelPath)
+				}
+				return errLocalVanished
+			}
+			return fmt.Errorf("verify local move source %q: %w", act.RelPath, err)
+		}
 	}
 	dstAbs := localAbsPath(s.mapping.LocalRoot, act.TargetRelPath)
 	if toStaging {
@@ -687,6 +736,19 @@ func (s *executionSession) executeMoveLocal(ctx context.Context, act planner.Act
 			return fmt.Errorf("swap staging path %q already exists", act.TargetRelPath)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return fmt.Errorf("stat swap staging path %q: %w", act.TargetRelPath, statErr)
+		}
+	} else {
+		if dstInfo, dstErr := os.Lstat(dstAbs); dstErr == nil {
+			srcInfo, srcErr := os.Lstat(srcAbs)
+			if srcErr != nil || !os.SameFile(srcInfo, dstInfo) {
+				if s.hasActiveStagedSwap() {
+					s.markNeedsRescan()
+					return fmt.Errorf("local move %q -> %q aborted: destination %q already exists during swap", act.RelPath, act.TargetRelPath, act.TargetRelPath)
+				}
+				return errLocalVanished
+			}
+		} else if !errors.Is(dstErr, os.ErrNotExist) {
+			return fmt.Errorf("stat local move dest %q: %w", act.TargetRelPath, dstErr)
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
@@ -786,9 +848,11 @@ func (s *executionSession) executeMoveLocal(ctx context.Context, act planner.Act
 	}
 
 	entry := buildMovedBaseEntry(s.mapping.ID, act, s.deps.now().UTC())
-	entry.LocalFileID = fid
-	entry.Size = info.Size()
-	entry.LocalMtimeNS = toUnixNano(info.ModTime())
+	if act.Base == nil || !movedLocalChangedFromBase(act.Base, act.Local) {
+		entry.LocalFileID = fid
+		entry.Size = info.Size()
+		entry.LocalMtimeNS = toUnixNano(info.ModTime())
+	}
 	if err := s.upsertBase(ctx, entry); err != nil {
 		return err
 	}
@@ -906,11 +970,13 @@ func (s *executionSession) executeMoveRemote(ctx context.Context, act planner.Ac
 	}
 
 	entry := buildMovedBaseEntry(s.mapping.ID, act, s.deps.now().UTC())
-	entry.RemoteID = remEntry.RemoteID
-	entry.RemoteMtimeNS = toUnixNano(remEntry.ModTime)
-	entry.RemoteETag = remEntry.ETag
-	if remEntry.ContentHash != "" {
-		entry.ContentHash = remEntry.ContentHash
+	if act.Base == nil || !movedRemoteChangedFromBase(act.Base, act.Remote) {
+		entry.RemoteID = remEntry.RemoteID
+		entry.RemoteMtimeNS = toUnixNano(remEntry.ModTime)
+		entry.RemoteETag = remEntry.ETag
+		if remEntry.ContentHash != "" {
+			entry.ContentHash = remEntry.ContentHash
+		}
 	}
 	if err := s.upsertBase(ctx, entry); err != nil {
 		return err
@@ -1253,6 +1319,14 @@ func (s *executionSession) executeSkipUnsyncProtected(ctx context.Context, act p
 }
 
 func (s *executionSession) executeDeleteLocal(ctx context.Context, act planner.Action) error {
+	if act.Local != nil && !act.IsDir {
+		if err := s.verifyLocalMatchesExpected(act.RelPath, act.Local); err != nil {
+			if errors.Is(err, errLocalVanished) {
+				return errLocalVanished
+			}
+			return fmt.Errorf("verify delete local %q: %w", act.RelPath, err)
+		}
+	}
 	diskPath, err := resolveExistingLocalPath(s.mapping.LocalRoot, act.RelPath)
 	if err == nil {
 		// Use non-recursive os.Remove so unexpected non-empty directories are never wiped silently.
@@ -1423,9 +1497,24 @@ func (s *executionSession) rollbackSwap() error {
 				rbErrs = append(rbErrs, fmt.Errorf("rollback mkdir %q: %w", rec.fromRel, err))
 				break
 			}
-			if err := os.Rename(toAbs, fromAbs); err != nil && !errors.Is(err, os.ErrNotExist) {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback local move %q -> %q: %w", rec.toRel, rec.fromRel, err))
+			skipRename := false
+			if dstInfo, dstErr := os.Lstat(fromAbs); dstErr == nil {
+				srcInfo, srcErr := os.Lstat(toAbs)
+				if errors.Is(srcErr, os.ErrNotExist) {
+					skipRename = true
+				} else if srcErr != nil || !os.SameFile(srcInfo, dstInfo) {
+					rbErrs = append(rbErrs, fmt.Errorf("rollback local move %q -> %q aborted: destination %q already exists", rec.toRel, rec.fromRel, rec.fromRel))
+					break
+				}
+			} else if !errors.Is(dstErr, os.ErrNotExist) {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback stat %q: %w", rec.fromRel, dstErr))
 				break
+			}
+			if !skipRename {
+				if err := os.Rename(toAbs, fromAbs); err != nil && !errors.Is(err, os.ErrNotExist) {
+					rbErrs = append(rbErrs, fmt.Errorf("rollback local move %q -> %q: %w", rec.toRel, rec.fromRel, err))
+					break
+				}
 			}
 		} else {
 			rbCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
@@ -1691,6 +1780,83 @@ func (s *executionSession) appendActivity(ctx context.Context, relPath, kind, me
 	return nil
 }
 
+func (s *executionSession) verifyLocalMatchesExpected(relPath string, expected *watcher.LocalEntry) error {
+	diskPath, err := resolveExistingLocalPath(s.mapping.LocalRoot, relPath)
+	if expected == nil {
+		if err == nil {
+			return errLocalVanished
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return errLocalVanished
+		}
+		return err
+	}
+	info, statErr := os.Lstat(diskPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return errLocalVanished
+		}
+		return statErr
+	}
+	if info.IsDir() || isSpecialOrSymlink(info.Mode()) {
+		return errLocalVanished
+	}
+	if info.Size() != expected.Size || toUnixNano(info.ModTime()) != toUnixNano(expected.ModTime) {
+		return errLocalVanished
+	}
+	if expected.LocalFileID != "" {
+		fid, fidErr := watcher.FileID(diskPath)
+		if fidErr != nil {
+			if errors.Is(fidErr, os.ErrNotExist) {
+				return errLocalVanished
+			}
+			return fidErr
+		}
+		if fid != expected.LocalFileID {
+			return errLocalVanished
+		}
+	}
+	return nil
+}
+
+func movedLocalChangedFromBase(base *state.Entry, local *watcher.LocalEntry) bool {
+	if base == nil || local == nil {
+		return false
+	}
+	if local.Size != base.Size || toUnixNano(local.ModTime) != base.LocalMtimeNS {
+		return true
+	}
+	if local.LocalFileID != "" && base.LocalFileID != "" && local.LocalFileID != base.LocalFileID {
+		return true
+	}
+	if local.ContentHash != "" && base.ContentHash != "" && local.ContentHash != base.ContentHash {
+		return true
+	}
+	return false
+}
+
+func movedRemoteChangedFromBase(base *state.Entry, remote *backend.RemoteEntry) bool {
+	if base == nil || remote == nil {
+		return false
+	}
+	if remote.Size != base.Size || toUnixNano(remote.ModTime) != base.RemoteMtimeNS {
+		return true
+	}
+	if remote.ETag != "" && base.RemoteETag != "" && remote.ETag != base.RemoteETag {
+		return true
+	}
+	if remote.ContentHash != "" && base.ContentHash != "" && remote.ContentHash != base.ContentHash {
+		return true
+	}
+	return false
+}
+
 func buildMovedBaseEntry(mappingID string, act planner.Action, now time.Time) state.Entry {
 	kind := state.EntryKindFile
 	if act.IsDir {
@@ -1705,7 +1871,9 @@ func buildMovedBaseEntry(mappingID string, act planner.Action, now time.Time) st
 	e.Kind = kind
 	e.SyncState = "synced"
 	e.UpdatedAt = now
-	if act.Local != nil {
+	preserveLocal := !act.IsDir && movedLocalChangedFromBase(act.Base, act.Local)
+	preserveRemote := !act.IsDir && movedRemoteChangedFromBase(act.Base, act.Remote)
+	if act.Local != nil && !preserveLocal {
 		e.LocalFileID = act.Local.LocalFileID
 		e.LocalMtimeNS = toUnixNano(act.Local.ModTime)
 		if !act.IsDir {
@@ -1717,11 +1885,11 @@ func buildMovedBaseEntry(mappingID string, act planner.Action, now time.Time) st
 			e.ContentHash = act.Local.ContentHash
 		}
 	}
-	if act.Remote != nil {
+	if act.Remote != nil && !preserveRemote {
 		e.RemoteID = act.Remote.RemoteID
 		e.RemoteMtimeNS = toUnixNano(act.Remote.ModTime)
 		e.RemoteETag = act.Remote.ETag
-		if e.ContentHash == "" && act.Remote.ContentHash != "" {
+		if e.ContentHash == "" && act.Remote.ContentHash != "" && !preserveLocal {
 			e.ContentHash = act.Remote.ContentHash
 		}
 	}
