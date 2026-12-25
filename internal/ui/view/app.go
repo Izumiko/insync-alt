@@ -114,8 +114,8 @@ func Run(ctx context.Context, opts Options) error {
 				mainWin.Update(func() {
 					vs.applySnapshot(next)
 					tc.sync(next)
+					flyout.Invalidate()
 				})
-				flyout.Invalidate()
 			})
 		}
 

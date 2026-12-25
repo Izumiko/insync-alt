@@ -387,6 +387,7 @@ func TestShellOverviewBannerAndActions(t *testing.T) {
 		mu         sync.Mutex
 		allowDial  bool
 		mappingSt  = "syncing"
+		mappingErr string
 		srv        *mockIPCServer
 		srvStarted = make(chan struct{}, 1)
 	)
@@ -407,6 +408,7 @@ func TestShellOverviewBannerAndActions(t *testing.T) {
 			s := startMockIPCServer(serverConn, func(req ipc.Request) (any, *ipc.RPCError) {
 				mu.Lock()
 				st := mappingSt
+				mErr := mappingErr
 				mu.Unlock()
 
 				switch req.Method {
@@ -439,6 +441,7 @@ func TestShellOverviewBannerAndActions(t *testing.T) {
 							RemoteRoot: "Docs",
 							Mode:       "two_way",
 							Status:     st,
+							LastError:  mErr,
 							CreatedAt:  now,
 							UpdatedAt:  now,
 						}},
@@ -561,6 +564,7 @@ func TestShellOverviewBannerAndActions(t *testing.T) {
 
 	mu.Lock()
 	mappingSt = "degraded"
+	mappingErr = "rate limited"
 	mu.Unlock()
 	beforeDegraded := postedCount.Load()
 	if err := s.notify(ipc.EventStateChanged, ipc.StateChangedEvent{
@@ -575,6 +579,9 @@ func TestShellOverviewBannerAndActions(t *testing.T) {
 		return postedCount.Load() > beforeDegraded && client.Snapshot().Status.State == "degraded"
 	})
 	tt.Frame()
+	if !strings.Contains(strings.Join(tt.Texts(), " "), "rate limited") {
+		t.Fatalf("expected mapping error text in overview; texts=%v", tt.Texts())
+	}
 
 	if err := tt.Click("Retry Errors"); err != nil {
 		t.Fatalf("click Retry Errors: %v", err)
@@ -591,6 +598,6 @@ func TestShellOverviewBannerAndActions(t *testing.T) {
 		t.Fatalf("UI unexpectedly sent daemon.shutdown")
 	}
 	if !strings.Contains(strings.Join(tt.Texts(), " "), "rate limited") {
-		t.Fatalf("expected mapping error text in overview; texts=%v", tt.Texts())
+		t.Fatalf("expected mapping error text in overview after Retry Errors; texts=%v", tt.Texts())
 	}
 }

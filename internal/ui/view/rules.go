@@ -161,6 +161,9 @@ func renderRulesTab(vs *viewState) {
 			ignoreLoadOK.Set(false)
 			return
 		}
+		if scope == "global" {
+			globalIgnoreLoaded = true
+		}
 		ignLoadSeq++
 		seq := ignLoadSeq
 		ignoreLoading.Set(true)
@@ -213,7 +216,6 @@ func renderRulesTab(vs *viewState) {
 			globalIgnoreLoaded = false
 		}
 		if curState.connected && !globalIgnoreLoaded && ignoreScopeIdx.Peek() == 0 {
-			globalIgnoreLoaded = true
 			loadIgnore(c, "global")
 		}
 		if len(snap.Mappings) == 0 {
@@ -227,7 +229,6 @@ func renderRulesTab(vs *viewState) {
 			if ignoreScopeIdx.Peek() == 1 {
 				ignoreScopeIdx.Set(0)
 				if curState.connected {
-					globalIgnoreLoaded = true
 					loadIgnore(c, "global")
 				}
 			}

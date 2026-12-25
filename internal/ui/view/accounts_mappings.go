@@ -575,6 +575,9 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 							}
 							c.Post(func() {
 								if !isCurrentDialog() {
+									if err != nil {
+										vs.setError(err.Error())
+									}
 									return
 								}
 								working.Set(false)
@@ -658,7 +661,9 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 									})
 									c.Post(func() {
 										if !isCurrentDialog() {
-											if err == nil {
+											if err != nil {
+												vs.setError(err.Error())
+											} else {
 												vs.setInfo("Account authorized.")
 											}
 											return
@@ -771,7 +776,9 @@ func renderAccountDialog(vs *viewState, modal *ui.Signal[*accountModalReq]) {
 							}
 							c.Post(func() {
 								if !isCurrentDialog() {
-									if err == nil {
+									if err != nil {
+										vs.setError(err.Error())
+									} else {
 										vs.setInfo("WebDAV account saved.")
 									}
 									return
@@ -1090,12 +1097,12 @@ func renderMappingDialog(vs *viewState, modal *ui.Signal[*mappingModalReq]) {
 					}
 					c.Post(func() {
 						if !isCurrentDialog() {
-							if err == nil {
-								if req.edit {
-									vs.setInfo("Mapping updated.")
-								} else {
-									vs.setInfo("Mapping created.")
-								}
+							if err != nil {
+								vs.setError(err.Error())
+							} else if req.edit {
+								vs.setInfo("Mapping updated.")
+							} else {
+								vs.setInfo("Mapping created.")
 							}
 							return
 						}

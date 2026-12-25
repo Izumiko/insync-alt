@@ -811,6 +811,28 @@ func TestConflictsTab_BackupKeepRemoteGuardBatchAndPolicies(t *testing.T) {
 		t.Fatalf("expected parsed and raw conflict meta; texts=%v", h.tt.Texts())
 	}
 
+	// Conflict Center rows must render mappingLabel(snap, m), not just bare account display name.
+	// Each label appears once in Conflict Policy and once in Conflict Center.
+	texts := h.tt.Texts()
+	countText := func(target string) int {
+		n := 0
+		for _, s := range texts {
+			if s == target {
+				n++
+			}
+		}
+		return n
+	}
+	if got := countText("DAV (/two → Two)"); got < 2 {
+		t.Fatalf("expected DAV (/two → Two) in both Conflict Policy and Conflict Center (count=%d); texts=%v", got, texts)
+	}
+	if got := countText("DAV (/bak → Bak)"); got < 2 {
+		t.Fatalf("expected DAV (/bak → Bak) in both Conflict Policy and Conflict Center (count=%d); texts=%v", got, texts)
+	}
+	if slices.Contains(texts, "DAV") {
+		t.Fatalf("expected mappingLabel instead of bare account name DAV in conflict row; texts=%v", texts)
+	}
+
 	// Per-row Keep Remote on backup mapping must be disabled; on two_way must be enabled.
 	bakBtn, ok := h.tt.AccessByRole(ui.RoleButton, "Keep Remote c-bak")
 	if !ok || !bakBtn.Disabled {
@@ -1692,6 +1714,384 @@ func TestRulesTab_SwitchMappingTreeErrorAndDeleteDuringInitialLoad(t *testing.T)
 		t.Fatalf("untracked signal reads: %v", u)
 	}
 	if ow := tt2.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("owned writes detected: %v", ow)
+	}
+}
+
+func TestDialogs_ClosedDialogSurfacesAsyncRPCErrors(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var (
+		mu             sync.Mutex
+		failStartOAuth bool
+	)
+	startEntered := make(chan struct{}, 1)
+	startRelease := make(chan struct{})
+	compEntered := make(chan struct{}, 1)
+	compRelease := make(chan struct{})
+	davEntered := make(chan struct{}, 1)
+	davRelease := make(chan struct{})
+	mapEntered := make(chan struct{}, 1)
+	mapRelease := make(chan struct{})
+
+	h := newViewTestHarness(t, TabAccounts, Options{}, func(req ipc.Request) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle", AccountCount: 1}, nil
+		case ipc.MethodAccountList:
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+				ID: "acc-1", Provider: "onedrive", DisplayName: "OD", Status: "active", CreatedAt: now, UpdatedAt: now,
+			}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		case ipc.MethodAccountStartOAuth:
+			mu.Lock()
+			shouldFail := failStartOAuth
+			mu.Unlock()
+			if shouldFail {
+				select {
+				case startEntered <- struct{}{}:
+				default:
+				}
+				<-startRelease
+				return nil, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "start oauth failed"}
+			}
+			return ipc.StartOAuthResult{
+				SessionID: "sess-err",
+				AccountID: "acc-new",
+				Mode:      "manual",
+				AuthURL:   "https://accounts.example.com/auth",
+			}, nil
+		case ipc.MethodAccountCompleteOAuth:
+			select {
+			case compEntered <- struct{}{}:
+			default:
+			}
+			<-compRelease
+			return nil, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "complete oauth failed"}
+		case ipc.MethodAccountAddWebDAV:
+			select {
+			case davEntered <- struct{}{}:
+			default:
+			}
+			<-davRelease
+			return nil, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "webdav save failed"}
+		case ipc.MethodMappingCreate:
+			select {
+			case mapEntered <- struct{}{}:
+			default:
+			}
+			<-mapRelease
+			return nil, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "mapping create failed"}
+		default:
+			return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+		}
+	})
+
+	// 1. StartOAuth error after closing dialog.
+	mu.Lock()
+	failStartOAuth = true
+	mu.Unlock()
+	if err := h.tt.Click("Add Account"); err != nil {
+		t.Fatalf("open Add Account for StartOAuth: %v", err)
+	}
+	if err := h.tt.Click("Start Authorization"); err != nil {
+		t.Fatalf("click Start Authorization: %v", err)
+	}
+	waitSignal(t, startEntered, "StartOAuth entered")
+	if err := h.tt.Click("Cancel"); err != nil {
+		t.Fatalf("cancel StartOAuth dialog: %v", err)
+	}
+	close(startRelease)
+	waitUntil(t, 2*time.Second, "StartOAuth error surfaced in banner", func() bool {
+		h.tt.Frame()
+		return strings.Contains(h.vs.bannerErr.Peek(), "start oauth failed") && h.tt.HasText("start oauth failed")
+	})
+
+	// 2. CompleteOAuth error after closing dialog.
+	mu.Lock()
+	failStartOAuth = false
+	mu.Unlock()
+	if err := h.tt.Click("Add Account"); err != nil {
+		t.Fatalf("open Add Account for CompleteOAuth: %v", err)
+	}
+	if err := h.tt.Click("Start Authorization"); err != nil {
+		t.Fatalf("click Start Authorization: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "oauth session ready", func() bool {
+		h.tt.Frame()
+		return h.tt.HasText("Open in Browser")
+	})
+	h.fillInput("Callback URL or Code", "code-123")
+	if err := h.tt.Click("Complete Authorization"); err != nil {
+		t.Fatalf("click Complete Authorization: %v", err)
+	}
+	waitSignal(t, compEntered, "CompleteOAuth entered")
+	if err := h.tt.Click("Cancel"); err != nil {
+		t.Fatalf("cancel CompleteOAuth dialog: %v", err)
+	}
+	close(compRelease)
+	waitUntil(t, 2*time.Second, "CompleteOAuth error surfaced in banner", func() bool {
+		h.tt.Frame()
+		return strings.Contains(h.vs.bannerErr.Peek(), "complete oauth failed") && h.tt.HasText("complete oauth failed")
+	})
+
+	// 3. AddWebDAV error after closing dialog.
+	if err := h.tt.Click("Add Account"); err != nil {
+		t.Fatalf("open Add Account for WebDAV: %v", err)
+	}
+	h.selectOption("Provider", "webdav")
+	h.fillInput("Server URL", "https://dav.example.com")
+	if err := h.tt.Click("Save Account"); err != nil {
+		t.Fatalf("click Save Account: %v", err)
+	}
+	waitSignal(t, davEntered, "AddWebDAV entered")
+	if err := h.tt.Click("Cancel"); err != nil {
+		t.Fatalf("cancel WebDAV dialog: %v", err)
+	}
+	close(davRelease)
+	waitUntil(t, 2*time.Second, "AddWebDAV error surfaced in banner", func() bool {
+		h.tt.Frame()
+		return strings.Contains(h.vs.bannerErr.Peek(), "webdav save failed") && h.tt.HasText("webdav save failed")
+	})
+
+	// 4. CreateMapping error after closing dialog.
+	if err := h.tt.Click("New Mapping"); err != nil {
+		t.Fatalf("open New Mapping: %v", err)
+	}
+	h.fillInput("Local Directory", "/err-map")
+	if err := h.tt.Click("Create Mapping"); err != nil {
+		t.Fatalf("click Create Mapping: %v", err)
+	}
+	waitSignal(t, mapEntered, "CreateMapping entered")
+	if err := h.tt.Click("Cancel"); err != nil {
+		t.Fatalf("cancel mapping dialog: %v", err)
+	}
+	close(mapRelease)
+	waitUntil(t, 2*time.Second, "CreateMapping error surfaced in banner", func() bool {
+		h.tt.Frame()
+		return strings.Contains(h.vs.bannerErr.Peek(), "mapping create failed") && h.tt.HasText("mapping create failed")
+	})
+
+	h.assertCleanGraph()
+}
+
+func TestRulesTab_ReconnectOnSelectedMappingKeepsGlobalEditsAfterSwitch(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	var (
+		mu             sync.Mutex
+		allowDial      = true
+		mappings       = []ipc.MappingInfo{{ID: "map-1", AccountID: "acc-1", LocalRoot: "/one", RemoteRoot: "One", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now}}
+		ignoreByScope  = map[string][]string{"global": {"*.tmp"}, "map-1": {"build/"}}
+		globalGets     int
+		mappingGets    int
+		srv            *mockIPCServer
+		srvStarted     = make(chan struct{}, 2)
+	)
+
+	client := ipcclient.New(ipcclient.Options{
+		Endpoint:      "pipe://test-rules-reconnect-global",
+		NoAutostart:   true,
+		ReconnectBase: 5 * time.Second,
+		ReconnectMax:  5 * time.Second,
+		Dial: func(ctx context.Context, endpoint string) (*ipc.Client, error) {
+			mu.Lock()
+			ok := allowDial
+			mu.Unlock()
+			if !ok {
+				return nil, ipcclient.ErrDisconnected
+			}
+			clientConn, serverConn := net.Pipe()
+			s := startMockIPCServer(serverConn, func(req ipc.Request) (any, *ipc.RPCError) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch req.Method {
+				case ipc.MethodDaemonSubscribe:
+					return ipc.SubscribeResult{Subscribed: true}, nil
+				case ipc.MethodDaemonStatus:
+					return ipc.DaemonStatusResult{State: "idle", AccountCount: 1, MappingCount: len(mappings)}, nil
+				case ipc.MethodAccountList:
+					return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{
+						ID: "acc-1", Provider: "dropbox", DisplayName: "DB", Status: "active", CreatedAt: now, UpdatedAt: now,
+					}}}, nil
+				case ipc.MethodMappingList:
+					return ipc.MappingListResult{Mappings: slices.Clone(mappings)}, nil
+				case ipc.MethodConflictList:
+					return ipc.ConflictListResult{}, nil
+				case ipc.MethodActivityList:
+					return ipc.ActivityListResult{}, nil
+				case ipc.MethodRemoteListTree:
+					return ipc.RemoteListTreeResult{}, nil
+				case ipc.MethodSelectiveSyncGet:
+					var p ipc.SelectiveSyncGetParams
+					_ = json.Unmarshal(req.Params, &p)
+					return ipc.SelectiveSyncGetResult{MappingID: p.MappingID}, nil
+				case ipc.MethodIgnoreGet:
+					var p ipc.IgnoreGetParams
+					_ = json.Unmarshal(req.Params, &p)
+					if p.Scope == "global" {
+						globalGets++
+					} else {
+						mappingGets++
+					}
+					return ipc.IgnoreGetResult{Scope: p.Scope, Patterns: slices.Clone(ignoreByScope[p.Scope])}, nil
+				default:
+					return nil, &ipc.RPCError{Code: ipc.CodeMethodNotFound, Message: req.Method}
+				}
+			})
+			mu.Lock()
+			srv = s
+			mu.Unlock()
+			select {
+			case srvStarted <- struct{}{}:
+			default:
+			}
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	if err := client.Start(context.Background()); err != nil {
+		t.Fatalf("client.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		s := srv
+		mu.Unlock()
+		if s != nil {
+			s.close()
+		}
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	vs := newViewState(client, Options{Client: client, Version: "0.1.0"})
+	vs.activeTab.Set(TabRules)
+	var uiCtx *ui.Context
+	root := mainView(vs)
+	tt := ui.NewTester(func() {
+		uiCtx = ui.Current()
+		root()
+	}, 1080, 760)
+	t.Cleanup(tt.Close)
+	unsub := client.Subscribe(func(snap ipcclient.Snapshot) {
+		uiCtx.Post(func() { vs.applySnapshot(snap) })
+	})
+	t.Cleanup(unsub)
+
+	waitSignal(t, srvStarted, "initial rules mock server connected")
+	waitUntil(t, 2*time.Second, "initial global ignore loaded", func() bool {
+		tt.Frame()
+		node, ok := tt.AccessByRole(ui.RoleTextField, "Ignore Patterns")
+		return ok && node.Value == "*.tmp"
+	})
+
+	// Switch to Selected Mapping.
+	if err := tt.Click("Selected Mapping"); err != nil {
+		t.Fatalf("switch to Selected Mapping: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "mapping ignore loaded", func() bool {
+		tt.Frame()
+		node, ok := tt.AccessByRole(ui.RoleTextField, "Ignore Patterns")
+		return ok && node.Value == "build/"
+	})
+
+	// Disconnect while on Selected Mapping.
+	mu.Lock()
+	allowDial = false
+	firstSrv := srv
+	srv = nil
+	prevMappingGets := mappingGets
+	mu.Unlock()
+	firstSrv.close()
+	waitUntil(t, 2*time.Second, "client disconnected", func() bool {
+		tt.Frame()
+		return !client.Connected() && !vs.snapshot.Peek().Connected
+	})
+
+	// Reconnect while still on Selected Mapping.
+	mu.Lock()
+	allowDial = true
+	mu.Unlock()
+	if err := tt.Click("Reconnect"); err != nil {
+		t.Fatalf("click Reconnect: %v", err)
+	}
+	waitSignal(t, srvStarted, "reconnected rules mock server")
+	waitUntil(t, 2*time.Second, "reconnected and mapping ignore reloaded", func() bool {
+		tt.Frame()
+		mu.Lock()
+		mg := mappingGets
+		mu.Unlock()
+		return vs.snapshot.Peek().Connected && mg > prevMappingGets
+	})
+
+	// Switch back to Global and wait for global ignore to load.
+	mu.Lock()
+	prevGlobalGets := globalGets
+	mu.Unlock()
+	if err := tt.Click("Global"); err != nil {
+		t.Fatalf("switch back to Global: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "global ignore reloaded on switch", func() bool {
+		tt.Frame()
+		mu.Lock()
+		gg := globalGets
+		mu.Unlock()
+		node, ok := tt.AccessByRole(ui.RoleTextField, "Ignore Patterns")
+		return gg == prevGlobalGets+1 && ok && node.Value == "*.tmp"
+	})
+
+	// Edit Global ignore rules without saving.
+	node, ok := tt.AccessByRole(ui.RoleTextField, "Ignore Patterns")
+	if !ok {
+		t.Fatalf("Ignore Patterns field not found")
+	}
+	b := node.Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	tt.Type("*.unsaved\nkeep-me/")
+	tt.Frame()
+	if !tt.HasText("Unsaved changes") {
+		t.Fatalf("expected Unsaved changes badge after editing global ignore; texts=%v", tt.Texts())
+	}
+
+	// Trigger a snapshot change (new mapping added) that re-runs ui.WatchFunc.
+	mu.Lock()
+	mappings = append(mappings, ipc.MappingInfo{
+		ID: "map-2", AccountID: "acc-1", LocalRoot: "/two", RemoteRoot: "Two", Mode: "two_way", Status: "idle", CreatedAt: now, UpdatedAt: now,
+	})
+	mu.Unlock()
+	if err := client.Refresh(context.Background()); err != nil {
+		t.Fatalf("client.Refresh: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "snapshot updated with second mapping", func() bool {
+		tt.Frame()
+		return len(vs.snapshot.Peek().Mappings) == 2
+	})
+	tt.Frame()
+
+	mu.Lock()
+	finalGlobalGets := globalGets
+	mu.Unlock()
+	if finalGlobalGets != prevGlobalGets+1 {
+		t.Fatalf("global ignore unexpectedly reloaded after snapshot change: got %d calls, want %d", finalGlobalGets, prevGlobalGets+1)
+	}
+	node, ok = tt.AccessByRole(ui.RoleTextField, "Ignore Patterns")
+	if !ok || node.Value != "*.unsaved\nkeep-me/" {
+		t.Fatalf("unsaved global ignore edits were wiped: value=%q ok=%v", node.Value, ok)
+	}
+	if !tt.HasText("Unsaved changes") {
+		t.Fatalf("expected Unsaved changes badge preserved; texts=%v", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
 		t.Fatalf("owned writes detected: %v", ow)
 	}
 }

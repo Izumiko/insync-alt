@@ -392,7 +392,7 @@ func renderConflictRow(vs *viewState, item ipc.ConflictInfo, selected *ui.Set[st
 			ui.Text(func() string {
 				snap := vs.snapshot.Get()
 				if m, ok := findMapping(snap, item.MappingID); ok {
-					return accountDisplayName(snap, m.AccountID)
+					return mappingLabel(snap, m)
 				}
 				return item.MappingID
 			}).Style(smallMutedStyle)
