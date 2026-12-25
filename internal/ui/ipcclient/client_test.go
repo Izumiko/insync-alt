@@ -713,3 +713,269 @@ func TestContextCancelDisconnectsCleanly(t *testing.T) {
 		t.Fatalf("Close after cancel failed: %v", err)
 	}
 }
+
+func TestOutOfOrderNotificationsDropped(t *testing.T) {
+	c := New(Options{Endpoint: "order-test", NoAutostart: true})
+	var mu sync.Mutex
+	var got []Snapshot
+	unsub := c.Subscribe(func(s Snapshot) {
+		mu.Lock()
+		got = append(got, s)
+		mu.Unlock()
+	})
+	defer unsub()
+
+	newer := Snapshot{Connected: false, LastError: "closed"}
+	stale := Snapshot{Connected: true, LastError: ""}
+	latest := Snapshot{Connected: true, Status: ipc.DaemonStatusResult{Version: "v2"}}
+
+	c.notify(2, newer)
+	c.notify(1, stale)
+	c.notify(2, stale)
+	c.notify(3, latest)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("expected 2 delivered snapshots (seq 2 and 3), got %d: %+v", len(got), got)
+	}
+	if got[0].Connected || got[0].LastError != "closed" {
+		t.Fatalf("expected first snapshot seq=2 closed, got %+v", got[0])
+	}
+	if !got[1].Connected || got[1].Status.Version != "v2" {
+		t.Fatalf("expected second snapshot seq=3 v2, got %+v", got[1])
+	}
+}
+
+func TestRefreshBuffersAndReplaysConcurrentEvents(t *testing.T) {
+	var refreshPhase atomic.Int32
+	refreshAcctEntered := make(chan struct{}, 4)
+	releaseRefreshAcct := make(chan struct{})
+	failRefreshEntered := make(chan struct{}, 4)
+	releaseFailRefresh := make(chan struct{})
+
+	clientConn, serverConn := net.Pipe()
+	srv := startMockConnServer(serverConn, func(req ipc.Request, _ *ipc.Codec) (any, *ipc.RPCError) {
+		switch req.Method {
+		case ipc.MethodDaemonSubscribe:
+			return ipc.SubscribeResult{Subscribed: true}, nil
+		case ipc.MethodDaemonStatus:
+			return ipc.DaemonStatusResult{State: "idle"}, nil
+		case ipc.MethodAccountList:
+			switch refreshPhase.Load() {
+			case 1:
+				refreshAcctEntered <- struct{}{}
+				<-releaseRefreshAcct
+			case 2:
+				failRefreshEntered <- struct{}{}
+				<-releaseFailRefresh
+				return nil, &ipc.RPCError{Code: ipc.CodeInternalError, Message: "refresh boom"}
+			}
+			return ipc.AccountListResult{Accounts: []ipc.AccountInfo{{ID: "a1", Status: "active"}}}, nil
+		case ipc.MethodMappingList:
+			return ipc.MappingListResult{
+				Mappings: []ipc.MappingInfo{{ID: "m1", AccountID: "a1", Status: "idle"}},
+			}, nil
+		case ipc.MethodConflictList:
+			return ipc.ConflictListResult{}, nil
+		case ipc.MethodActivityList:
+			return ipc.ActivityListResult{}, nil
+		default:
+			return struct{}{}, nil
+		}
+	})
+	defer srv.close()
+
+	c := New(Options{
+		Endpoint:    "refresh-buffer-test",
+		NoAutostart: true,
+		Dial: func(ctx context.Context, _ string) (*ipc.Client, error) {
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	ctx := context.Background()
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	// Phase 1: successful Refresh must preserve events emitted mid-refresh.
+	refreshPhase.Store(1)
+	refreshErr := make(chan error, 1)
+	go func() {
+		refreshErr <- c.Refresh(ctx)
+	}()
+
+	select {
+	case <-refreshAcctEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Refresh account.list")
+	}
+
+	if err := srv.notify(ipc.EventStateChanged, ipc.StateChangedEvent{MappingID: "m1", State: "syncing"}); err != nil {
+		t.Fatalf("notify state_changed failed: %v", err)
+	}
+	if err := srv.notify(ipc.EventTransferProgress, ipc.TransferProgressEvent{
+		MappingID: "m1",
+		Transfers: []ipc.TransferProgressItem{
+			{MappingID: "m1", RelPath: "a.bin", Direction: "upload", BytesTransferred: 42, TotalBytes: 100},
+		},
+	}); err != nil {
+		t.Fatalf("notify transfer_progress failed: %v", err)
+	}
+	if err := srv.notify(ipc.EventConflictDetected, ipc.ConflictEvent{
+		MappingID: "m1",
+		Conflict:  ipc.ConflictInfo{ID: "c-mid", MappingID: "m1", RelPath: "c.txt", Status: "pending"},
+	}); err != nil {
+		t.Fatalf("notify conflict_detected failed: %v", err)
+	}
+	if err := srv.notify(ipc.EventActivityAdded, ipc.ActivityAddedEvent{
+		MappingID: "m1",
+		Activity:  ipc.ActivityInfo{ID: 99, MappingID: "m1", Kind: "upload", Message: "mid-refresh"},
+	}); err != nil {
+		t.Fatalf("notify activity_added failed: %v", err)
+	}
+
+	// Wait until runPump has buffered all 4 events before releasing Refresh.
+	waitFor(t, 2*time.Second, "4 buffered events during Refresh", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.pump != nil && len(c.pump.buffered) == 4
+	})
+	close(releaseRefreshAcct)
+
+	if err := <-refreshErr; err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+
+	snap := c.Snapshot()
+	if len(snap.Mappings) != 1 || snap.Mappings[0].Status != "syncing" || snap.Status.State != "syncing" {
+		t.Fatalf("expected replayed syncing state, got mappings=%+v status=%+v", snap.Mappings, snap.Status)
+	}
+	if len(snap.ActiveTransfers) != 1 || snap.ActiveTransfers[0].BytesTransferred != 42 {
+		t.Fatalf("expected replayed transfer progress, got %+v", snap.ActiveTransfers)
+	}
+	if snap.PendingConflictCount() != 1 || snap.Conflicts[0].ID != "c-mid" {
+		t.Fatalf("expected replayed conflict c-mid, got %+v", snap.Conflicts)
+	}
+	if len(snap.Activities) != 1 || snap.Activities[0].ID != 99 {
+		t.Fatalf("expected replayed activity 99, got %+v", snap.Activities)
+	}
+
+	// Phase 2: failed Refresh must replay buffered events and restore live mode.
+	refreshPhase.Store(2)
+	failErr := make(chan error, 1)
+	go func() {
+		failErr <- c.Refresh(ctx)
+	}()
+
+	select {
+	case <-failRefreshEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for failing Refresh account.list")
+	}
+
+	if err := srv.notify(ipc.EventActivityAdded, ipc.ActivityAddedEvent{
+		MappingID: "m1",
+		Activity:  ipc.ActivityInfo{ID: 100, MappingID: "m1", Kind: "info", Message: "during-failed-refresh"},
+	}); err != nil {
+		t.Fatalf("notify activity 100 failed: %v", err)
+	}
+	waitFor(t, 2*time.Second, "buffered event during failed Refresh", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.pump != nil && len(c.pump.buffered) == 1
+	})
+	close(releaseFailRefresh)
+
+	if err := <-failErr; err == nil {
+		t.Fatal("expected error from failing Refresh")
+	}
+	waitFor(t, 2*time.Second, "activity 100 replayed after failed Refresh", func() bool {
+		acts := c.Snapshot().Activities
+		return len(acts) >= 1 && acts[0].ID == 100
+	})
+
+	// Confirm live mode was restored after failed Refresh.
+	if err := srv.notify(ipc.EventActivityAdded, ipc.ActivityAddedEvent{
+		MappingID: "m1",
+		Activity:  ipc.ActivityInfo{ID: 101, MappingID: "m1", Kind: "info", Message: "after-failed-refresh"},
+	}); err != nil {
+		t.Fatalf("notify activity 101 failed: %v", err)
+	}
+	waitFor(t, 2*time.Second, "live activity 101 after failed Refresh", func() bool {
+		acts := c.Snapshot().Activities
+		return len(acts) >= 1 && acts[0].ID == 101
+	})
+}
+
+func TestConcurrentStartCloseNoRace(t *testing.T) {
+	for i := 0; i < 40; i++ {
+		var srvMu sync.Mutex
+		var srv *mockConnServer
+
+		c := New(Options{
+			Endpoint:      "race-start-close",
+			NoAutostart:   true,
+			ReconnectBase: 10 * time.Millisecond,
+			ReconnectMax:  20 * time.Millisecond,
+			Dial: func(ctx context.Context, _ string) (*ipc.Client, error) {
+				if i%3 == 0 {
+					time.Sleep(time.Duration(i%5) * time.Millisecond)
+				}
+				clientConn, serverConn := net.Pipe()
+				s := startMockConnServer(serverConn, func(req ipc.Request, _ *ipc.Codec) (any, *ipc.RPCError) {
+					switch req.Method {
+					case ipc.MethodDaemonSubscribe:
+						return ipc.SubscribeResult{Subscribed: true}, nil
+					case ipc.MethodDaemonStatus:
+						if i%3 == 1 {
+							time.Sleep(time.Millisecond)
+						}
+						return ipc.DaemonStatusResult{State: "idle"}, nil
+					case ipc.MethodAccountList:
+						return ipc.AccountListResult{}, nil
+					case ipc.MethodMappingList:
+						return ipc.MappingListResult{}, nil
+					case ipc.MethodConflictList:
+						return ipc.ConflictListResult{}, nil
+					case ipc.MethodActivityList:
+						return ipc.ActivityListResult{}, nil
+					default:
+						return struct{}{}, nil
+					}
+				})
+				srvMu.Lock()
+				srv = s
+				srvMu.Unlock()
+				return ipc.NewClient(clientConn), nil
+			},
+		})
+
+		startDone := make(chan struct{})
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(startDone)
+			_ = c.Start(context.Background())
+		}()
+		go func() {
+			defer close(closeDone)
+			if i%4 == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			_ = c.Close()
+		}()
+
+		<-startDone
+		<-closeDone
+		if c.Connected() {
+			t.Fatalf("iteration %d: expected Connected=false after concurrent Start/Close", i)
+		}
+		srvMu.Lock()
+		s := srv
+		srvMu.Unlock()
+		if s != nil {
+			s.close()
+		}
+	}
+}

@@ -30,12 +30,10 @@ type Options struct {
 }
 
 type streamPump struct {
-	conn *ipc.Client
-	done chan struct{}
-
-	mu       sync.Mutex
-	live     bool
-	buffered []ipc.Notification
+	conn     *ipc.Client
+	done     chan struct{}
+	live     bool               // guarded by Client.mu
+	buffered []ipc.Notification // guarded by Client.mu
 }
 
 // Client maintains a reconnecting, event-buffered local IPC session to syncd.
@@ -43,8 +41,10 @@ type Client struct {
 	opts        Options
 	reconnectCh chan struct{}
 
-	notifyMu sync.Mutex
-	wg       sync.WaitGroup
+	notifyMu        sync.Mutex
+	lastNotifiedSeq uint64 // guarded by notifyMu
+	refreshMu       sync.Mutex
+	wg              sync.WaitGroup
 
 	mu           sync.Mutex
 	endpoint     string
@@ -53,7 +53,9 @@ type Client struct {
 	lifeCancel   context.CancelFunc
 	conn         *ipc.Client
 	inFlightConn *ipc.Client
+	pump         *streamPump
 	snap         Snapshot
+	snapSeq      uint64 // guarded by mu
 	nextSubID    uint64
 	subs         map[uint64]func(Snapshot)
 }
@@ -119,10 +121,10 @@ func (c *Client) Start(ctx context.Context) error {
 	c.lifeCancel = lifeCancel
 	c.snap.Connecting = true
 	c.snap.UpdatedAt = time.Now().UTC()
-	connectingSnap := c.snap.Clone()
+	connectingSeq, connectingSnap := c.snapshotLocked()
 	c.mu.Unlock()
 
-	c.notify(connectingSnap)
+	c.notify(connectingSeq, connectingSnap)
 
 	conn, err := c.dialOnce(lifeCtx)
 	if err != nil && !c.opts.NoAutostart && lifeCtx.Err() == nil {
@@ -137,7 +139,18 @@ func (c *Client) Start(ctx context.Context) error {
 		c.setDisconnected(err.Error())
 	}
 
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		if pump != nil {
+			_ = pump.conn.Close()
+			<-pump.done
+		}
+		return nil
+	}
 	c.wg.Add(1)
+	c.mu.Unlock()
+
 	go c.supervise(lifeCtx, pump)
 	return nil
 }
@@ -157,10 +170,11 @@ func (c *Client) Close() error {
 	inFlight := c.inFlightConn
 	c.conn = nil
 	c.inFlightConn = nil
+	c.pump = nil
 	c.snap.Connected = false
 	c.snap.Connecting = false
 	c.snap.UpdatedAt = time.Now().UTC()
-	snapClone := c.snap.Clone()
+	closeSeq, snapClone := c.snapshotLocked()
 	c.mu.Unlock()
 
 	if cancel != nil {
@@ -175,7 +189,7 @@ func (c *Client) Close() error {
 		closeErr = errors.Join(closeErr, inFlight.Close())
 	}
 	c.wg.Wait()
-	c.notify(snapClone)
+	c.notify(closeSeq, snapClone)
 	return closeErr
 }
 
@@ -229,36 +243,61 @@ func (c *Client) TriggerReconnect() {
 	}
 }
 
-// Refresh re-reads the full daemon state snapshot over the active connection.
+// Refresh re-reads the full daemon state snapshot over the active connection while
+// buffering and replaying concurrent live notifications so events are not clobbered.
 func (c *Client) Refresh(ctx context.Context) error {
+	seq, snap, ok, err := c.refreshOnce(ctx)
+	if ok {
+		c.notify(seq, snap)
+	}
+	return err
+}
+
+func (c *Client) refreshOnce(ctx context.Context) (uint64, Snapshot, bool, error) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
 	c.mu.Lock()
 	conn := c.conn
-	if conn == nil || c.closed {
+	pump := c.pump
+	if conn == nil || pump == nil || c.closed {
 		c.mu.Unlock()
-		return ErrDisconnected
+		return 0, Snapshot{}, false, ErrDisconnected
 	}
+	pump.live = false
 	c.mu.Unlock()
 
 	fresh, err := c.fetchHydrationSnapshot(ctx, conn)
 	if err != nil {
-		return err
+		c.mu.Lock()
+		if c.pump != pump || c.closed {
+			c.mu.Unlock()
+			return 0, Snapshot{}, false, err
+		}
+		changed := c.replayAndGoLiveLocked(pump, &c.snap)
+		var seq uint64
+		var snapClone Snapshot
+		if changed {
+			seq, snapClone = c.snapshotLocked()
+		}
+		c.mu.Unlock()
+		return seq, snapClone, changed, err
 	}
 
 	c.mu.Lock()
-	if c.conn != conn || c.closed {
+	if c.conn != conn || c.pump != pump || c.closed {
 		c.mu.Unlock()
-		return ErrDisconnected
+		return 0, Snapshot{}, false, ErrDisconnected
 	}
+	c.replayAndGoLiveLocked(pump, &fresh)
 	fresh.Connected = true
 	fresh.Connecting = false
 	fresh.LastError = ""
 	fresh.UpdatedAt = time.Now().UTC()
 	c.snap = fresh
-	snapClone := c.snap.Clone()
+	seq, snapClone := c.snapshotLocked()
 	c.mu.Unlock()
-
-	c.notify(snapClone)
-	return nil
+	return seq, snapClone, true, nil
 }
 
 // Call invokes a JSON-RPC method on the currently attached connection.
@@ -372,59 +411,59 @@ func (c *Client) hydrateAndAttach(ctx context.Context, conn *ipc.Client) (*strea
 		return nil, context.Canceled
 	}
 
-	pump.mu.Lock()
-	for _, notif := range pump.buffered {
-		applyNotification(&base, notif, c.opts.ActivityLimit)
-	}
-	pump.buffered = nil
-	pump.live = true
-	pump.mu.Unlock()
+	c.replayAndGoLiveLocked(pump, &base)
 
 	base.Connected = true
 	base.Connecting = false
 	base.LastError = ""
 	base.UpdatedAt = time.Now().UTC()
 	c.conn = conn
+	c.pump = pump
 	if c.inFlightConn == conn {
 		c.inFlightConn = nil
 	}
 	c.snap = base
-	snapClone := c.snap.Clone()
+	seq, snapClone := c.snapshotLocked()
 	c.mu.Unlock()
 
-	c.notify(snapClone)
+	c.notify(seq, snapClone)
 	return pump, nil
+}
+
+func (c *Client) replayAndGoLiveLocked(pump *streamPump, target *Snapshot) bool {
+	changed := false
+	for _, notif := range pump.buffered {
+		if applyNotification(target, notif, c.opts.ActivityLimit) {
+			changed = true
+		}
+	}
+	pump.buffered = nil
+	pump.live = true
+	return changed
 }
 
 func (c *Client) runPump(pump *streamPump) {
 	defer close(pump.done)
 	for notif := range pump.conn.Events() {
-		pump.mu.Lock()
-		if !pump.live {
-			pump.buffered = append(pump.buffered, notif)
-			pump.mu.Unlock()
+		c.mu.Lock()
+		if c.closed || (c.conn != pump.conn && c.inFlightConn != pump.conn) {
+			c.mu.Unlock()
 			continue
 		}
-		pump.mu.Unlock()
-
-		c.handleLiveNotification(pump.conn, notif)
-	}
-}
-
-func (c *Client) handleLiveNotification(conn *ipc.Client, notif ipc.Notification) {
-	c.mu.Lock()
-	if c.closed || c.conn != conn {
+		if !pump.live {
+			pump.buffered = append(pump.buffered, notif)
+			c.mu.Unlock()
+			continue
+		}
+		if !applyNotification(&c.snap, notif, c.opts.ActivityLimit) {
+			c.mu.Unlock()
+			continue
+		}
+		seq, snapClone := c.snapshotLocked()
 		c.mu.Unlock()
-		return
-	}
-	if !applyNotification(&c.snap, notif, c.opts.ActivityLimit) {
-		c.mu.Unlock()
-		return
-	}
-	snapClone := c.snap.Clone()
-	c.mu.Unlock()
 
-	c.notify(snapClone)
+		c.notify(seq, snapClone)
+	}
 }
 
 func (c *Client) fetchHydrationSnapshot(ctx context.Context, conn *ipc.Client) (Snapshot, error) {
@@ -541,15 +580,16 @@ func (c *Client) handleDisconnect(conn *ipc.Client) {
 		return
 	}
 	c.conn = nil
+	c.pump = nil
 	c.snap.Connected = false
 	c.snap.Connecting = false
 	c.snap.LastError = ErrDisconnected.Error()
 	c.snap.UpdatedAt = time.Now().UTC()
-	snapClone := c.snap.Clone()
+	seq, snapClone := c.snapshotLocked()
 	c.mu.Unlock()
 
 	_ = conn.Close()
-	c.notify(snapClone)
+	c.notify(seq, snapClone)
 }
 
 func (c *Client) setConnecting() {
@@ -560,10 +600,10 @@ func (c *Client) setConnecting() {
 	}
 	c.snap.Connecting = true
 	c.snap.UpdatedAt = time.Now().UTC()
-	snapClone := c.snap.Clone()
+	seq, snapClone := c.snapshotLocked()
 	c.mu.Unlock()
 
-	c.notify(snapClone)
+	c.notify(seq, snapClone)
 }
 
 func (c *Client) setDisconnected(errMsg string) {
@@ -576,15 +616,25 @@ func (c *Client) setDisconnected(errMsg string) {
 	c.snap.Connecting = false
 	c.snap.LastError = errMsg
 	c.snap.UpdatedAt = time.Now().UTC()
-	snapClone := c.snap.Clone()
+	seq, snapClone := c.snapshotLocked()
 	c.mu.Unlock()
 
-	c.notify(snapClone)
+	c.notify(seq, snapClone)
 }
 
-func (c *Client) notify(snap Snapshot) {
+func (c *Client) snapshotLocked() (uint64, Snapshot) {
+	c.snapSeq++
+	return c.snapSeq, c.snap.Clone()
+}
+
+func (c *Client) notify(seq uint64, snap Snapshot) {
 	c.notifyMu.Lock()
 	defer c.notifyMu.Unlock()
+
+	if seq <= c.lastNotifiedSeq {
+		return
+	}
+	c.lastNotifiedSeq = seq
 
 	c.mu.Lock()
 	if len(c.subs) == 0 {
